@@ -388,7 +388,7 @@ impl io::Write for Captured {
 }
 
 #[tokio::test]
-async fn the_request_record_has_no_query_string() {
+async fn the_request_record_has_no_hostname_or_query_string() {
     let server = serve().await;
     let captured = Captured::default();
     let writer = captured.clone();
@@ -409,9 +409,10 @@ async fn the_request_record_has_no_query_string() {
         .lines()
         .find(|line| line.contains("extension request"))
         .expect("a request record");
-    for field in ["GET", "api.test", "status=200", "elapsed_ms="] {
+    for field in ["GET", "extension=\"ext\"", "status=200", "elapsed_ms="] {
         assert!(record.contains(field), "{field} missing: {record}");
     }
+    assert!(!record.contains("api.test"), "hostname leaked: {record}");
     assert!(!log.contains("hunter2"), "query leaked:\n{log}");
     assert!(!log.contains("apikey"), "query leaked:\n{log}");
 }
