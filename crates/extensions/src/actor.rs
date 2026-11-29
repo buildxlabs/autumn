@@ -7,12 +7,9 @@
 //! `InvalidResult` (a clean return, #268 Q4) the VM is dropped and rebuilt,
 //! re-running the chunk, on the next call.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
 };
 
 use domain::ExtensionId;
@@ -30,6 +27,7 @@ use crate::{
     limits::{KillSwitch, Limits, Metered, Watch},
     provider::{ProviderRequest, ProviderTorrent},
     runtime::{Prepare, Vm},
+    settings::{NoSettings, SettingsSource},
 };
 
 /// How many calls may wait for one extension before callers wait to queue.
@@ -131,15 +129,41 @@ impl ExtensionHost {
     /// call, and rebuilt on the next call after a failure.
     #[must_use]
     pub fn start(sources: Vec<ProviderSource>, http: &GuardedClient) -> Self {
-        Self::start_with(sources, http, Limits::PHASE_4, |_| Ok(()))
+        let settings: Arc<dyn SettingsSource> = Arc::new(NoSettings);
+        Self::start_with_settings(sources, http, &settings)
+    }
+
+    /// [`Self::start`], with each call reading its `autumn.settings`, secret
+    /// redaction and LAN host exceptions from a snapshot `settings` takes
+    /// when the call starts (#307). A save during a call changes the next
+    /// call only.
+    #[must_use]
+    pub fn start_with_settings(
+        sources: Vec<ProviderSource>,
+        http: &GuardedClient,
+        settings: &Arc<dyn SettingsSource>,
+    ) -> Self {
+        Self::spawn(sources, http, Limits::PHASE_4, |_| Ok(()), settings)
     }
 
     /// [`Self::start`] under other caps and with extra globals, for tests.
+    #[cfg(test)]
     pub(crate) fn start_with(
         sources: Vec<ProviderSource>,
         http: &GuardedClient,
         limits: Limits,
         prepare: Prepare,
+    ) -> Self {
+        let settings: Arc<dyn SettingsSource> = Arc::new(NoSettings);
+        Self::spawn(sources, http, limits, prepare, &settings)
+    }
+
+    fn spawn(
+        sources: Vec<ProviderSource>,
+        http: &GuardedClient,
+        limits: Limits,
+        prepare: Prepare,
+        settings: &Arc<dyn SettingsSource>,
     ) -> Self {
         let mut providers: Vec<Provider> = Vec::with_capacity(sources.len());
         for source in sources {
@@ -162,6 +186,7 @@ impl ExtensionHost {
                 network,
                 limits,
                 prepare,
+                settings: Arc::clone(settings),
                 stopping,
                 vm: None,
                 definition: None,
@@ -263,6 +288,7 @@ struct Actor {
     network: Network,
     limits: Limits,
     prepare: Prepare,
+    settings: Arc<dyn SettingsSource>,
     stopping: watch::Receiver<bool>,
     vm: Option<Vm>,
     /// A declarative source's compiled definition, kept between calls.
@@ -328,10 +354,22 @@ impl Actor {
                             .map_err(|error| ExtensionError::InvalidProvider(error.to_string()))?,
                     ),
                 };
-                // Setting values arrive with the settings ticket (#304).
-                let settings = BTreeMap::new();
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                let run = compiled.search(request, &settings, &self.network, now);
+                let settings = &self.settings;
+                let id = &self.id;
+                let network = &self.network;
+                let run = async {
+                    // The same per-call snapshot a Luau call reads: values,
+                    // secrets and LAN host exceptions (#307).
+                    let snapshot = settings.snapshot(id).await.map_err(ExtensionError::Vm)?;
+                    let network = Network {
+                        client: network.client.clone(),
+                        hosts: network.hosts.clone().with_lan_exceptions(snapshot.lan()),
+                    };
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    compiled
+                        .search(request, &snapshot.template_values(), &network, now)
+                        .await
+                };
                 return tokio::time::timeout(self.limits.wall, run)
                     .await
                     .unwrap_or(Err(ExtensionError::WallTimeout));
@@ -348,6 +386,11 @@ impl Actor {
             self.stopping.clone(),
         )?;
         let run = Metered::new(&watch, async {
+            let snapshot = self
+                .settings
+                .snapshot(&self.id)
+                .await
+                .map_err(ExtensionError::Vm)?;
             let vm = match &mut self.vm {
                 Some(vm) => vm,
                 vm @ None => vm.insert(
@@ -358,11 +401,12 @@ impl Actor {
                         Arc::clone(&switch),
                         self.network.clone(),
                         self.prepare,
+                        &snapshot,
                     )
                     .await?,
                 ),
             };
-            vm.search(request).await
+            vm.search(request, &snapshot).await
         });
         let outcome = tokio::time::timeout(self.limits.wall, run)
             .await

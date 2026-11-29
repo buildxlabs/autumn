@@ -24,8 +24,9 @@ use std::{
 use db::Db;
 use domain::{AppEvent, ExtensionHealth, ExtensionId};
 use extensions::{
-    ExtensionError, ExtensionHost, HealthChange, HealthMonitor, PackageError, Packages,
-    ProviderRequest, ProviderTorrent,
+    ExtensionError, ExtensionHost, ExtensionSettings, HealthChange, HealthMonitor, PackageError,
+    Packages, ProviderRequest, ProviderTorrent, SecretStore, SettingChange, SettingsError,
+    SettingsView,
 };
 use flume::Sender;
 use net::GuardedClient;
@@ -56,6 +57,9 @@ pub struct ExtensionSummary {
     /// The traceback of the last script error, kept in memory until the next
     /// success, Clear error or restart.
     pub traceback: Option<String>,
+    /// A `required` setting has no value, so the extension gets no search
+    /// calls until the user fills it in (#307).
+    pub needs_configuration: bool,
 }
 
 /// The extension lanes `search` runs: the current host, swapped whole when an
@@ -73,6 +77,7 @@ pub(crate) struct ExtensionLanes {
     events: Sender<AppEvent>,
     /// The engine's one client for extension traffic, shared by every host.
     http: GuardedClient,
+    settings: ExtensionSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -102,13 +107,20 @@ pub(crate) enum Change {
 
 impl ExtensionLanes {
     /// Lanes for the runnable Luau providers in `db`, whose requests go
-    /// through `http`, publishing health on `events`. A database failure is logged and leaves no extension lanes,
+    /// through `http`, with secret settings in `secrets`, publishing health on
+    /// `events`. A database failure is logged and leaves no extension lanes,
     /// so search behaves as with nothing installed.
     ///
     /// Must run inside a Tokio runtime: the host spawns one actor per
     /// provider.
-    pub(crate) async fn load(db: &Db, http: GuardedClient, events: Sender<AppEvent>) -> Self {
-        let lanes = match runnable(db, &http).await {
+    pub(crate) async fn load(
+        db: &Db,
+        http: GuardedClient,
+        events: Sender<AppEvent>,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        let settings = ExtensionSettings::new(db.clone(), secrets);
+        let lanes = match runnable(db, &http, &settings).await {
             Ok(lanes) => lanes,
             Err(error) => {
                 tracing::warn!(%error, "starting without extension lanes");
@@ -122,6 +134,7 @@ impl ExtensionLanes {
             health: HealthMonitor::new(db.clone()),
             events,
             http,
+            settings,
         }
     }
 
@@ -146,11 +159,50 @@ impl ExtensionLanes {
                 self.publish(id, change).await;
             }
             Change::Uninstall => {
+                if let Err(error) = self.settings.forget(id).await {
+                    tracing::warn!(extension = %id, %error, "secret settings were not deleted");
+                }
                 packages.uninstall(id).await?;
                 self.health.forget(id);
             }
         }
         self.rebuild(id).await
+    }
+
+    /// `id`'s settings form: fields, saved values (secrets as set or unset
+    /// only) and LAN host exceptions.
+    pub(crate) async fn settings(&self, id: &ExtensionId) -> Result<SettingsView, SettingsError> {
+        self.settings.view(id).await
+    }
+
+    /// Saves `id`'s settings, then rebuilds the lanes, since a required field
+    /// may have been filled in. The caller then purges `id`'s cached rows.
+    pub(crate) async fn save_settings(
+        &self,
+        id: &ExtensionId,
+        changes: Vec<(String, SettingChange)>,
+    ) -> Result<(), SettingsError> {
+        let _serial = self.lifecycle.lock().await;
+        self.settings.save(id, changes).await?;
+        Ok(self.rebuild(id).await?)
+    }
+
+    /// Adds a LAN host exception for `id`, used from its next call.
+    pub(crate) async fn add_lan_host(
+        &self,
+        id: &ExtensionId,
+        host: &str,
+    ) -> Result<(), SettingsError> {
+        self.settings.add_lan_host(id, host).await
+    }
+
+    /// Removes a LAN host exception for `id`, from its next call.
+    pub(crate) async fn remove_lan_host(
+        &self,
+        id: &ExtensionId,
+        host: &str,
+    ) -> Result<(), SettingsError> {
+        self.settings.remove_lan_host(id, host).await
     }
 
     /// Clear error: forgets `id`'s last error and traceback. An
@@ -164,20 +216,21 @@ impl ExtensionLanes {
     /// Every installed extension `db` can still load, by id, with its health.
     pub(crate) async fn installed(&self) -> Result<Vec<ExtensionSummary>, PackageError> {
         let mut health = self.health.all().await?;
-        Ok(Packages::new(&self.db)
-            .installed()
-            .await?
-            .into_iter()
-            .map(|package| ExtensionSummary {
+        let mut listed = Vec::new();
+        for package in Packages::new(&self.db).installed().await? {
+            let id = package.manifest.id;
+            listed.push(ExtensionSummary {
                 runtime: package.manifest.payload.runtime().to_owned(),
                 version: package.manifest.version.to_string(),
-                health: health.remove(&package.manifest.id).unwrap_or_default(),
-                traceback: self.health.traceback(&package.manifest.id),
-                id: package.manifest.id,
+                health: health.remove(&id).unwrap_or_default(),
+                traceback: self.health.traceback(&id),
+                needs_configuration: needs_configuration(&self.settings, &id).await,
+                id,
                 name: package.manifest.name,
                 enabled: package.enabled,
-            })
-            .collect())
+            });
+        }
+        Ok(listed)
     }
 
     /// Records a finished call's outcome; an auto-disable drops the lane.
@@ -229,7 +282,7 @@ impl ExtensionLanes {
     /// Swaps in a host built from the database and stops `id`'s old actor.
     /// Callers hold `lifecycle`.
     async fn rebuild(&self, id: &ExtensionId) -> Result<(), PackageError> {
-        let lanes = runnable(&self.db, &self.http).await?;
+        let lanes = runnable(&self.db, &self.http, &self.settings).await?;
         let old = std::mem::replace(&mut *self.write(), lanes);
         if old.host.providers().any(|info| &info.id == id)
             && let Err(error) = old.host.stop(id).await
@@ -275,8 +328,18 @@ impl ProviderSet for ExtensionLanes {
 }
 
 /// A host over `db`'s runnable providers, with each one's declared hosts.
-async fn runnable(db: &Db, http: &GuardedClient) -> Result<Lanes, PackageError> {
-    let sources = Packages::new(db).runnable().await?;
+/// Extensions that need configuration are left out.
+async fn runnable(
+    db: &Db,
+    http: &GuardedClient,
+    settings: &ExtensionSettings,
+) -> Result<Lanes, PackageError> {
+    let mut sources = Vec::new();
+    for source in Packages::new(db).runnable().await? {
+        if !needs_configuration(settings, &source.id).await {
+            sources.push(source);
+        }
+    }
     let hosts = sources
         .iter()
         .map(|source| {
@@ -284,7 +347,21 @@ async fn runnable(db: &Db, http: &GuardedClient) -> Result<Lanes, PackageError> 
             (source.id.clone(), hosts)
         })
         .collect();
-    Ok(Lanes::new(ExtensionHost::start(sources, http), hosts))
+    let shared: Arc<dyn extensions::SettingsSource> = Arc::new(settings.clone());
+    let host = ExtensionHost::start_with_settings(sources, http, &shared);
+    Ok(Lanes::new(host, hosts))
+}
+
+/// Whether `id` has a required setting unset. A failed check counts as
+/// unset, so the extension never runs half-configured.
+async fn needs_configuration(settings: &ExtensionSettings, id: &ExtensionId) -> bool {
+    settings
+        .needs_configuration(id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(extension = %id, %error, "extension settings could not be checked");
+            true
+        })
 }
 
 #[cfg(test)]
@@ -348,6 +425,10 @@ mod tests {
     }
 
     fn manifest(id: &str, payload: &str) -> String {
+        manifest_with(id, payload, &serde_json::json!([]))
+    }
+
+    fn manifest_with(id: &str, payload: &str, settings: &serde_json::Value) -> String {
         serde_json::json!({
             "id": id,
             "name": format!("{id} name"),
@@ -358,6 +439,7 @@ mod tests {
             "runtime": "luau",
             "permissions": { "hosts": ["example.org"] },
             "payload": payload,
+            "settings": settings,
         })
         .to_string()
     }
@@ -573,6 +655,7 @@ mod tests {
                 enabled: true,
                 health: ExtensionHealth::Healthy,
                 traceback: None,
+                needs_configuration: false,
             }]
         );
     }
@@ -795,5 +878,80 @@ mod tests {
         let broken = summary(&listed, "broken-ext");
         assert_eq!(broken.health, ExtensionHealth::Healthy);
         assert_eq!(broken.traceback, None);
+    }
+
+    #[test]
+    fn a_provider_needing_configuration_joins_once_its_settings_are_saved() {
+        let settings = serde_json::json!([
+            { "key": "group", "label": "Group", "type": "text", "required": true },
+        ]);
+        let fixture = Fixture::start(&[manifest_with(
+            "conf-ext",
+            &format!(
+                r#"return {{ search = function(request)
+                    return {{ {{
+                        name = "[" .. autumn.settings.get("group") .. "] Frieren - 05",
+                        infohash = "{FIXED_HASH}",
+                    }} }}
+                end }}"#
+            ),
+            &settings,
+        )]);
+        let id = ExtensionId::new("conf-ext");
+        assert!(summary(&fixture.installed(), "conf-ext").needs_configuration);
+        let outcome = fixture.search();
+        assert!(
+            extension_rows(&outcome).is_empty() && outcome.failures.is_empty(),
+            "no lane until configured: {outcome:?}"
+        );
+
+        let error = fixture
+            .runtime
+            .block_on(fixture.engine.save_extension_settings(
+                id.clone(),
+                vec![(
+                    "group".to_owned(),
+                    extensions::SettingChange::Set(extensions::SettingValue::Bool(true)),
+                )],
+            ))
+            .expect_err("a toggle value for a text field");
+        assert_eq!(
+            error.to_string(),
+            "the extension settings failed: group: expected a string"
+        );
+
+        fixture
+            .runtime
+            .block_on(fixture.engine.save_extension_settings(
+                id.clone(),
+                vec![(
+                    "group".to_owned(),
+                    extensions::SettingChange::Set(extensions::SettingValue::Text(
+                        "Ext".to_owned(),
+                    )),
+                )],
+            ))
+            .expect("saved");
+        assert!(!summary(&fixture.installed(), "conf-ext").needs_configuration);
+        let names: Vec<_> = extension_rows(&fixture.search())
+            .iter()
+            .map(|torrent| torrent.name.clone())
+            .collect();
+        assert_eq!(names, ["[Ext] Frieren - 05"]);
+
+        fixture
+            .runtime
+            .block_on(
+                fixture
+                    .engine
+                    .add_extension_lan_host(id.clone(), "nas.local:8080".to_owned()),
+            )
+            .expect("added");
+        let view = fixture
+            .runtime
+            .block_on(fixture.engine.extension_settings(id))
+            .expect("the form")
+            .expect("a view");
+        assert_eq!(view.lan_hosts, ["nas.local:8080"]);
     }
 }

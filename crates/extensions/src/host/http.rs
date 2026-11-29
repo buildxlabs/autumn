@@ -14,7 +14,7 @@ use std::{
 };
 
 use mlua::{Lua, LuaString, Table, Value};
-use net::{ExtensionHosts, GuardedClient, Method, Request};
+use net::{ExtensionHosts, GuardedClient, LanHostException, Method, Request};
 
 use super::{Builder, HostError, Kind};
 use crate::limits::{Kill, KillSwitch};
@@ -40,11 +40,14 @@ pub(crate) struct Http {
     /// The message of the last `blocked` error this call raised, so an
     /// uncaught one can be reported as `NetworkBlocked`.
     blocked: Mutex<Option<String>>,
+    /// The declared hosts plus this call's LAN host exceptions.
+    hosts: Mutex<ExtensionHosts>,
 }
 
 impl Http {
     pub(crate) fn new(network: Network, switch: Arc<KillSwitch>) -> Arc<Self> {
         Arc::new(Self {
+            hosts: Mutex::new(network.hosts.clone()),
             network,
             switch,
             requests: AtomicUsize::new(0),
@@ -56,6 +59,12 @@ impl Http {
     pub(crate) fn begin_call(&self) {
         self.requests.store(0, Ordering::SeqCst);
         *self.lock_blocked() = None;
+    }
+
+    /// Sets the user's LAN host exceptions for this call's requests.
+    pub(crate) fn set_lan_exceptions(&self, lan: Vec<LanHostException>) {
+        let hosts = self.network.hosts.clone().with_lan_exceptions(lan);
+        *self.hosts.lock().unwrap_or_else(PoisonError::into_inner) = hosts;
     }
 
     /// Whether `message` is the `blocked` error this call last raised.
@@ -100,10 +109,15 @@ impl Http {
     }
 
     async fn send(&self, lua: &Lua, request: Request) -> Result<Table, HostError> {
+        let hosts = self
+            .hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let response = self
             .network
             .client
-            .send(&self.network.hosts, request)
+            .send(&hosts, request)
             .await
             .map_err(|error| net_error(&error))?;
         let table = lua.create_table()?;
