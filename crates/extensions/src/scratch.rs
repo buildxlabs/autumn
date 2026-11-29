@@ -1,6 +1,7 @@
 //! Per-run telemetry for a scratch actor. Installed calls have no recorder.
 
 use std::{
+    fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -43,15 +44,15 @@ pub struct LogLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HttpTrace {
-    /// Original request method.
-    pub method: Method,
+    /// Original request method, when the attempt supplied a supported one.
+    pub method: Option<Method>,
     /// Original host with secret values redacted.
     pub host: String,
     /// Original path with secret values redacted. Queries are omitted.
     pub path: String,
     /// Response status if headers arrived.
     pub status: Option<u16>,
-    /// Transport, guard or body error, or an interruption before completion.
+    /// Request validation, budget, guard or transport error, or an interruption.
     pub error: Option<String>,
     /// Elapsed milliseconds, including rate-limit and body waits.
     pub duration_ms: u128,
@@ -64,10 +65,10 @@ pub struct HttpTrace {
 }
 
 /// The raw outcome and observations from a disposable provider run.
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct ScratchRun {
-    /// The provider's decoded rows or its execution error.
+    /// The provider's decoded rows or its execution error. Map the rows
+    /// before applying [`Self::redactor`] to anything shown to the user.
     pub outcome: Result<Vec<ProviderTorrent>, ExtensionError>,
     /// Wall time in milliseconds, including loading and host waits.
     pub wall_ms: u128,
@@ -81,10 +82,22 @@ pub struct ScratchRun {
     pub logs: Vec<LogLine>,
     /// Redacted Luau traceback, when available.
     pub traceback: Option<String>,
-    /// Guarded HTTP requests observed during the run.
+    /// Every HTTP attempt counted by this run.
     pub http: Vec<HttpTrace>,
     /// Fields discarded while decoding the runtime's result rows.
     pub issues: Vec<ResultIssue>,
+    redactor: ScratchRedactor,
+}
+
+impl fmt::Debug for ScratchRun {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ScratchRun")
+            .field("error", &self.outcome.as_ref().err())
+            .field("wall_ms", &self.wall_ms)
+            .field("http_count", &self.http_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScratchRun {
@@ -94,6 +107,85 @@ impl ScratchRun {
     pub const MEMORY_LIMIT_BYTES: usize = Limits::PHASE_4.memory;
     /// Request budget shared by loading and calling the provider.
     pub const HTTP_LIMIT: usize = MAX_REQUESTS_PER_CALL;
+
+    /// Copies the run's redactor for processing mapped and decoded result rows.
+    #[must_use]
+    pub fn redactor(&self) -> ScratchRedactor {
+        self.redactor.clone()
+    }
+}
+
+/// Replaces test secrets in text shown after a scratch run.
+#[derive(Clone)]
+pub struct ScratchRedactor(Arc<[String]>);
+
+impl fmt::Debug for ScratchRedactor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ScratchRedactor")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScratchRedactor {
+    fn new(secrets: Vec<String>) -> Self {
+        let mut variants: Vec<String> = secrets
+            .into_iter()
+            .filter(|secret| !secret.is_empty())
+            .flat_map(|secret| {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+                let path_encoded = percent_encode(secret.as_bytes());
+                let host = secret.to_ascii_lowercase();
+                [secret, encoded, path_encoded, host]
+            })
+            .collect();
+        variants.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        variants.dedup();
+        Self(variants.into())
+    }
+
+    /// Replaces literal, percent-encoded and query-encoded test secrets.
+    #[must_use]
+    pub fn redact(&self, mut text: String) -> String {
+        if !self.0.is_empty() && text.contains('%') {
+            // URL encodings can mix uppercase and lowercase hex digits.
+            let mut normalized = text.as_bytes().to_vec();
+            for index in 0..normalized.len().saturating_sub(2) {
+                if let Some([b'%', high, low]) = normalized.get_mut(index..index + 3)
+                    && high.is_ascii_hexdigit()
+                    && low.is_ascii_hexdigit()
+                {
+                    high.make_ascii_uppercase();
+                    low.make_ascii_uppercase();
+                }
+            }
+            if let Ok(normalized) = String::from_utf8(normalized)
+                && self.0.iter().any(|secret| normalized.contains(secret))
+            {
+                text = normalized;
+            }
+        }
+        for secret in self.0.iter() {
+            if text.contains(secret) {
+                text = text.replace(secret, "<redacted>");
+            }
+        }
+        text
+    }
+
+    fn redact_path(&self, path: String) -> String {
+        if !self.0.is_empty() && path.contains('%') {
+            // Partial encodings can disguise a secret without changing the
+            // path seen by the server, for example `%6Bey` for `key`.
+            let decoded = percent_decode(path.as_bytes());
+            let decoded = String::from_utf8_lossy(&decoded);
+            if self.0.iter().any(|secret| decoded.contains(secret)) {
+                return self.redact(decoded.into_owned());
+            }
+        }
+        self.redact(path)
+    }
 }
 
 type LogSink = Box<dyn Fn(LogLine) + Send + Sync>;
@@ -103,7 +195,7 @@ tokio::task_local! {
 }
 
 pub(crate) struct Recorder {
-    secrets: Vec<String>,
+    redactor: ScratchRedactor,
     live_log: LogSink,
     state: Mutex<State>,
 }
@@ -122,21 +214,8 @@ struct State {
 
 impl Recorder {
     pub(crate) fn new(secrets: Vec<String>, live_log: LogSink) -> Arc<Self> {
-        let mut variants: Vec<String> = secrets
-            .into_iter()
-            .filter(|secret| !secret.is_empty())
-            .flat_map(|secret| {
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
-                let path_encoded = percent_encode(secret.as_bytes());
-                let host = secret.to_ascii_lowercase();
-                [secret, encoded, path_encoded, host]
-            })
-            .collect();
-        variants.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        variants.dedup();
         Arc::new(Self {
-            secrets: variants,
+            redactor: ScratchRedactor::new(secrets),
             live_log,
             state: Mutex::default(),
         })
@@ -152,35 +231,15 @@ impl Recorder {
         (self.live_log)(line);
     }
 
-    fn redact(&self, mut text: String) -> String {
-        for secret in &self.secrets {
-            text = text.replace(secret, "<redacted>");
-        }
-        text
-    }
-
-    fn redact_path(&self, path: String) -> String {
-        if !self.secrets.is_empty() && path.contains('%') {
-            // Partial encodings can disguise a secret without changing the
-            // path seen by the server, for example `%6Bey` for `key`.
-            let decoded = percent_decode(path.as_bytes());
-            let decoded = String::from_utf8_lossy(&decoded);
-            if self.secrets.iter().any(|secret| decoded.contains(secret)) {
-                return self.redact(decoded.into_owned());
-            }
-        }
-        self.redact(path)
-    }
-
     fn error(&self, error: ExtensionError) -> ExtensionError {
         let brief = |message| {
-            let mut message = self.redact(message);
+            let mut message = self.redactor.redact(message);
             truncate(&mut message, MAX_MESSAGE_BYTES);
             message
         };
         match error {
             ExtensionError::Runtime { message, traceback } => {
-                let mut traceback = self.redact(traceback);
+                let mut traceback = self.redactor.redact(traceback);
                 truncate(&mut traceback, MAX_TRACEBACK_BYTES);
                 ExtensionError::Runtime {
                     message: brief(message),
@@ -201,7 +260,7 @@ impl Recorder {
 
     pub(crate) fn finish(
         &self,
-        started: Instant,
+        started: tokio::time::Instant,
         outcome: Result<Vec<ProviderTorrent>, ExtensionError>,
     ) -> ScratchRun {
         let wall_ms = started.elapsed().as_millis();
@@ -220,6 +279,7 @@ impl Recorder {
             traceback: state.traceback,
             http: state.http,
             issues: state.issues,
+            redactor: self.redactor.clone(),
         }
     }
 }
@@ -228,10 +288,12 @@ pub(crate) fn active() -> bool {
     RECORDER.try_with(|_| ()).is_ok()
 }
 
-pub(crate) fn log(level: LogLevel, message: &str) -> bool {
-    RECORDER
-        .try_with(|recorder| recorder.log(level, message.to_owned()))
-        .is_ok()
+pub(crate) fn log(level: LogLevel, message: String, max_bytes: usize) {
+    let _ = RECORDER.try_with(|recorder| {
+        let mut message = recorder.redactor.redact(message);
+        truncate(&mut message, max_bytes);
+        recorder.log(level, message);
+    });
 }
 
 pub(crate) fn drop_log() {
@@ -256,7 +318,7 @@ pub(crate) fn memory(used: usize) {
 pub(crate) fn traceback(traceback: &str) {
     if !traceback.is_empty() {
         let _ = RECORDER.try_with(|recorder| {
-            let mut traceback = recorder.redact(traceback.to_owned());
+            let mut traceback = recorder.redactor.redact(traceback.to_owned());
             truncate(&mut traceback, MAX_TRACEBACK_BYTES);
             recorder.lock().traceback = Some(traceback);
         });
@@ -272,25 +334,21 @@ pub(crate) fn cleared(row: usize, field: &str, reason: impl FnOnce() -> String) 
     });
 }
 
+pub(crate) fn dropped_rows(first: usize, reason: String) {
+    let _ = RECORDER.try_with(|recorder| {
+        recorder
+            .lock()
+            .issues
+            .push(ResultIssue::new(first, None, reason));
+    });
+}
+
 /// Runs the same network operation, recording its transport progress when scoped to scratch.
 pub(crate) async fn observe_http<T>(request: Request, send: impl AsyncFnOnce(Request) -> T) -> T {
     let Ok(recorder) = RECORDER.try_with(Arc::clone) else {
         return send(request).await;
     };
-    let parsed = Url::parse(request.url()).ok();
-    let mut trace = PendingTrace {
-        recorder,
-        started: Instant::now(),
-        method: request.method(),
-        host: parsed
-            .as_ref()
-            .and_then(Url::host_str)
-            .unwrap_or_default()
-            .to_owned(),
-        path: parsed.as_ref().map_or("", Url::path).to_owned(),
-        observation: RequestObservation::default(),
-        completed: false,
-    };
+    let mut trace = PendingTrace::new(recorder, Some(request.method()), Some(request.url()));
     let outcome = trace.observation.observe(send(request)).await;
     trace.completed = true;
     outcome
@@ -299,24 +357,61 @@ pub(crate) async fn observe_http<T>(request: Request, send: impl AsyncFnOnce(Req
 struct PendingTrace {
     recorder: Arc<Recorder>,
     started: Instant,
-    method: Method,
+    method: Option<Method>,
     host: String,
     path: String,
     observation: RequestObservation,
     completed: bool,
+    rejection: Option<String>,
+}
+
+pub(crate) fn rejected_http(details: impl FnOnce() -> (Option<Method>, Option<String>, String)) {
+    if let Ok(recorder) = RECORDER.try_with(Arc::clone) {
+        let (method, url, error) = details();
+        let mut trace = PendingTrace::new(recorder, method, url.as_deref());
+        trace.rejection = Some(error);
+    }
+}
+
+impl PendingTrace {
+    fn new(recorder: Arc<Recorder>, method: Option<Method>, url: Option<&str>) -> Self {
+        let parsed = url.and_then(|url| Url::parse(url).ok());
+        Self {
+            recorder,
+            started: Instant::now(),
+            method,
+            host: parsed
+                .as_ref()
+                .and_then(Url::host_str)
+                .unwrap_or_default()
+                .to_owned(),
+            path: parsed.as_ref().map_or("", Url::path).to_owned(),
+            observation: RequestObservation::default(),
+            completed: false,
+            rejection: None,
+        }
+    }
 }
 
 impl Drop for PendingTrace {
     fn drop(&mut self) {
         let metrics = self.observation.metrics();
-        let error = metrics
-            .error
-            .map(|error| self.recorder.redact(error))
+        let error = self
+            .rejection
+            .take()
+            .or(metrics.error)
+            .map(|error| self.recorder.redactor.redact(error))
             .or_else(|| (!self.completed).then(|| "request interrupted".to_owned()));
         let trace = HttpTrace {
             method: self.method,
-            host: self.recorder.redact(std::mem::take(&mut self.host)),
-            path: self.recorder.redact_path(std::mem::take(&mut self.path)),
+            host: self
+                .recorder
+                .redactor
+                .redact(std::mem::take(&mut self.host)),
+            path: self
+                .recorder
+                .redactor
+                .redact_path(std::mem::take(&mut self.path)),
             status: metrics.status,
             error,
             duration_ms: self.started.elapsed().as_millis(),

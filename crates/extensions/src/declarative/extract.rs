@@ -121,14 +121,25 @@ pub(super) struct Spec {
 
 impl Spec {
     /// The field's value in `row`, after `default` and filters.
-    pub(super) fn read(&self, row: Row<'_>, context: FilterContext<'_>) -> Option<Raw> {
+    pub(super) fn read(
+        &self,
+        row: Row<'_>,
+        context: FilterContext<'_>,
+        mut parse_failed: impl FnMut(&'static str),
+    ) -> Option<Raw> {
         let mut value = self.extract(row).filter(|value| !value.is_empty());
         if value.is_none() {
             value = self.default.clone().map(Raw::Text);
         }
         let mut value = value?;
         for filter in &self.filters {
-            value = filter.apply(value, context)?;
+            let Some(filtered) = filter.apply(value, context) else {
+                if let Some(reason) = filter.parse_failure() {
+                    parse_failed(reason);
+                }
+                return None;
+            };
+            value = filtered;
         }
         Some(value).filter(|value| !value.is_empty())
     }

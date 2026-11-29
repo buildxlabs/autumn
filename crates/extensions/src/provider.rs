@@ -94,7 +94,7 @@ pub struct ProviderTorrent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResultIssue {
-    /// The one-based position in the returned array.
+    /// The one-based position of the affected row or the first row in a dropped range.
     pub row: usize,
     /// The cleared field or item, or `None` when the entire row was dropped.
     pub field: Option<String>,

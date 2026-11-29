@@ -98,7 +98,7 @@ pub struct ScratchReport {
     pub logs: Vec<LogLine>,
     /// Redacted Luau traceback, when available.
     pub traceback: Option<String>,
-    /// One trace per guarded HTTP request.
+    /// One trace per counted attempt, including rejected requests.
     pub http: Vec<HttpTrace>,
 }
 
@@ -116,7 +116,8 @@ pub(crate) async fn run(
     http: GuardedClient,
     installed: &ExtensionSettings,
     logs: Sender<LogLine>,
-) -> Result<ScratchReport, ScratchError> {
+    report: tokio::sync::oneshot::Sender<ScratchReport>,
+) -> Result<(), ScratchError> {
     let ScratchInput {
         manifest,
         request,
@@ -130,26 +131,62 @@ pub(crate) async fn run(
         manifest.version.to_string(),
         manifest.hosts.iter().map(ToString::to_string).collect(),
     );
-    let run = ExtensionHost::run_scratch(manifest.into(), http, snapshot, request, move |line| {
-        let _ = logs.try_send(line);
-    })
+    ExtensionHost::run_scratch(
+        manifest.into(),
+        http,
+        snapshot,
+        request,
+        move |line| {
+            let _ = logs.try_send(line);
+        },
+        move |run| {
+            let _ = report.send(map_report(run, &meta));
+        },
+    )
     .await?;
+    Ok(())
+}
+
+fn map_report(run: ScratchRun, meta: &ProviderMeta) -> ScratchReport {
+    let redactor = run.redactor();
     let mut issues = run.issues;
     let (raw_rows, outcome) = match run.outcome {
-        Ok(rows) => {
-            let outcome =
-                validate_rows_with_issues(&rows, &meta, &mut issues).map_err(|error| match error {
+        Ok(mut rows) => {
+            let mut outcome =
+                validate_rows_with_issues(&rows, meta, &mut issues).map_err(|error| match error {
                     search::Error::ProviderInvalidResult { message, .. } => {
                         ExtensionError::InvalidResult(message)
                     }
                     error => ExtensionError::InvalidResult(error.to_string()),
                 });
+            let redact = |text: &mut String| *text = redactor.redact(std::mem::take(text));
+            for row in &mut rows {
+                [
+                    row.name.as_mut(),
+                    row.infohash.as_mut(),
+                    row.magnet_url.as_mut(),
+                    row.torrent_url.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                .for_each(redact);
+                row.files.iter_mut().flatten().for_each(redact);
+            }
+            if let Ok(torrents) = &mut outcome {
+                for torrent in torrents {
+                    redact(&mut torrent.name);
+                    redact(&mut torrent.infohash);
+                    torrent.magnet_url.iter_mut().for_each(redact);
+                    torrent.torrent_url.iter_mut().for_each(redact);
+                    torrent.files.iter_mut().for_each(redact);
+                }
+            }
             (rows, outcome)
         }
         Err(error) => (Vec::new(), Err(error)),
     };
     issues.sort_by_key(|issue| issue.row);
-    Ok(ScratchReport {
+    ScratchReport {
         outcome,
         raw_rows,
         issues,
@@ -161,7 +198,7 @@ pub(crate) async fn run(
         logs: run.logs,
         traceback: run.traceback,
         http: run.http,
-    })
+    }
 }
 
 async fn snapshot(

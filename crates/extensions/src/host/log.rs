@@ -119,14 +119,16 @@ impl CallLog {
             return;
         }
         state.emitted += 1;
+        if scratch::active() {
+            drop(state);
+            scratch::log(level, line, MAX_LINE_BYTES);
+            return;
+        }
         for secret in &state.secrets {
             line = line.replace(secret.as_str(), "<redacted>");
         }
         drop(state);
         truncate(&mut line, MAX_LINE_BYTES);
-        if scratch::log(level, &line) {
-            return;
-        }
         let id = &self.id;
         match level {
             LogLevel::Debug => tracing::debug!(target: "extension", extension = %id, "{line}"),

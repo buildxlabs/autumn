@@ -36,7 +36,7 @@ pub use repository::{
     InstallSummary, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES, MarketplaceEntry, Origin, PreparedInstall,
     Repositories, RepositoryError, RepositorySummary,
 };
-pub use scratch::{HttpTrace, LogLevel, LogLine, ScratchRun};
+pub use scratch::{HttpTrace, LogLevel, LogLine, ScratchRedactor, ScratchRun};
 pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,

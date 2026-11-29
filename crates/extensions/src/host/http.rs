@@ -98,12 +98,16 @@ impl Http {
     async fn fetch(&self, lua: &Lua, request: &Table) -> mlua::Result<Result<Table, HostError>> {
         scratch::request();
         if self.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS_PER_CALL {
+            trace_rejection(lua, request, || Kill::Requests.message().to_owned());
             self.switch.kill(Kill::Requests);
             return Err(mlua::Error::runtime(Kill::Requests.message()));
         }
         let request = match parse_request(lua, request) {
             Ok(request) => request,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => {
+                trace_rejection(lua, request, || error.message(NAME));
+                return Ok(Err(error));
+            }
         };
         let outcome =
             scratch::observe_http(request, async |request| self.send(lua, request).await).await;
@@ -155,21 +159,7 @@ const NAME: &str = "autumn.http.fetch";
 fn parse_request(lua: &Lua, table: &Table) -> Result<Request, HostError> {
     let url: String =
         field(lua, table, "url", "string")?.ok_or_else(|| HostError::invalid("url: missing"))?;
-    let method = match field::<String>(lua, table, "method", "string")?.as_deref() {
-        None => Method::Get,
-        Some(method) => match method.to_ascii_uppercase().as_str() {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            "PUT" => Method::Put,
-            "PATCH" => Method::Patch,
-            "DELETE" => Method::Delete,
-            _ => {
-                return Err(HostError::invalid(format!(
-                    "method: {method:?} is not GET, POST, PUT, PATCH or DELETE"
-                )));
-            }
-        },
-    };
+    let method = parse_method(lua, table)?;
     url::Url::parse(&url).map_err(|error| HostError::invalid(format!("url: {error}")))?;
     let url = match field::<Table>(lua, table, "query", "table")? {
         // Errors name the field, `query.<key>`.
@@ -191,6 +181,36 @@ fn parse_request(lua: &Lua, table: &Table) -> Result<Request, HostError> {
         request = request.body(body.as_bytes().to_vec());
     }
     Ok(request)
+}
+
+fn parse_method(lua: &Lua, table: &Table) -> Result<Method, HostError> {
+    Ok(
+        match field::<String>(lua, table, "method", "string")?.as_deref() {
+            None => Method::Get,
+            Some(method) => match method.to_ascii_uppercase().as_str() {
+                "GET" => Method::Get,
+                "POST" => Method::Post,
+                "PUT" => Method::Put,
+                "PATCH" => Method::Patch,
+                "DELETE" => Method::Delete,
+                _ => {
+                    return Err(HostError::invalid(format!(
+                        "method: {method:?} is not GET, POST, PUT, PATCH or DELETE"
+                    )));
+                }
+            },
+        },
+    )
+}
+
+fn trace_rejection(lua: &Lua, request: &Table, reason: impl FnOnce() -> String) {
+    scratch::rejected_http(|| {
+        let method = parse_method(lua, request).ok();
+        let url = field::<String>(lua, request, "url", "string")
+            .ok()
+            .flatten();
+        (method, url, reason())
+    });
 }
 
 /// An optional field of type `T`, or `invalid_argument` naming it.

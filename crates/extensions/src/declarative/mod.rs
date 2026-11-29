@@ -431,22 +431,43 @@ impl Definition {
 
     fn map_rows<'a>(
         &self,
-        rows: impl Iterator<Item = Row<'a>>,
+        mut rows: impl Iterator<Item = Row<'a>>,
         context: FilterContext<'_>,
     ) -> Vec<ProviderTorrent> {
-        rows.take(MAX_SCANNED_ROWS)
+        let results = rows
+            .by_ref()
+            .take(MAX_SCANNED_ROWS)
             .enumerate()
             .map(|(index, row)| {
                 let mut torrent = ProviderTorrent::default();
                 for (field, specs) in &self.fields {
-                    let value = specs.iter().find_map(|spec| spec.read(row, context));
+                    let mut failure = None;
+                    let value = specs.iter().find_map(|spec| {
+                        spec.read(row, context, |reason| {
+                            failure.get_or_insert(reason);
+                        })
+                    });
                     if let Some(value) = value {
                         set(&mut torrent, field, value, index + 1);
+                    } else if let Some(reason) = failure {
+                        crate::scratch::cleared(index + 1, field, || reason.to_owned());
                     }
                 }
                 torrent
             })
-            .collect()
+            .collect();
+        if crate::scratch::active() {
+            let dropped = rows.count();
+            if dropped > 0 {
+                crate::scratch::dropped_rows(
+                    MAX_SCANNED_ROWS + 1,
+                    format!(
+                        "declarative scan limit of {MAX_SCANNED_ROWS} rows exceeded ({dropped} dropped)"
+                    ),
+                );
+            }
+        }
+        results
     }
 }
 

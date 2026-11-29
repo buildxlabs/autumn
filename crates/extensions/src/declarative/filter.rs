@@ -139,7 +139,7 @@ impl Filter {
     /// Applies the filter; `None` means the value is gone.
     pub(super) fn apply(&self, value: Raw, context: FilterContext<'_>) -> Option<Raw> {
         if let Raw::List(items) = value {
-            if self.is_typed() {
+            if self.parse_failure().is_some() {
                 return None;
             }
             let items = items
@@ -160,11 +160,14 @@ impl Filter {
         }
     }
 
-    fn is_typed(&self) -> bool {
-        matches!(
-            self,
-            Self::ParseSize | Self::ParseInt | Self::ParseDate | Self::ParseBool
-        )
+    pub(super) fn parse_failure(&self) -> Option<&'static str> {
+        match self {
+            Self::ParseSize => Some("parse_size could not parse a size"),
+            Self::ParseInt => Some("parse_int could not parse an integer"),
+            Self::ParseDate => Some("parse_date could not parse a date"),
+            Self::ParseBool => Some("parse_bool could not parse a boolean"),
+            _ => None,
+        }
     }
 
     fn text(&self, text: String, context: FilterContext<'_>) -> Option<Raw> {

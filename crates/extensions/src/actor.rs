@@ -11,7 +11,6 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
 
 use domain::ExtensionId;
 use net::{DeclaredHost, ExtensionHosts, GuardedClient};
@@ -325,22 +324,24 @@ impl ExtensionHost {
     ///
     /// # Errors
     ///
-    /// Returns a VM error if the task cannot report. Provider errors are
-    /// contained in the report alongside any telemetry collected so far.
+    /// Returns a VM error if the task fails before invoking `finished`. The
+    /// completion callback receives the report even after this future is
+    /// dropped, including the cancellation outcome and partial telemetry.
     pub async fn run_scratch(
         source: ProviderSource,
         http: GuardedClient,
         snapshot: SettingsSnapshot,
         request: ProviderRequest,
         live_log: impl Fn(LogLine) + Send + Sync + 'static,
-    ) -> Result<ScratchRun, ExtensionError> {
+        finished: impl FnOnce(ScratchRun) + Send + 'static,
+    ) -> Result<(), ExtensionError> {
         let (mut reply, answer) = oneshot::channel();
         let caller_gone = Arc::new(AtomicBool::new(false));
         let _guard = SetOnDrop(Arc::clone(&caller_gone));
         let recorder = Recorder::new(snapshot.secrets(), Box::new(live_log));
         let worker = Arc::clone(&recorder);
         tokio::spawn(scratch::RECORDER.scope(recorder, async move {
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let (_stop, stopping) = watch::channel(false);
             let mut actor = Actor {
                 network: Network {
@@ -361,7 +362,11 @@ impl ExtensionHost {
                 () = reply.closed() => Err(ExtensionError::Cancelled),
                 outcome = actor.call(&request, caller_gone, Some(snapshot)) => outcome,
             };
-            let _ = reply.send(worker.finish(started, outcome));
+            // Releasing the VM drops any suspended host futures before the
+            // recorder drains their partial traces.
+            drop(actor);
+            finished(worker.finish(started, outcome));
+            let _ = reply.send(());
         }));
         answer
             .await

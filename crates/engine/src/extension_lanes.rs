@@ -372,8 +372,9 @@ impl ExtensionLanes {
         &self,
         input: crate::ScratchInput,
         logs: Sender<extensions::LogLine>,
-    ) -> Result<crate::ScratchReport, crate::ScratchError> {
-        crate::playground::run(input, self.http.clone(), &self.settings, logs).await
+        report: tokio::sync::oneshot::Sender<crate::ScratchReport>,
+    ) -> Result<(), crate::ScratchError> {
+        crate::playground::run(input, self.http.clone(), &self.settings, logs, report).await
     }
 
     /// Sets or clears the global outbound proxy for extension requests
@@ -1597,7 +1598,7 @@ pub(super) mod tests {
         };
         let report = fixture
             .runtime
-            .block_on(fixture.engine.run_scratch(input, logs))
+            .block_on(fixture.engine.run_scratch(input.clone(), logs))
             .unwrap();
         assert_eq!(report.outcome.unwrap().first().unwrap().name, "release");
         assert_eq!(report.http_count, 2);
@@ -1616,21 +1617,30 @@ pub(super) mod tests {
         assert!(report.issues.iter().any(|issue| issue.row == 2
             && issue.field.is_none()
             && issue.reason.contains("infohash")));
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.field.as_deref() == Some("size"))
-        );
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.field.as_deref() == Some("seeders"))
-        );
+        let fields: Vec<_> = report
+            .issues
+            .iter()
+            .filter_map(|issue| issue.field.as_deref())
+            .collect();
+        assert_eq!(fields, ["seeders", "size"]);
         assert_eq!(report.logs, events.try_iter().collect::<Vec<_>>());
         assert_eq!(report.logs.first().unwrap().message, "load <redacted>");
         assert_eq!(report.logs.last().unwrap().message, "search fixture");
+        let mut next = input;
+        next.settings.lan_host = None;
+        let (logs, _events) = flume::unbounded();
+        let next = fixture
+            .runtime
+            .block_on(fixture.engine.run_scratch(next, logs))
+            .unwrap();
+        assert!(matches!(
+            next.outcome,
+            Err(extensions::ExtensionError::NetworkBlocked(_))
+        ));
+        assert_eq!(
+            next.http.first().unwrap().block_reason,
+            Some(net::BlockReason::Undeclared)
+        );
         assert_eq!(fixture.installed(), []);
     }
 
@@ -1739,8 +1749,12 @@ pub(super) mod tests {
 
         let entry =
             serde_json::json!({"name": "fixture", "hash": FIXED_HASH, "count": "wrong type"});
-        let url =
-            serve_index(&fixture.runtime, &entry).replace("index.json", "{{ settings.path }}");
+        let (url, body) = serve_changing_index(&fixture.runtime, &entry);
+        let url = url.replace("index.json", "{{ settings.path }}");
+        *body.lock().unwrap() = serde_json::json!({
+            "extensions": vec![entry; 1002],
+        })
+        .to_string();
         let json = serde_json::json!({
             "id": "scratch",
             "name": "Scratch",
@@ -1754,7 +1768,10 @@ pub(super) mod tests {
             "declarative": {
                 "request": { "url": url },
                 "response": { "type": "json", "rows": "$.extensions[*]" },
-                "fields": { "name": "name", "infohash": "hash", "seeders": "count" }
+                "fields": {
+                    "name": "name", "infohash": "hash",
+                    "seeders": { "selector": "count", "filters": ["parse_int"] }
+                }
             }
         });
         let package = fixture.engine.validate_scratch(&json.to_string()).unwrap();
@@ -1788,6 +1805,12 @@ pub(super) mod tests {
             report.issues.first().unwrap().field.as_deref(),
             Some("seeders")
         );
+        assert!(report.issues.first().unwrap().reason.contains("parse_int"));
+        assert_eq!(report.raw_rows.len(), 1000);
+        assert!(report.issues.iter().any(|issue| issue.row == 1001
+            && issue.field.is_none()
+            && issue.reason.contains("2 dropped")
+            && issue.reason.contains("scan limit")));
         assert_eq!(fixture.installed().len(), 1);
     }
 
@@ -1798,7 +1821,8 @@ pub(super) mod tests {
             local function blocked()
                 pcall(function() autumn.http.fetch({url = "https://undeclared.invalid/feed"}) end)
             end
-            for _ = 1, 5 do blocked() end
+            pcall(function() autumn.http.fetch({ method = "invalid" }) end)
+            for _ = 1, 4 do blocked() end
             return { search = function()
                 for _ = 1, 4 do blocked() end
                 return {}
@@ -1822,7 +1846,277 @@ pub(super) mod tests {
             extensions::ExtensionError::RequestLimit
         );
         assert_eq!(report.http_count, 9);
-        assert_eq!(report.http.len(), 8);
+        assert_eq!(report.http.len(), report.http_count);
+        let malformed = report.http.first().unwrap();
+        assert!(
+            malformed
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("invalid_argument")
+        );
+        assert_eq!(malformed.method, None);
+        let rejected = report.http.last().unwrap();
+        assert_eq!(rejected.error.as_deref(), Some("killed: request_limit"));
+        assert_eq!(rejected.path, "/feed");
+    }
+
+    #[test]
+    fn scratch_cancellation_reports_pending_http_and_live_logs() {
+        use std::time::Duration;
+        use tokio::sync::{Notify, oneshot};
+
+        let fixture = Fixture::start(&[]);
+        fixture.runtime.block_on(async {
+            let requested = Arc::new(Notify::new());
+            let handler = Arc::clone(&requested);
+            let app = axum::Router::new().route(
+                "/pending",
+                axum::routing::get(move || async move {
+                    handler.notify_one();
+                    std::future::pending::<&'static str>().await
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let source = format!(
+                r#"
+                return {{search = function()
+                    print("before HTTP")
+                    autumn.http.fetch({{url = "http://{address}/pending"}})
+                    return {{}}
+                end}}
+            "#
+            );
+            let input = crate::ScratchInput {
+                manifest: fixture
+                    .engine
+                    .validate_scratch(&manifest("scratch", &source))
+                    .unwrap(),
+                request: extensions::ProviderRequest::keyword("test"),
+                settings: crate::ScratchSettings {
+                    lan_host: Some(address.to_string()),
+                    ..Default::default()
+                },
+            };
+            let (logs, events) = flume::unbounded();
+            let (reply, report) = oneshot::channel();
+            let task = tokio::spawn(fixture.engine.run_scratch_with_report(input, logs, reply));
+            tokio::time::timeout(Duration::from_secs(5), requested.notified())
+                .await
+                .unwrap();
+            let first = events.recv_async().await.unwrap();
+            assert_eq!(first.message, "before HTTP");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let report = tokio::time::timeout(Duration::from_secs(2), report)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                report.outcome.unwrap_err(),
+                extensions::ExtensionError::Cancelled
+            );
+            assert_eq!(report.logs, [first]);
+            assert_eq!(report.http_count, 1);
+            assert_eq!(report.http.len(), 1);
+            let partial = report.http.first().unwrap();
+            assert_eq!(partial.path, "/pending");
+            assert_eq!(partial.status, None);
+            assert_eq!(partial.error.as_deref(), Some("request interrupted"));
+        });
+    }
+
+    #[test]
+    fn scratch_redacts_encoded_logs_and_decoded_and_mapped_rows() {
+        use crate::{ScratchInput, ScratchSetting, ScratchSettings};
+        use extensions::SettingValue;
+
+        let fixture = Fixture::start(&[]);
+        let source = format!(
+            r#"
+            return {{search = function()
+                local key = autumn.settings.get("token")
+                local encoded = autumn.url.encode(key)
+                local link = autumn.url.build("https://example.org/file", {{key = key}})
+                autumn.log.debug(encoded)
+                autumn.log.info(link)
+                local lowercase_escape = string.gsub(encoded, "%%2F", function() return "%2f" end)
+                autumn.log.warn(lowercase_escape)
+                return {{{{
+                    name = "release " .. key, files = {{encoded}},
+                    infohash = "{FIXED_HASH}", torrent_url = link
+                }}}}
+            end}}
+        "#
+        );
+        let input = ScratchInput {
+            manifest: fixture
+                .engine
+                .validate_scratch(&manifest_with(
+                    "scratch",
+                    &source,
+                    &serde_json::json!([{"key": "token", "label": "Token", "type": "secret"}]),
+                ))
+                .unwrap(),
+            request: extensions::ProviderRequest::keyword("test"),
+            settings: ScratchSettings {
+                values: [(
+                    "token".to_owned(),
+                    ScratchSetting::Value(SettingValue::Text("Case /+".to_owned())),
+                )]
+                .into(),
+                ..Default::default()
+            },
+        };
+        let (logs, live) = flume::unbounded();
+        let report = fixture
+            .runtime
+            .block_on(fixture.engine.run_scratch(input, logs))
+            .unwrap();
+        let live = live.try_iter().collect::<Vec<_>>();
+        let url = "https://example.org/file?key=<redacted>";
+        assert_eq!(live, report.logs);
+        assert_eq!(live.first().unwrap().message, "<redacted>");
+        assert_eq!(live.get(1).unwrap().message, url);
+        assert_eq!(live.get(2).unwrap().message, "<redacted>");
+        assert_eq!(
+            report.raw_rows.first().unwrap().torrent_url.as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            report
+                .outcome
+                .as_ref()
+                .unwrap()
+                .first()
+                .unwrap()
+                .torrent_url
+                .as_deref(),
+            Some(url)
+        );
+        let debug = format!("{report:?}");
+        for secret in ["Case /+", "Case%20%2F%2B", "Case+%2F%2B"] {
+            assert!(
+                !debug.contains(secret),
+                "the scratch report exposed a secret"
+            );
+        }
+    }
+
+    #[test]
+    fn scratch_oom_reports_the_memory_limit() {
+        let fixture = Fixture::start(&[]);
+        let manifest = fixture
+            .engine
+            .validate_scratch(&memory_hog("scratch"))
+            .unwrap();
+        let (logs, _events) = flume::unbounded();
+        let report = fixture
+            .runtime
+            .block_on(fixture.engine.run_scratch(
+                crate::ScratchInput {
+                    manifest,
+                    request: extensions::ProviderRequest::keyword("test"),
+                    settings: crate::ScratchSettings::default(),
+                },
+                logs,
+            ))
+            .unwrap();
+        assert_eq!(
+            report.outcome.unwrap_err(),
+            extensions::ExtensionError::MemoryLimit
+        );
+        assert!(report.peak_memory_bytes.is_some());
+    }
+
+    #[tokio::test]
+    async fn scratch_virtual_wall_timeout_also_warns_about_search_deadline() {
+        use std::time::Duration;
+        use tokio::sync::{Notify, oneshot};
+
+        let folder = tempfile::tempdir().unwrap();
+        let db = Db::open(&folder.path().join("autumn.db")).await.unwrap();
+        let settings =
+            extensions::ExtensionSettings::new(db, Arc::new(extensions::MemoryKeychain::default()));
+        let http = net::GuardedClient::new().unwrap();
+        let first = Arc::new(Notify::new());
+        let second = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (first_handler, second_handler, release_handler) = (
+            Arc::clone(&first),
+            Arc::clone(&second),
+            Arc::clone(&release),
+        );
+        let app = axum::Router::new()
+            .route(
+                "/first",
+                axum::routing::get(move || async move {
+                    first_handler.notify_one();
+                    release_handler.notified().await;
+                    "ok"
+                }),
+            )
+            .route(
+                "/second",
+                axum::routing::get(move || async move {
+                    second_handler.notify_one();
+                    std::future::pending::<&'static str>().await
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let script = format!(
+            r#"
+            return {{search = function()
+                autumn.http.fetch({{url = "http://{address}/first"}})
+                autumn.http.fetch({{url = "http://{address}/second"}})
+                return {{}}
+            end}}
+        "#
+        );
+        let input = crate::ScratchInput {
+            manifest: extensions::Manifest::parse(&manifest("scratch", &script)).unwrap(),
+            request: extensions::ProviderRequest::keyword("test"),
+            settings: crate::ScratchSettings {
+                lan_host: Some(address.to_string()),
+                ..Default::default()
+            },
+        };
+        let (logs, _events) = flume::unbounded();
+        let (reply, report) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            crate::playground::run(input, http, &settings, logs, reply).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), first.notified())
+            .await
+            .unwrap();
+        // The virtual clock makes the overall deadline expire before the
+        // second request consumes its own 30-second request budget.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), second.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        task.await.unwrap().unwrap();
+        let report = report.await.unwrap();
+        assert_eq!(
+            report.outcome.unwrap_err(),
+            extensions::ExtensionError::WallTimeout
+        );
+        assert!(report.wall_ms >= 30_000);
+        assert!(report.would_time_out_in_search);
+        assert_eq!(report.http_count, 2);
+        assert_eq!(
+            report.http.last().unwrap().error.as_deref(),
+            Some("request interrupted")
+        );
     }
 
     #[tokio::test(start_paused = true)]
