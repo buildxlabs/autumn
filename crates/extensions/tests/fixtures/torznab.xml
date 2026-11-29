@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <atom:link href="https://indexer.test/api?t=search" rel="self" type="application/rss+xml" />
+    <title>Example Indexer</title>
+    <description>Example Indexer Torznab feed</description>
+    <link>https://indexer.test/</link>
+    <item>
+      <title>[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCD1234].mkv</title>
+      <guid>https://indexer.test/details/2000001</guid>
+      <link>https://indexer.test/download/2000001.torrent</link>
+      <comments>https://indexer.test/details/2000001</comments>
+      <pubDate>Tue, 24 Nov 2026 12:00:00 +0000</pubDate>
+      <size>342255206</size>
+      <category>5070</category>
+      <enclosure url="https://indexer.test/download/2000001.torrent" length="342255206" type="application/x-bittorrent" />
+      <torznab:attr name="category" value="5070" />
+      <torznab:attr name="seeders" value="120" />
+      <torznab:attr name="peers" value="135" />
+      <torznab:attr name="grabs" value="3400" />
+      <torznab:attr name="files" value="1" />
+      <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Frieren" />
+      <torznab:attr name="downloadvolumefactor" value="0" />
+      <torznab:attr name="uploadvolumefactor" value="1" />
+    </item>
+    <item>
+      <title><![CDATA[[Group] Sousou no Frieren - 01-12 (BD 1080p) [Batch]]]></title>
+      <guid>https://indexer.test/details/2000003</guid>
+      <link>https://indexer.test/download/2000003.torrent</link>
+      <pubDate>Mon, 23 Nov 2026 09:15:00 +0000</pubDate>
+      <size>22548578304</size>
+      <enclosure url="https://indexer.test/download/2000003.torrent" length="22548578304" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="88" />
+      <torznab:attr name="peers" value="90" />
+      <torznab:attr name="grabs" value="1200" />
+      <torznab:attr name="files" value="12" />
+      <torznab:attr name="infohash" value="cccccccccccccccccccccccccccccccccccccccc" />
+    </item>
+  </channel>
+</rss>

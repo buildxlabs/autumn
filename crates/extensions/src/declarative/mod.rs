@@ -27,7 +27,8 @@
 //!     (`application/x-www-form-urlencoded` unless `headers` sets
 //!     `Content-Type`).
 //! - `response`:
-//!   - `type` (required): `"html"` (CSS selectors) or `"json"` (paths).
+//!   - `type` (required): `"html"` (CSS selectors), `"xml"` (tag paths,
+//!     for RSS, Atom and Torznab feeds) or `"json"` (dot paths).
 //!   - `rows` (required): the selector or path of each row. A JSON path that
 //!     reaches an array yields its elements; `"$"` is the whole body. At most
 //!     [`MAX_SCANNED_ROWS`] rows are read.
@@ -42,11 +43,19 @@
 //!   - a selector string: the trimmed text of the first match (HTML) or the
 //!     value at the path (JSON);
 //!   - an object `{ selector?, attr?, all?, default?, filters? }`: no
-//!     `selector` reads the row itself; `attr` (HTML only) reads an attribute;
+//!     `selector` reads the row itself; `attr` (HTML and XML) reads an attribute;
 //!     `all: true` gives a list of every match (for `files`); `default` is
 //!     used when nothing (or only empty text) matches, before the filters;
 //!     `filters` run in order;
 //!   - a non-empty list of the above, tried in order until one gives a value.
+//!
+//! XML paths are child steps separated by `>`, from the document for `rows`
+//! (`rss > channel > item`) and from the row for fields (`title`,
+//! `torznab:attr[name=seeders]`). A step is a tag name exactly as the
+//! document writes it, namespace prefix included, with at most one
+//! `[attr=value]` condition (the value may be quoted). An element's text
+//! includes its descendants' text and CDATA, with entities resolved; RSS
+//! `<link>` text is kept.
 //!
 //! JSON paths are `a.b`, `a[0]`, `a[*].b` (every element) or `$`; JSON
 //! numbers and booleans pass through as they are, and `null` is absent.
@@ -81,11 +90,12 @@
 //! At run time a request failure fails the call like `autumn.http.fetch`
 //! does (`request: <kind>: <detail>`; `blocked` is reported as a network
 //! block), as does a non-2xx status (`response: HTTP <status>`) or a body
-//! that isn't JSON for a `json` source (`response: not JSON: …`).
+//! that doesn't parse (`response: not JSON: …`, `response: not XML: …`).
 
 mod extract;
 mod filter;
 mod template;
+mod xml;
 
 use std::collections::BTreeMap;
 
@@ -98,6 +108,7 @@ use self::{
     extract::{Document, JsonPath, Locator, Row, Spec},
     filter::{Filter, FilterContext, Raw},
     template::{Context, Template},
+    xml::{Element, XmlPath},
 };
 use crate::{
     error::ExtensionError,
@@ -171,6 +182,7 @@ enum Body {
 enum ResponseKind {
     Html,
     Json,
+    Xml,
 }
 
 impl Definition {
@@ -226,19 +238,19 @@ impl Definition {
         let kind = match optional_str(response, "type", "response")? {
             Some("html") => ResponseKind::Html,
             Some("json") => ResponseKind::Json,
-            Some("xml") => {
-                return Err(error(
-                    "response.type",
-                    "\"xml\" is not supported yet; use \"html\" or \"json\"",
-                ));
-            }
+            Some("xml") => ResponseKind::Xml,
             Some(other) => {
                 return Err(error(
                     "response.type",
-                    format!("{other:?} is not \"html\" or \"json\""),
+                    format!("{other:?} is not \"html\", \"xml\" or \"json\""),
                 ));
             }
-            None => return Err(error("response.type", "missing; use \"html\" or \"json\"")),
+            None => {
+                return Err(error(
+                    "response.type",
+                    "missing; use \"html\", \"xml\" or \"json\"",
+                ));
+            }
         };
         let rows = optional_str(response, "rows", "response")?
             .ok_or_else(|| error("response.rows", "missing"))
@@ -325,6 +337,15 @@ impl Definition {
                     return Ok(Vec::new());
                 };
                 Ok(self.map_rows(extract::html_rows(&document, selector), context))
+            }
+            ResponseKind::Xml => {
+                let root = Element::parse(&body)
+                    .map_err(|problem| runtime(format!("response: not XML: {problem}")))?;
+                self.check_error(&Document::Xml(&root))?;
+                let Locator::Xml(path) = &self.rows else {
+                    return Ok(Vec::new());
+                };
+                Ok(self.map_rows(extract::xml_rows(&root, path).into_iter(), context))
             }
             ResponseKind::Json => {
                 let root: Value = serde_json::from_str(&body)
@@ -508,6 +529,9 @@ fn locator(kind: ResponseKind, text: &str, path: &str) -> Result<Locator, Defini
         ResponseKind::Json => JsonPath::parse(text)
             .map(Locator::Json)
             .map_err(|problem| error(path, format!("not a valid JSON path: {problem}"))),
+        ResponseKind::Xml => XmlPath::parse(text)
+            .map(Locator::Xml)
+            .map_err(|problem| error(path, format!("not a valid XML path: {problem}"))),
     }
 }
 
@@ -555,7 +579,7 @@ fn spec(kind: ResponseKind, value: &Value, path: &str) -> Result<Spec, Definitio
     if attr.is_some() && kind == ResponseKind::Json {
         return Err(error(
             format!("{path}.attr"),
-            "only for html responses; a JSON path reads the value",
+            "only for html and xml responses; a JSON path reads the value",
         ));
     }
     let all = match object.get("all") {
