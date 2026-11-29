@@ -11,7 +11,7 @@ use domain::ExtensionId;
 use url::Url;
 
 use crate::{
-    actor::ProviderSource,
+    actor::{ProviderCode, ProviderSource},
     manifest::{Manifest, ManifestError, Payload},
 };
 
@@ -144,8 +144,8 @@ impl<'db> Packages<'db> {
         Ok(rows.into_iter().filter_map(package).collect())
     }
 
-    /// The Luau providers to run: enabled, not auto-disabled rows. A
-    /// declarative row is stored but not runnable yet (ADR 0016).
+    /// The providers to run, Luau and declarative: enabled, not
+    /// auto-disabled rows.
     ///
     /// # Errors
     ///
@@ -156,7 +156,8 @@ impl<'db> Packages<'db> {
             .await?
             .into_iter()
             .filter(|package| package.enabled && !package.auto_disabled)
-            .filter_map(|package| {
+            .map(|package| {
+                let setting_keys = package.manifest.setting_keys();
                 let Manifest {
                     id,
                     name,
@@ -165,15 +166,19 @@ impl<'db> Packages<'db> {
                     hosts,
                     ..
                 } = package.manifest;
-                match payload {
-                    Payload::Luau(source) => Some(ProviderSource {
-                        id,
-                        name,
-                        version: version.to_string(),
-                        source,
-                        hosts,
-                    }),
-                    Payload::Declarative(_) => None,
+                let source = match payload {
+                    Payload::Luau(source) => ProviderCode::Luau(source),
+                    Payload::Declarative(definition) => ProviderCode::Declarative {
+                        definition,
+                        settings: setting_keys,
+                    },
+                };
+                ProviderSource {
+                    id,
+                    name,
+                    version: version.to_string(),
+                    source,
+                    hosts,
                 }
             })
             .collect())

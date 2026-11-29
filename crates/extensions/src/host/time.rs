@@ -34,7 +34,7 @@ pub(super) fn module(build: &Builder<'_>) -> mlua::Result<Table> {
 }
 
 /// RFC 3339, RFC 2822, or a plain UTC date and time; `None` otherwise.
-fn parse(text: &str) -> Option<i64> {
+pub(crate) fn parse(text: &str) -> Option<i64> {
     let text = text.trim();
     OffsetDateTime::parse(text, &Rfc3339)
         .or_else(|_| OffsetDateTime::parse(text, &Rfc2822))

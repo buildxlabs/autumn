@@ -42,7 +42,7 @@ fn host_as(id: &str, lua: &str) -> ExtensionHost {
         id: ExtensionId::new(id),
         name: "Fetcher".to_owned(),
         version: "1.0.0".to_owned(),
-        source: lua.to_owned(),
+        source: lua.to_owned().into(),
         hosts: vec![DeclaredHost::parse("api.test").unwrap()],
     };
     ExtensionHost::start(vec![source], &client())

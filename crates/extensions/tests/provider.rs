@@ -24,7 +24,7 @@ fn source(id: &str, lua: &str) -> ProviderSource {
         id: ExtensionId::new(id),
         name: format!("{id} name"),
         version: "1.0.0".to_owned(),
-        source: lua.to_owned(),
+        source: lua.to_owned().into(),
         hosts: Vec::new(),
     }
 }

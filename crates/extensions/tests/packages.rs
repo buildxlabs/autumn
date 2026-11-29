@@ -31,7 +31,7 @@ fn manifest(id: &str, runtime: &str) -> String {
         ),
         _ => (
             "declarative",
-            json!({ "request": { "url": "https://nyaa.si/?q={keyword}" } }),
+            json!({ "request": { "url": "https://nyaa.si/?q={{ request.keyword }}" }, "response": { "type": "html", "rows": "tr" }, "fields": { "name": "td.name", "magnet_url": { "selector": "a.magnet", "attr": "href" } } }),
         ),
     };
     if let Some(object) = manifest.as_object_mut() {
@@ -114,14 +114,15 @@ async fn install_list_disable_and_uninstall() {
         .collect();
     assert_eq!(
         runnable,
-        [ExtensionId::new("luau-ext")],
-        "a declarative row is stored, not run yet"
+        [ExtensionId::new("decl-ext"), ExtensionId::new("luau-ext")],
+        "both runtimes are runnable"
     );
 
     let id = ExtensionId::new("luau-ext");
     packages.disable(&id, at(3)).await.unwrap();
-    assert!(
-        packages.runnable().await.unwrap().is_empty(),
+    assert_eq!(
+        packages.runnable().await.unwrap().len(),
+        1,
         "a disabled extension doesn't run"
     );
     assert_eq!(
@@ -130,7 +131,7 @@ async fn install_list_disable_and_uninstall() {
         "disable keeps the row"
     );
     packages.enable(&id, at(4)).await.unwrap();
-    assert_eq!(packages.runnable().await.unwrap().len(), 1);
+    assert_eq!(packages.runnable().await.unwrap().len(), 2);
 
     packages.uninstall(&id).await.unwrap();
     assert_eq!(packages.installed().await.unwrap().len(), 1);

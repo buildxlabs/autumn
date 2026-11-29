@@ -352,6 +352,13 @@ impl Manifest {
         let payload = payload(&mut object)?;
         let hosts = hosts(&object)?;
 
+        let settings = settings(&object)?;
+        if let Payload::Declarative(definition) = &payload {
+            let keys: Vec<String> = settings.iter().map(|field| field.key.clone()).collect();
+            crate::declarative::Definition::compile(definition, &keys)
+                .map_err(|error| invalid(format!("declarative.{}", error.path), error.problem))?;
+        }
+
         Ok(Self {
             id,
             name,
@@ -370,8 +377,17 @@ impl Manifest {
             notes: optional_str(&object, "notes")?,
             min_app_version,
             sha256: sha256(&object)?,
-            settings: settings(&object)?,
+            settings,
         })
+    }
+
+    /// The setting keys the manifest declares, in order.
+    #[must_use]
+    pub fn setting_keys(&self) -> Vec<String> {
+        self.settings
+            .iter()
+            .map(|field| field.key.clone())
+            .collect()
     }
 
     fn descriptor_object(&self) -> Map<String, Value> {

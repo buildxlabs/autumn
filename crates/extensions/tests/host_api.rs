@@ -58,7 +58,7 @@ async fn a_scraper_extracts_rows_from_a_recorded_listing() {
             id: ExtensionId::new("nyaa-html"),
             name: "Nyaa (HTML)".to_owned(),
             version: "1.0.0".to_owned(),
-            source,
+            source: source.into(),
             hosts: Vec::new(),
         }],
         &net::GuardedClient::new().unwrap(),

@@ -161,7 +161,7 @@ pub(super) fn build_url(base: &str, query: &Table) -> Result<String, HostError> 
 }
 
 /// Percent-encodes every byte outside RFC 3986's unreserved set.
-fn percent_encode(bytes: &[u8]) -> String {
+pub(crate) fn percent_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -175,7 +175,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 }
 
 /// Decodes `%XX` sequences; a malformed one is kept as written.
-fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some((&byte, tail)) = rest.split_first() {
