@@ -52,10 +52,6 @@ impl CallLog {
 
     /// Replaces the values redacted from every line (the extension's current
     /// `secret` settings); values under 4 characters are ignored.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the settings ticket (#304) fills the secret set")
-    )]
     pub(crate) fn set_secrets(&self, secrets: impl IntoIterator<Item = String>) {
         let mut secrets: Vec<String> = secrets
             .into_iter()

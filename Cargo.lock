@@ -2411,6 +2411,7 @@ dependencies = [
  "base64 0.22.1",
  "db",
  "domain",
+ "keyring",
  "mlua",
  "net",
  "quick-xml",

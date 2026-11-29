@@ -149,6 +149,10 @@ pub enum EngineError {
     /// for example because no installed extension has the id.
     #[error("the extension change failed: {0}")]
     Extension(#[from] extensions::PackageError),
+    /// An extension's settings could not be read or saved; the message names
+    /// the setting and why, for example `limit: must be at most 10`.
+    #[error("the extension settings failed: {0}")]
+    ExtensionSettings(#[from] extensions::SettingsError),
 }
 
 /// The engine's services: what the Anime Entry and Home screens call through
@@ -436,6 +440,50 @@ pub trait EngineServices: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// An extension's settings form: each manifest field with its saved
+    /// value, secrets reported as set or unset only, the LAN host exceptions
+    /// and whether it needs configuration (#307). The default is empty for
+    /// fakes.
+    fn extension_settings(
+        &self,
+        _id: ExtensionId,
+    ) -> BoxFuture<Result<Option<extensions::SettingsView>, EngineError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Checks and saves settings changes; nothing is saved when one is
+    /// refused. Secrets go to the OS keychain only. A filled-in required
+    /// field brings the extension's lane back on the next search. The default
+    /// is a no-op for fakes.
+    fn save_extension_settings(
+        &self,
+        _id: ExtensionId,
+        _changes: Vec<(String, extensions::SettingChange)>,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Lets the extension reach one LAN host (`nas.local`,
+    /// `192.168.1.5:9117`) from its next call. The default is a no-op for
+    /// fakes.
+    fn add_extension_lan_host(
+        &self,
+        _id: ExtensionId,
+        _host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Removes a LAN host exception from the extension's next call. The
+    /// default is a no-op for fakes.
+    fn remove_extension_lan_host(
+        &self,
+        _id: ExtensionId,
+        _host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// A torrent's file list, on demand for batch file pick (#221 Q7). The
     /// default is empty for fakes.
     fn torrent_files(
@@ -676,8 +724,9 @@ impl Engine {
         ));
         // Enabled Luau providers from `autumn.db` become search lanes; with
         // none installed, search runs the built-in indexers only.
+        let secrets: Arc<dyn extensions::SecretStore> = Arc::new(extensions::OsKeychain);
         let extensions =
-            Arc::new(runtime.block_on(ExtensionLanes::load(&db, http, events.clone())));
+            Arc::new(runtime.block_on(ExtensionLanes::load(&db, http, events.clone(), secrets)));
         let auto_select = Arc::new(RwLock::new(auto_selector(
             &client,
             &poster_cache,
@@ -852,10 +901,7 @@ impl Engine {
         let auto_select = Arc::clone(&self.auto_select);
         Box::pin(async move {
             extensions.apply(&id, change).await?;
-            let selector = auto_select.read().ok().map(|selector| selector.clone());
-            if let Some(selector) = selector {
-                selector.purge_provider(&id);
-            }
+            purge(&auto_select, &id);
             Ok(())
         })
     }
@@ -1440,6 +1486,46 @@ impl EngineServices for Engine {
         Box::pin(async move { Ok(extensions.clear_error(&id).await?) })
     }
 
+    fn extension_settings(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<extensions::SettingsView>, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(Some(extensions.settings(&id).await?)) })
+    }
+
+    fn save_extension_settings(
+        &self,
+        id: ExtensionId,
+        changes: Vec<(String, extensions::SettingChange)>,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        let auto_select = Arc::clone(&self.auto_select);
+        Box::pin(async move {
+            extensions.save_settings(&id, changes).await?;
+            purge(&auto_select, &id);
+            Ok(())
+        })
+    }
+
+    fn add_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.add_lan_host(&id, &host).await?) })
+    }
+
+    fn remove_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.remove_lan_host(&id, &host).await?) })
+    }
+
     fn torrent_files(
         &self,
         torrent: search::Torrent,
@@ -1618,6 +1704,14 @@ impl EngineServices for Engine {
 
 /// Renames one library file in the database, then on disk, rolling the row
 /// back when the disk rename fails.
+/// Drops `id`'s cached search rows from the current searcher (ADR 0011).
+fn purge(auto_select: &RwLock<AutoSelector>, id: &ExtensionId) {
+    let selector = auto_select.read().ok().map(|selector| selector.clone());
+    if let Some(selector) = selector {
+        selector.purge_provider(id);
+    }
+}
+
 async fn rename_file(db: Db, from: PathBuf, to: PathBuf) -> Result<usize, EngineError> {
     let Some(name) = to.file_name().and_then(OsStr::to_str) else {
         return Err(EngineError::InvalidPath(

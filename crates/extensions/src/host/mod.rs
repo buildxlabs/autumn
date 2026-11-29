@@ -6,13 +6,12 @@
 //! by [`RAISE`] so a failure reaches the script as a plain string error,
 //! `"<function>: <kind>: <detail>"`, which it can `pcall` and match on.
 //!
-//! `autumn.settings.get` (#304) is added by its own ticket; [`AUTUMN_D_LUAU`]
-//! already declares it.
 
 mod codec;
 mod html;
 mod http;
 mod log;
+mod settings;
 mod time;
 
 use mlua::{FromLuaMulti, Function, IntoLua, Lua, MultiValue, Table, Value};
@@ -20,6 +19,7 @@ use mlua::{FromLuaMulti, Function, IntoLua, Lua, MultiValue, Table, Value};
 pub(crate) use codec::{percent_decode, percent_encode};
 pub(crate) use http::{Http, Network, net_error};
 pub(crate) use log::CallLog;
+pub(crate) use settings::CallSettings;
 pub(crate) use time::parse as parse_time;
 
 /// The typed definitions of the whole `autumn` global, for the playground and
@@ -56,7 +56,6 @@ pub(crate) enum Kind {
     TooLarge,
     RateLimited,
     Parse,
-    #[expect(dead_code, reason = "raised by autumn.settings.get (#304)")]
     Keychain,
 }
 
@@ -218,7 +217,12 @@ fn argument_error(error: &mlua::Error) -> String {
 }
 
 /// Installs the frozen `autumn` global. Must run before `sandbox(true)`.
-pub(crate) fn install(lua: &Lua, log: &CallLog, http: &std::sync::Arc<Http>) -> mlua::Result<()> {
+pub(crate) fn install(
+    lua: &Lua,
+    log: &CallLog,
+    http: &std::sync::Arc<Http>,
+    settings: &std::sync::Arc<CallSettings>,
+) -> mlua::Result<()> {
     let build = Builder::new(lua)?;
     let autumn = lua.create_table()?;
     autumn.raw_set("http", http.module(&build)?)?;
@@ -230,6 +234,7 @@ pub(crate) fn install(lua: &Lua, log: &CallLog, http: &std::sync::Arc<Http>) -> 
     autumn.raw_set("crypto", codec::crypto(&build)?)?;
     autumn.raw_set("time", time::module(&build)?)?;
     autumn.raw_set("log", log.module(&build)?)?;
+    autumn.raw_set("settings", settings.module(&build)?)?;
     freeze(&autumn)?;
     lua.globals().raw_set("print", log.print(&build)?)?;
     lua.globals().raw_set("autumn", autumn)
@@ -268,7 +273,7 @@ pub(crate) mod test_support {
             hosts: ExtensionHosts::new("t", Vec::new()),
         };
         let http = Http::new(network, Arc::default());
-        install(&lua, &log, &http).unwrap();
+        install(&lua, &log, &http, &Arc::default()).unwrap();
         lua.sandbox(true).unwrap();
         (lua, log)
     }

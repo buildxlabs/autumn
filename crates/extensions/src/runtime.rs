@@ -13,9 +13,10 @@ use mlua::{Function, Lua, Table, Value, VmState};
 
 use crate::{
     error::ExtensionError,
-    host::{self, CallLog, Http, Network},
+    host::{self, CallLog, CallSettings, Http, Network},
     limits::{Kill, KillSwitch},
     provider::{ProviderRequest, ProviderTorrent},
+    settings::SettingsSnapshot,
 };
 
 /// Luau's error value for a failed allocation.
@@ -93,6 +94,7 @@ pub(crate) struct Vm {
     switch: Arc<KillSwitch>,
     log: CallLog,
     http: Arc<Http>,
+    settings: Arc<CallSettings>,
 }
 
 impl Vm {
@@ -112,6 +114,7 @@ impl Vm {
         switch: Arc<KillSwitch>,
         network: Network,
         prepare: Prepare,
+        snapshot: &SettingsSnapshot,
     ) -> Result<Self, ExtensionError> {
         let lua = Lua::new();
         let globals = lua.globals();
@@ -120,7 +123,8 @@ impl Vm {
         }
         let log = CallLog::new(id.clone());
         let http = Http::new(network, Arc::clone(&switch));
-        host::install(&lua, &log, &http)?;
+        let settings = Arc::new(CallSettings::default());
+        host::install(&lua, &log, &http, &settings)?;
         lua.load(KILL_GUARDS)
             .set_name("=autumn")
             .call::<()>(is_killed(&lua, &switch)?)?;
@@ -153,6 +157,7 @@ impl Vm {
         };
         let call = log.begin_call();
         http.begin_call();
+        begin_settings(&log, &http, &settings, snapshot);
         let provider = protected(&protected_call, chunk, Value::Nil).await;
         drop(call);
         let provider = blocked_as_network(&http, provider)?;
@@ -165,6 +170,7 @@ impl Vm {
             switch,
             log,
             http,
+            settings,
         })
     }
 
@@ -183,10 +189,12 @@ impl Vm {
     pub(crate) async fn search(
         &self,
         request: &ProviderRequest,
+        snapshot: &SettingsSnapshot,
     ) -> Result<Vec<ProviderTorrent>, ExtensionError> {
         let request = encode_request(&self.lua, request)?;
         let _call = self.log.begin_call();
         self.http.begin_call();
+        begin_settings(&self.log, &self.http, &self.settings, snapshot);
         let results = protected(
             &self.protected_call,
             self.search.clone(),
@@ -196,6 +204,19 @@ impl Vm {
         let results = blocked_as_network(&self.http, results)?;
         decode_results(&self.id, results)
     }
+}
+
+/// Points a call's settings, log redaction and LAN host exceptions at
+/// `snapshot`.
+fn begin_settings(
+    log: &CallLog,
+    http: &Http,
+    settings: &CallSettings,
+    snapshot: &SettingsSnapshot,
+) {
+    log.set_secrets(snapshot.secrets());
+    http.set_lan_exceptions(snapshot.lan());
+    settings.begin_call(snapshot.clone());
 }
 
 /// Reports an uncaught `blocked` error from `autumn.http.fetch` as

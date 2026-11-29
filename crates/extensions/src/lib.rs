@@ -15,6 +15,7 @@ mod manifest;
 mod package;
 mod provider;
 mod runtime;
+mod settings;
 
 pub use actor::{ExtensionHost, ProviderCode, ProviderInfo, ProviderSource};
 pub use declarative::MAX_SCANNED_ROWS;
@@ -27,3 +28,8 @@ pub use manifest::{
 };
 pub use package::{Package, PackageError, Packages};
 pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent};
+pub use settings::{
+    ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
+    OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,
+    SettingsSnapshot, SettingsSource, SettingsView, keychain_account, plan_migration, validate,
+};

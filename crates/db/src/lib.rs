@@ -6,6 +6,7 @@ mod availability;
 mod continuity;
 mod error;
 mod extension;
+mod extension_settings;
 mod local_file;
 mod local_list;
 mod media;
@@ -24,6 +25,7 @@ pub use availability::{AvailabilityIndexer, AvailabilityRecord, AvailabilityRepo
 pub use continuity::{Continuity, ContinuityRepo, ResumePoint};
 pub use error::DbError;
 pub use extension::{ExtensionRepo, InstalledExtension, NewExtension, StoredHealth};
+pub use extension_settings::ExtensionSettingsRepo;
 pub use local_file::{FileFlag, LocalFile, LocalFileRepo};
 pub use local_list::LocalListRepo;
 pub use media::{LinkConflict, MediaRepo, Minted};
@@ -73,6 +75,11 @@ impl Db {
     /// Installed extension packages.
     pub fn extensions(&self) -> ExtensionRepo<'_> {
         ExtensionRepo::new(&self.pool)
+    }
+
+    /// Installed extensions' non-secret settings and LAN host exceptions.
+    pub fn extension_settings(&self) -> ExtensionSettingsRepo<'_> {
+        ExtensionSettingsRepo::new(&self.pool)
     }
 
     /// Media identity and cross-references.
