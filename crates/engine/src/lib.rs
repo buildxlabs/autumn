@@ -153,6 +153,10 @@ pub enum EngineError {
     /// the setting and why, for example `limit: must be at most 10`.
     #[error("the extension settings failed: {0}")]
     ExtensionSettings(#[from] extensions::SettingsError),
+    /// A repository or install request failed; the message names the URL,
+    /// field or cause.
+    #[error("{0}")]
+    Repository(#[from] extensions::RepositoryError),
 }
 
 /// The engine's services: what the Anime Entry and Home screens call through
@@ -480,6 +484,72 @@ pub trait EngineServices: Send + Sync + 'static {
         &self,
         _id: ExtensionId,
         _host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Every added repository (#310). The default is empty for fakes.
+    fn repositories(&self) -> BoxFuture<Result<Vec<extensions::RepositorySummary>, EngineError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Adds an HTTPS repository index URL and fetches it; a failed fetch is
+    /// shown on the repository. The default refuses, for fakes.
+    fn add_repository(
+        &self,
+        url: String,
+    ) -> BoxFuture<Result<extensions::RepositorySummary, EngineError>> {
+        Box::pin(async move { Err(extensions::RepositoryError::UnknownRepository(url).into()) })
+    }
+
+    /// Removes a repository and its cached entries; extensions installed from
+    /// it stay installed. The default is a no-op for fakes.
+    fn remove_repository(&self, _url: String) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Shows or hides a repository's entries in the Marketplace. The default
+    /// is a no-op for fakes.
+    fn set_repository_visibility(
+        &self,
+        _url: String,
+        _visibility: db::Visibility,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Fetches a repository's index now. The default refuses, for fakes.
+    fn refresh_repository(
+        &self,
+        url: String,
+    ) -> BoxFuture<Result<extensions::RepositorySummary, EngineError>> {
+        Box::pin(async move { Err(extensions::RepositoryError::UnknownRepository(url).into()) })
+    }
+
+    /// Every entry of the shown repositories with its state; indexes older
+    /// than 15 minutes are fetched again first. The default is empty for
+    /// fakes.
+    fn marketplace(&self) -> BoxFuture<Result<Vec<extensions::MarketplaceEntry>, EngineError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetches, validates and load-checks a package for the install
+    /// confirmation, without installing it. The default refuses, for fakes.
+    fn prepare_extension_install(
+        &self,
+        source: extensions::InstallSource,
+    ) -> BoxFuture<Result<extensions::InstallOutcome, EngineError>> {
+        Box::pin(async move {
+            Err(extensions::RepositoryError::Package(format!("cannot install {source:?}")).into())
+        })
+    }
+
+    /// Installs a confirmed package, enabled; its lane answers the next
+    /// search unless it needs configuration. The default is a no-op for
+    /// fakes.
+    fn install_extension(
+        &self,
+        _prepared: extensions::PreparedInstall,
     ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
@@ -1524,6 +1594,87 @@ impl EngineServices for Engine {
     ) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
         Box::pin(async move { Ok(extensions.remove_lan_host(&id, &host).await?) })
+    }
+
+    fn repositories(&self) -> BoxFuture<Result<Vec<extensions::RepositorySummary>, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.repositories().list().await?) })
+    }
+
+    fn add_repository(
+        &self,
+        url: String,
+    ) -> BoxFuture<Result<extensions::RepositorySummary, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move {
+            Ok(extensions
+                .repositories()
+                .add(&url, std::time::SystemTime::now())
+                .await?)
+        })
+    }
+
+    fn remove_repository(&self, url: String) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.repositories().remove(&url).await?) })
+    }
+
+    fn set_repository_visibility(
+        &self,
+        url: String,
+        visibility: db::Visibility,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move {
+            Ok(extensions
+                .repositories()
+                .set_visibility(&url, visibility)
+                .await?)
+        })
+    }
+
+    fn refresh_repository(
+        &self,
+        url: String,
+    ) -> BoxFuture<Result<extensions::RepositorySummary, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move {
+            Ok(extensions
+                .repositories()
+                .refresh(&url, std::time::SystemTime::now())
+                .await?)
+        })
+    }
+
+    fn marketplace(&self) -> BoxFuture<Result<Vec<extensions::MarketplaceEntry>, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move {
+            Ok(extensions
+                .repositories()
+                .marketplace(std::time::SystemTime::now())
+                .await?)
+        })
+    }
+
+    fn prepare_extension_install(
+        &self,
+        source: extensions::InstallSource,
+    ) -> BoxFuture<Result<extensions::InstallOutcome, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.repositories().prepare(source).await?) })
+    }
+
+    fn install_extension(
+        &self,
+        prepared: extensions::PreparedInstall,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        let auto_select = Arc::clone(&self.auto_select);
+        Box::pin(async move {
+            let id = extensions.install(&prepared).await?;
+            purge(&auto_select, &id);
+            Ok(())
+        })
     }
 
     fn torrent_files(

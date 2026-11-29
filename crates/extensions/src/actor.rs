@@ -27,7 +27,7 @@ use crate::{
     limits::{KillSwitch, Limits, Metered, Watch},
     provider::{ProviderRequest, ProviderTorrent},
     runtime::{Prepare, Vm},
-    settings::{NoSettings, SettingsSource},
+    settings::{NoSettings, SettingsSnapshot, SettingsSource},
 };
 
 /// How many calls may wait for one extension before callers wait to queue.
@@ -273,6 +273,40 @@ impl ExtensionHost {
         Ok(())
     }
 
+    /// Loads `source`'s chunk once under the Phase 4 limits, without calling
+    /// `search`, so an install can refuse a provider that doesn't load
+    /// (#310). Top-level `autumn.settings.get` reads `settings`' defaults.
+    /// A declarative source is compiled instead, so a bad definition is
+    /// refused the same way.
+    ///
+    /// # Errors
+    ///
+    /// The load error: [`ExtensionError::Runtime`] for a compile error or a
+    /// raise, [`ExtensionError::InvalidProvider`] when the chunk returns no
+    /// `search` function, or a limit kill.
+    pub async fn check_load(
+        source: ProviderSource,
+        http: &GuardedClient,
+        settings: SettingsSnapshot,
+    ) -> Result<(), ExtensionError> {
+        let (_stop, stopping) = watch::channel(false);
+        let mut actor = Actor {
+            network: Network {
+                client: http.clone(),
+                hosts: ExtensionHosts::new(source.id.as_str(), source.hosts),
+            },
+            id: source.id,
+            source: source.source,
+            limits: Limits::PHASE_4,
+            prepare: |_| Ok(()),
+            settings: Arc::new(NoSettings),
+            stopping,
+            vm: None,
+            definition: None,
+        };
+        actor.load(&settings).await
+    }
+
     fn provider(&self, id: &ExtensionId) -> Result<&Provider, ExtensionError> {
         self.providers
             .iter()
@@ -332,6 +366,48 @@ impl Actor {
         queue.close();
         while let Some(call) = queue.recv().await {
             let _ = call.reply.send(Err(ExtensionError::Cancelled));
+        }
+    }
+
+    /// Builds the VM under the limits, as the first call would.
+    async fn load(&mut self, snapshot: &SettingsSnapshot) -> Result<(), ExtensionError> {
+        let source = match &self.source {
+            ProviderCode::Luau(source) => source,
+            ProviderCode::Declarative {
+                definition,
+                settings,
+            } => {
+                return Definition::compile(definition, settings)
+                    .map(drop)
+                    .map_err(|error| ExtensionError::InvalidProvider(error.to_string()));
+            }
+        };
+        let switch = Arc::new(KillSwitch::default());
+        let watch = Watch::start(
+            Arc::clone(&switch),
+            self.limits,
+            Arc::new(AtomicBool::new(false)),
+            self.stopping.clone(),
+        )?;
+        let run = Metered::new(&watch, async {
+            Vm::load(
+                self.id.clone(),
+                source,
+                self.limits.memory,
+                Arc::clone(&switch),
+                self.network.clone(),
+                self.prepare,
+                snapshot,
+            )
+            .await
+            .map(drop)
+        });
+        let outcome = tokio::time::timeout(self.limits.wall, run)
+            .await
+            .unwrap_or(Err(ExtensionError::WallTimeout));
+        match switch.reason() {
+            Some(kill) => Err(kill.into()),
+            None => outcome,
         }
     }
 

@@ -14,6 +14,7 @@ mod limits;
 mod manifest;
 mod package;
 mod provider;
+mod repository;
 mod runtime;
 mod settings;
 
@@ -28,6 +29,11 @@ pub use manifest::{
 };
 pub use package::{Package, PackageError, Packages};
 pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent};
+pub use repository::{
+    EntryProblem, EntryState, INDEX_SCHEMA_VERSION, INDEX_TTL, InstallOutcome, InstallSource,
+    InstallSummary, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES, MarketplaceEntry, Origin, PreparedInstall,
+    Repositories, RepositoryError, RepositorySummary,
+};
 pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,

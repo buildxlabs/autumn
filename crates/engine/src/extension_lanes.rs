@@ -24,9 +24,9 @@ use std::{
 use db::Db;
 use domain::{AppEvent, ExtensionHealth, ExtensionId};
 use extensions::{
-    ExtensionError, ExtensionHost, ExtensionSettings, HealthChange, HealthMonitor, PackageError,
-    Packages, ProviderRequest, ProviderTorrent, SecretStore, SettingChange, SettingsError,
-    SettingsView,
+    ExtensionError, ExtensionHost, ExtensionSettings, HealthChange, HealthMonitor, Origin,
+    PackageError, Packages, PreparedInstall, ProviderRequest, ProviderTorrent, Repositories,
+    RepositoryError, SecretStore, SettingChange, SettingsError, SettingsView,
 };
 use flume::Sender;
 use net::GuardedClient;
@@ -60,6 +60,10 @@ pub struct ExtensionSummary {
     /// A `required` setting has no value, so the extension gets no search
     /// calls until the user fills it in (#307).
     pub needs_configuration: bool,
+    /// The URL of the repository it was installed from, when the user has
+    /// since removed that repository (#310). It still runs, and skips update
+    /// checks until the URL is added again.
+    pub removed_origin: Option<String>,
 }
 
 /// The extension lanes `search` runs: the current host, swapped whole when an
@@ -78,6 +82,7 @@ pub(crate) struct ExtensionLanes {
     /// The engine's one client for extension traffic, shared by every host.
     http: GuardedClient,
     settings: ExtensionSettings,
+    repositories: Repositories,
 }
 
 #[derive(Debug, Clone)]
@@ -133,9 +138,37 @@ impl ExtensionLanes {
             db: db.clone(),
             health: HealthMonitor::new(db.clone()),
             events,
+            repositories: Repositories::new(db.clone(), http.clone()),
             http,
             settings,
         }
+    }
+
+    /// Lets repositories fetch `http://` loopback fixtures, for engine tests.
+    #[cfg(test)]
+    pub(crate) fn allow_http_repositories(mut self) -> Self {
+        self.repositories = self.repositories.allow_http();
+        self
+    }
+
+    /// The repository and Marketplace service.
+    pub(crate) fn repositories(&self) -> &Repositories {
+        &self.repositories
+    }
+
+    /// Installs a prepared package and starts its lane (unless it needs
+    /// configuration). The caller then purges its cached rows.
+    pub(crate) async fn install(
+        &self,
+        prepared: &PreparedInstall,
+    ) -> Result<ExtensionId, RepositoryError> {
+        let _serial = self.lifecycle.lock().await;
+        let manifest = self
+            .repositories
+            .commit(prepared, SystemTime::now())
+            .await?;
+        self.rebuild(&manifest.id).await?;
+        Ok(manifest.id)
     }
 
     /// Sets or clears the global outbound proxy for extension requests
@@ -216,6 +249,10 @@ impl ExtensionLanes {
     /// Every installed extension `db` can still load, by id, with its health.
     pub(crate) async fn installed(&self) -> Result<Vec<ExtensionSummary>, PackageError> {
         let mut health = self.health.all().await?;
+        let mut origins = self.repositories.origins().await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "extension origins could not be read");
+            HashMap::new()
+        });
         let mut listed = Vec::new();
         for package in Packages::new(&self.db).installed().await? {
             let id = package.manifest.id;
@@ -225,6 +262,10 @@ impl ExtensionLanes {
                 health: health.remove(&id).unwrap_or_default(),
                 traceback: self.health.traceback(&id),
                 needs_configuration: needs_configuration(&self.settings, &id).await,
+                removed_origin: match origins.remove(&id) {
+                    Some(Origin::RepositoryRemoved(url)) => Some(url),
+                    _ => None,
+                },
                 id,
                 name: package.manifest.name,
                 enabled: package.enabled,
@@ -568,7 +609,23 @@ mod tests {
 
     fn fixture_engine(runtime: &Runtime, paths: &AppPaths) -> (Engine, flume::Receiver<AppEvent>) {
         let (events, receiver) = flume::unbounded();
-        let engine = Engine::new(runtime, paths, events).expect("the engine");
+        let mut engine = Engine::new(runtime, paths, events.clone()).expect("the engine");
+        // Loopback fixtures and a memory keychain instead of the OS's.
+        let http = net::GuardedClient::builder()
+            .allow_loopback()
+            .static_dns([(
+                "repo.test",
+                vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            )])
+            .build()
+            .expect("the guarded client");
+        let lanes = runtime.block_on(ExtensionLanes::load(
+            &engine.db,
+            http,
+            events,
+            Arc::new(extensions::MemoryKeychain::default()),
+        ));
+        engine.extensions = Arc::new(lanes.allow_http_repositories());
         let lanes: Arc<dyn search::ProviderSet> = Arc::<ExtensionLanes>::clone(&engine.extensions);
         let searcher = Searcher::new(FixtureNyaa).with_providers(lanes);
         let selector = AutoSelector::new(
@@ -656,6 +713,7 @@ mod tests {
                 health: ExtensionHealth::Healthy,
                 traceback: None,
                 needs_configuration: false,
+                removed_origin: None,
             }]
         );
     }
@@ -953,5 +1011,86 @@ mod tests {
             .expect("the form")
             .expect("a view");
         assert_eq!(view.lan_hosts, ["nas.local:8080"]);
+    }
+
+    /// Serves a one-entry index and returns its URL.
+    fn serve_index(runtime: &Runtime, entry: &serde_json::Value) -> String {
+        let index = serde_json::json!({
+            "schema_version": 1, "name": "Fixture repo", "extensions": [entry],
+        })
+        .to_string();
+        runtime.block_on(async move {
+            let app = axum::Router::new().route(
+                "/index.json",
+                axum::routing::get(move || std::future::ready(index.clone())),
+            );
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("a port");
+            let port = listener.local_addr().expect("an address").port();
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("the server") });
+            format!("http://repo.test:{port}/index.json")
+        })
+    }
+
+    #[test]
+    fn an_extension_installed_from_a_repository_answers_the_next_search() {
+        let fixture = Fixture::start(&[]);
+        let entry: serde_json::Value =
+            serde_json::from_str(&fixed_provider("repo-ext", "[Repo] Frieren - 05"))
+                .expect("a manifest");
+        let url = serve_index(&fixture.runtime, &entry);
+        let rt = &fixture.runtime;
+
+        let added = rt
+            .block_on(fixture.engine.add_repository(url.clone()))
+            .expect("added");
+        assert_eq!((added.entries, added.error), (1, None));
+        let listed = rt.block_on(fixture.engine.marketplace()).expect("listed");
+        assert!(
+            matches!(&listed[..], [entry] if entry.state == extensions::EntryState::Installable),
+            "{listed:?}"
+        );
+
+        let outcome =
+            rt.block_on(fixture.engine.prepare_extension_install(
+                extensions::InstallSource::Entry {
+                    repository: url.clone(),
+                    id: "repo-ext".to_owned(),
+                },
+            ))
+            .expect("prepared");
+        let prepared = match outcome {
+            extensions::InstallOutcome::Ready(prepared) => Some(prepared),
+            _ => None,
+        }
+        .expect("nothing is installed yet, so it is ready");
+        rt.block_on(fixture.engine.install_extension(prepared))
+            .expect("installed");
+
+        let rows = rt
+            .block_on(Packages::new(&fixture.db).installed())
+            .expect("rows");
+        assert_eq!(
+            rows.iter()
+                .map(|package| (package.manifest.id.as_str(), package.origin_url.as_str()))
+                .collect::<Vec<_>>(),
+            [("repo-ext", url.as_str())]
+        );
+        let names: Vec<_> = extension_rows(&fixture.search())
+            .iter()
+            .map(|torrent| torrent.name.clone())
+            .collect();
+        assert_eq!(names, ["[Repo] Frieren - 05"]);
+
+        rt.block_on(fixture.engine.remove_repository(url.clone()))
+            .expect("removed");
+        assert_eq!(
+            summary(&fixture.installed(), "repo-ext")
+                .removed_origin
+                .as_deref(),
+            Some(url.as_str())
+        );
+        assert_eq!(extension_rows(&fixture.search()).len(), 1, "it still runs");
     }
 }
