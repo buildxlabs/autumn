@@ -263,8 +263,8 @@ pub struct InstallSummary {
 pub struct PreparedInstall {
     /// What to show before installing.
     pub summary: InstallSummary,
-    manifest_json: String,
-    repository: Option<String>,
+    pub(crate) manifest_json: String,
+    pub(crate) repository: Option<String>,
 }
 
 /// What preparing an install found.
@@ -296,9 +296,9 @@ pub enum Origin {
 
 /// One readable index.
 #[derive(Debug, Clone, PartialEq)]
-struct Index {
-    name: String,
-    entries: Vec<Value>,
+pub(crate) struct Index {
+    pub(crate) name: String,
+    pub(crate) entries: Vec<Value>,
 }
 
 /// The repositories in `autumn.db`, fetched through the guarded client.
@@ -650,7 +650,7 @@ impl Repositories {
 
     /// Fills in `payload` or `declarative` from `payload_url`, checking
     /// `sha256` when present.
-    async fn inline_payload(
+    pub(crate) async fn inline_payload(
         &self,
         mut object: Map<String, Value>,
     ) -> Result<Map<String, Value>, RepositoryError> {
@@ -693,7 +693,7 @@ impl Repositories {
 
     /// Normalizes `url`: lowercase scheme and host, no default port, no
     /// fragment, no trailing slash. A user name or password is refused.
-    fn normalize(&self, url: &str) -> Result<Url, RepositoryError> {
+    pub(crate) fn normalize(&self, url: &str) -> Result<Url, RepositoryError> {
         normalize_url(url.trim(), self.scheme)
     }
 
@@ -707,7 +707,11 @@ impl Repositories {
     }
 
     /// One GET through the guarded client, held to `url`'s own host.
-    async fn fetch(&self, url: &Url, max_bytes: u64) -> Result<Vec<u8>, RepositoryError> {
+    pub(crate) async fn fetch(
+        &self,
+        url: &Url,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, RepositoryError> {
         let fail = |reason: String| RepositoryError::Fetch {
             url: url.to_string(),
             reason,
@@ -760,7 +764,7 @@ fn normalize_url(input: &str, scheme: Scheme) -> Result<Url, RepositoryError> {
 }
 
 /// Parses an index envelope; entries are checked one by one later.
-fn parse_index(text: &str) -> Result<Index, RepositoryError> {
+pub(crate) fn parse_index(text: &str) -> Result<Index, RepositoryError> {
     let value: Value =
         serde_json::from_str(text).map_err(|error| RepositoryError::BadIndex(error.to_string()))?;
     let Value::Object(mut object) = value else {
@@ -834,7 +838,7 @@ fn entry(
 
 /// Validates an index entry. A `payload_url`-only entry is checked with a
 /// stand-in payload, since its payload is fetched only on install.
-fn check_entry(raw: &Value) -> Result<Manifest, EntryProblem> {
+pub(crate) fn check_entry(raw: &Value) -> Result<Manifest, EntryProblem> {
     let mut raw = raw.clone();
     if let Value::Object(object) = &mut raw
         && object.contains_key("payload_url")

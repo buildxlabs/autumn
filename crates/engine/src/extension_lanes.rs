@@ -26,7 +26,8 @@ use domain::{AppEvent, ExtensionHealth, ExtensionId};
 use extensions::{
     ExtensionError, ExtensionHost, ExtensionSettings, HealthChange, HealthMonitor, Origin,
     PackageError, Packages, PreparedInstall, ProviderRequest, ProviderTorrent, Repositories,
-    RepositoryError, SecretStore, SettingChange, SettingsError, SettingsView,
+    RepositoryError, SecretStore, SettingChange, SettingsError, SettingsView, UpdateCheck,
+    UpdateError, UpdateReview, Updates,
 };
 use flume::Sender;
 use net::GuardedClient;
@@ -83,6 +84,9 @@ pub(crate) struct ExtensionLanes {
     http: GuardedClient,
     settings: ExtensionSettings,
     repositories: Repositories,
+    updates: Updates,
+    /// The last pending-update count sent to the UI.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,35 @@ impl Lanes {
             providers: ExtensionProviders::new(host.clone(), hosts),
             host,
         }
+    }
+}
+
+/// Which update step [`ExtensionLanes::update`] runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UpdateStep {
+    /// Apply the pending update or replace.
+    Apply,
+    /// Restore the version the last update replaced.
+    Rollback,
+}
+
+/// Runs `job` once after `first`, then every `interval`, until the runtime
+/// shuts down. Engine update checks use [`extensions::FIRST_CHECK_DELAY`] and
+/// [`extensions::CHECK_INTERVAL`].
+pub(crate) async fn every<F, Fut>(
+    first: std::time::Duration,
+    interval: std::time::Duration,
+    mut job: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    tokio::time::sleep(first).await;
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        job().await;
     }
 }
 
@@ -139,6 +172,12 @@ impl ExtensionLanes {
             health: HealthMonitor::new(db.clone()),
             events,
             repositories: Repositories::new(db.clone(), http.clone()),
+            updates: Updates::new(
+                db.clone(),
+                Repositories::new(db.clone(), http.clone()),
+                settings.clone(),
+            ),
+            pending: Arc::default(),
             http,
             settings,
         }
@@ -148,7 +187,108 @@ impl ExtensionLanes {
     #[cfg(test)]
     pub(crate) fn allow_http_repositories(mut self) -> Self {
         self.repositories = self.repositories.allow_http();
+        self.updates = Updates::new(
+            self.db.clone(),
+            self.repositories.clone(),
+            self.settings.clone(),
+        );
         self
+    }
+
+    /// Checks every installed extension's origin for updates now, and sends
+    /// the pending count when it changed.
+    pub(crate) async fn check_updates(&self) -> Result<Vec<UpdateCheck>, UpdateError> {
+        let checks = self.updates.check(SystemTime::now()).await?;
+        self.publish_pending().await;
+        Ok(checks)
+    }
+
+    /// The extensions with a pending update or replace, with the version.
+    pub(crate) fn pending_updates(&self) -> Vec<(ExtensionId, String)> {
+        self.updates.pending()
+    }
+
+    /// The review of `id`'s pending update or replace.
+    pub(crate) async fn review_update(
+        &self,
+        id: &ExtensionId,
+    ) -> Result<UpdateReview, UpdateError> {
+        self.updates.review(id).await
+    }
+
+    /// Opens a replace review for an install's "needs replace" outcome.
+    pub(crate) async fn offer_replace(
+        &self,
+        prepared: &PreparedInstall,
+    ) -> Result<UpdateReview, UpdateError> {
+        let review = self.updates.offer_replace(prepared).await?;
+        self.publish_pending().await;
+        Ok(review)
+    }
+
+    /// Skips `id`'s offered version until a newer one.
+    pub(crate) async fn skip_update(&self, id: &ExtensionId) -> Result<(), UpdateError> {
+        self.updates.skip(id).await?;
+        self.publish_pending().await;
+        Ok(())
+    }
+
+    /// Applies `id`'s pending update or replace, or rolls it back: stops the
+    /// actor, runs the pipeline, then restarts the lanes whether it worked or
+    /// not, so a failure leaves the old version running. The caller purges
+    /// the search cache.
+    pub(crate) async fn update(
+        &self,
+        id: &ExtensionId,
+        step: UpdateStep,
+    ) -> Result<(), UpdateError> {
+        let _serial = self.lifecycle.lock().await;
+        let current = self.read();
+        if current.host.providers().any(|info| &info.id == id)
+            && let Err(error) = current.host.stop(id).await
+        {
+            tracing::debug!(extension = %id, %error, "the extension actor was already gone");
+        }
+        let was = self
+            .health
+            .all()
+            .await
+            .ok()
+            .and_then(|mut all| all.remove(id));
+        let outcome = match step {
+            UpdateStep::Apply => self.updates.apply(id, SystemTime::now()).await,
+            UpdateStep::Rollback => self.updates.rollback(id, SystemTime::now()).await,
+        };
+        if outcome.is_ok() {
+            self.health.forget(id);
+            if was.is_some_and(|health| health != ExtensionHealth::Healthy) {
+                let _ = self
+                    .events
+                    .send_async(AppEvent::ExtensionHealthChanged {
+                        id: id.clone(),
+                        health: ExtensionHealth::Healthy,
+                    })
+                    .await;
+            }
+        }
+        let rebuilt = self.rebuild(id).await;
+        self.publish_pending().await;
+        outcome?;
+        Ok(rebuilt?)
+    }
+
+    /// Sends the pending-update count when it changed.
+    async fn publish_pending(&self) {
+        let pending = self.updates.pending().len();
+        let before = self
+            .pending
+            .swap(pending, std::sync::atomic::Ordering::SeqCst);
+        if before != pending {
+            let _ = self
+                .events
+                .send_async(AppEvent::ExtensionUpdatesChanged { pending })
+                .await;
+        }
     }
 
     /// The repository and Marketplace service.
@@ -645,6 +785,7 @@ mod tests {
                     event,
                     AppEvent::ExtensionHealthChanged { .. }
                         | AppEvent::ExtensionAutoDisabled { .. }
+                        | AppEvent::ExtensionUpdatesChanged { .. }
                 ) && health.send(event).is_err()
                 {
                     return;
@@ -1015,14 +1156,22 @@ mod tests {
 
     /// Serves a one-entry index and returns its URL.
     fn serve_index(runtime: &Runtime, entry: &serde_json::Value) -> String {
-        let index = serde_json::json!({
-            "schema_version": 1, "name": "Fixture repo", "extensions": [entry],
-        })
-        .to_string();
-        runtime.block_on(async move {
+        serve_changing_index(runtime, entry).0
+    }
+
+    /// A one-entry index the test can change, and its URL.
+    fn serve_changing_index(
+        runtime: &Runtime,
+        entry: &serde_json::Value,
+    ) -> (String, Arc<std::sync::Mutex<String>>) {
+        let index = Arc::new(std::sync::Mutex::new(one_entry_index(entry)));
+        let served = Arc::clone(&index);
+        let url = runtime.block_on(async move {
             let app = axum::Router::new().route(
                 "/index.json",
-                axum::routing::get(move || std::future::ready(index.clone())),
+                axum::routing::get(move || {
+                    std::future::ready(served.lock().expect("the index lock").clone())
+                }),
             );
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -1030,7 +1179,24 @@ mod tests {
             let port = listener.local_addr().expect("an address").port();
             tokio::spawn(async move { axum::serve(listener, app).await.expect("the server") });
             format!("http://repo.test:{port}/index.json")
+        });
+        (url, index)
+    }
+
+    fn one_entry_index(entry: &serde_json::Value) -> String {
+        serde_json::json!({
+            "schema_version": 1, "name": "Fixture repo", "extensions": [entry],
         })
+        .to_string()
+    }
+
+    fn versioned(release: &str, version: &str) -> serde_json::Value {
+        let mut entry: serde_json::Value =
+            serde_json::from_str(&fixed_provider("up-ext", release)).expect("a manifest");
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("version".to_owned(), version.into());
+        }
+        entry
     }
 
     #[test]
@@ -1092,5 +1258,125 @@ mod tests {
             Some(url.as_str())
         );
         assert_eq!(extension_rows(&fixture.search()).len(), 1, "it still runs");
+    }
+
+    #[test]
+    fn an_update_applies_after_review_and_rolls_back() {
+        let fixture = Fixture::start(&[]);
+        let rt = &fixture.runtime;
+        let id = ExtensionId::new("up-ext");
+        let (url, index) = serve_changing_index(rt, &versioned("[Up] v1", "1.0.0"));
+        rt.block_on(fixture.engine.add_repository(url.clone()))
+            .expect("added");
+        let prepared =
+            match rt
+                .block_on(fixture.engine.prepare_extension_install(
+                    extensions::InstallSource::Entry {
+                        repository: url,
+                        id: "up-ext".to_owned(),
+                    },
+                ))
+                .expect("prepared")
+            {
+                extensions::InstallOutcome::Ready(prepared) => Some(prepared),
+                _ => None,
+            }
+            .expect("nothing is installed yet, so it is ready");
+        rt.block_on(fixture.engine.install_extension(prepared))
+            .expect("installed");
+        let names = |fixture: &Fixture| -> Vec<String> {
+            extension_rows(&fixture.search())
+                .iter()
+                .map(|torrent| torrent.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&fixture), ["[Up] v1"]);
+        fixture.health_events();
+
+        *index.lock().expect("the index lock") = one_entry_index(&versioned("[Up] v2", "2.0.0"));
+        let checks = rt
+            .block_on(fixture.engine.check_extension_updates())
+            .expect("checked");
+        assert!(
+            checks.iter().any(|check| check.state
+                == extensions::UpdateState::Offered {
+                    version: "2.0.0".to_owned()
+                }),
+            "{checks:?}"
+        );
+        assert_eq!(
+            rt.block_on(fixture.engine.extension_update_offers())
+                .expect("offers"),
+            [(id.clone(), "2.0.0".to_owned())]
+        );
+        let review = rt
+            .block_on(fixture.engine.review_extension_update(id.clone()))
+            .expect("the review");
+        assert!(review.new_payload.contains("[Up] v2"), "{review:?}");
+
+        let pending = |fixture: &Fixture| -> Vec<usize> {
+            std::iter::from_fn(|| {
+                fixture
+                    .events
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .ok()
+            })
+            .filter_map(|event| match event {
+                AppEvent::ExtensionUpdatesChanged { pending } => Some(pending),
+                _ => None,
+            })
+            .collect()
+        };
+        assert_eq!(pending(&fixture), [1], "the badge count, once");
+
+        rt.block_on(fixture.engine.apply_extension_update(id.clone()))
+            .expect("applied");
+        assert_eq!(
+            names(&fixture),
+            ["[Up] v2"],
+            "the new version answers, uncached"
+        );
+        assert_eq!(pending(&fixture), [0]);
+
+        rt.block_on(fixture.engine.rollback_extension(id.clone()))
+            .expect("rolled back");
+        assert_eq!(names(&fixture), ["[Up] v1"]);
+        let error = rt
+            .block_on(fixture.engine.rollback_extension(id))
+            .expect_err("one slot");
+        assert_eq!(
+            error.to_string(),
+            "the extension update failed: up-ext has no earlier version to roll back to"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_update_schedule_runs_after_start_and_every_12_hours() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&runs);
+        tokio::spawn(super::every(
+            extensions::FIRST_CHECK_DELAY,
+            extensions::CHECK_INTERVAL,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(())
+            },
+        ));
+        let at = |seconds: u64| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+        };
+        at(29).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "deferred past boot");
+        at(2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "shortly after start");
+        at(12 * 60 * 60 - 2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        at(2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "12 hours later");
+        at(12 * 60 * 60).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }

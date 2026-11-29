@@ -7,6 +7,7 @@ mod continuity;
 mod error;
 mod extension;
 mod extension_settings;
+mod extension_update;
 mod local_file;
 mod local_list;
 mod media;
@@ -27,6 +28,7 @@ pub use continuity::{Continuity, ContinuityRepo, ResumePoint};
 pub use error::DbError;
 pub use extension::{ExtensionRepo, InstalledExtension, NewExtension, StoredHealth};
 pub use extension_settings::ExtensionSettingsRepo;
+pub use extension_update::{ExtensionUpdateRepo, Rollback};
 pub use local_file::{FileFlag, LocalFile, LocalFileRepo};
 pub use local_list::LocalListRepo;
 pub use media::{LinkConflict, MediaRepo, Minted};
@@ -82,6 +84,11 @@ impl Db {
     /// Extension repositories and which one each install came from.
     pub fn repositories(&self) -> RepositoryRepo<'_> {
         RepositoryRepo::new(&self.pool)
+    }
+
+    /// Extension updates: the rollback slot and the skipped version.
+    pub fn extension_updates(&self) -> ExtensionUpdateRepo<'_> {
+        ExtensionUpdateRepo::new(&self.pool)
     }
 
     /// Installed extensions' non-secret settings and LAN host exceptions.

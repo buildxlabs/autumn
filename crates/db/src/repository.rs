@@ -214,6 +214,20 @@ impl<'a> RepositoryRepo<'a> {
         Ok(())
     }
 
+    /// Forgets which repository `id` came from, when a replace installs it
+    /// from a direct manifest URL instead.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlx`] when the query fails.
+    pub async fn forget_install(&self, id: &ExtensionId) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM repository_installs WHERE extension_id = ?")
+            .bind(id.as_str())
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Each installed extension that came from a repository, with that
     /// repository's URL.
     ///

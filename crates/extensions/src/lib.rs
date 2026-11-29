@@ -17,6 +17,7 @@ mod provider;
 mod repository;
 mod runtime;
 mod settings;
+mod updates;
 
 pub use actor::{ExtensionHost, ProviderCode, ProviderInfo, ProviderSource};
 pub use declarative::MAX_SCANNED_ROWS;
@@ -38,4 +39,8 @@ pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,
     SettingsSnapshot, SettingsSource, SettingsView, keychain_account, plan_migration, validate,
+};
+pub use updates::{
+    CHECK_INTERVAL, FIRST_CHECK_DELAY, HostDiff, SettingsDiff, UpdateCheck, UpdateError,
+    UpdateReview, UpdateState, Updates, host_diff, is_newer, settings_diff,
 };

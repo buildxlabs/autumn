@@ -40,7 +40,7 @@ use domain::{
     AppEvent, ExtensionId, ExternalId, InfoHash, ListEntry, ListStatus, MediaId, MediaKind,
     PlaybackControl, StreamSource, TorrentFileRow, TorrentLink, TorrentListRow, TorrentOrigin,
 };
-use extension_lanes::{Change, ExtensionLanes};
+use extension_lanes::{Change, ExtensionLanes, UpdateStep};
 use flume::Sender;
 use metadata::{
     Aging, AiringEpisode, AniList, AniZip, CatalogCache, HomeLoad, Load, Media as EpisodeMetadata,
@@ -157,6 +157,10 @@ pub enum EngineError {
     /// field or cause.
     #[error("{0}")]
     Repository(#[from] extensions::RepositoryError),
+    /// An update, skip, rollback or replace failed; the old version stays
+    /// installed and running.
+    #[error("the extension update failed: {0}")]
+    Update(#[from] extensions::UpdateError),
 }
 
 /// The engine's services: what the Anime Entry and Home screens call through
@@ -554,6 +558,59 @@ pub trait EngineServices: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Checks every installed extension's origin for updates now (#311). The
+    /// default is empty for fakes.
+    fn check_extension_updates(
+        &self,
+    ) -> BoxFuture<Result<Vec<extensions::UpdateCheck>, EngineError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The extensions with a pending update or replace, with the offered
+    /// version, for the badge. The default is empty for fakes.
+    fn extension_update_offers(
+        &self,
+    ) -> BoxFuture<Result<Vec<(ExtensionId, String)>, EngineError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// What `id`'s pending update changes, for the review. The default
+    /// refuses, for fakes.
+    fn review_extension_update(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
+        Box::pin(async move { Err(extensions::UpdateError::NoOffer(id).into()) })
+    }
+
+    /// Applies `id`'s reviewed update or replace. The default is a no-op for
+    /// fakes.
+    fn apply_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Skips `id`'s offered version until a newer one. The default is a no-op
+    /// for fakes.
+    fn skip_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Restores the version `id`'s last update replaced, with no review. The
+    /// default is a no-op for fakes.
+    fn rollback_extension(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Opens the review of a replace, for an install's `NeedsReplace`
+    /// outcome; [`Self::apply_extension_update`] then replaces it. The
+    /// default refuses, for fakes.
+    fn replace_extension(
+        &self,
+        prepared: extensions::PreparedInstall,
+    ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
+        Box::pin(async move { Err(extensions::UpdateError::NoOffer(prepared.summary.id).into()) })
+    }
+
     /// A torrent's file list, on demand for batch file pick (#221 Q7). The
     /// default is empty for fakes.
     fn torrent_files(
@@ -797,6 +854,20 @@ impl Engine {
         let secrets: Arc<dyn extensions::SecretStore> = Arc::new(extensions::OsKeychain);
         let extensions =
             Arc::new(runtime.block_on(ExtensionLanes::load(&db, http, events.clone(), secrets)));
+        // Update checks run shortly after start, then every 12 hours (#311).
+        let checker = Arc::clone(&extensions);
+        runtime.spawn(extension_lanes::every(
+            extensions::FIRST_CHECK_DELAY,
+            extensions::CHECK_INTERVAL,
+            move || {
+                let checker = Arc::clone(&checker);
+                async move {
+                    if let Err(error) = checker.check_updates().await {
+                        tracing::warn!(%error, "the extension update check failed");
+                    }
+                }
+            },
+        ));
         let auto_select = Arc::new(RwLock::new(auto_selector(
             &client,
             &poster_cache,
@@ -973,6 +1044,18 @@ impl Engine {
             extensions.apply(&id, change).await?;
             purge(&auto_select, &id);
             Ok(())
+        })
+    }
+
+    /// Runs an update step for `id`, then drops its cached search rows. The
+    /// cache is purged even when the step failed, since the lanes restarted.
+    fn run_update(&self, id: ExtensionId, step: UpdateStep) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        let auto_select = Arc::clone(&self.auto_select);
+        Box::pin(async move {
+            let outcome = extensions.update(&id, step).await;
+            purge(&auto_select, &id);
+            Ok(outcome?)
         })
     }
 
@@ -1675,6 +1758,49 @@ impl EngineServices for Engine {
             purge(&auto_select, &id);
             Ok(())
         })
+    }
+
+    fn check_extension_updates(
+        &self,
+    ) -> BoxFuture<Result<Vec<extensions::UpdateCheck>, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.check_updates().await?) })
+    }
+
+    fn extension_update_offers(
+        &self,
+    ) -> BoxFuture<Result<Vec<(ExtensionId, String)>, EngineError>> {
+        let offers = self.extensions.pending_updates();
+        Box::pin(async move { Ok(offers) })
+    }
+
+    fn review_extension_update(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.review_update(&id).await?) })
+    }
+
+    fn apply_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Apply)
+    }
+
+    fn skip_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.skip_update(&id).await?) })
+    }
+
+    fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Rollback)
+    }
+
+    fn replace_extension(
+        &self,
+        prepared: extensions::PreparedInstall,
+    ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { Ok(extensions.offer_replace(&prepared).await?) })
     }
 
     fn torrent_files(
