@@ -557,6 +557,38 @@ impl ExtensionSettings {
         self.store(id, &plan.values).await
     }
 
+    /// The non-secret rows `id` keeps when its schema moves from `old` to
+    /// `new`, encoded for storage, and the secret keys to delete after the
+    /// update commits.
+    pub(crate) async fn migration_rows(
+        &self,
+        id: &ExtensionId,
+        old: &[SettingField],
+        new: &[SettingField],
+    ) -> Result<(BTreeMap<String, String>, Vec<String>), SettingsError> {
+        let plan = plan_migration(old, new, self.values(id, old).await?);
+        let rows = plan
+            .values
+            .iter()
+            .filter_map(|(key, value)| {
+                serde_json::to_string(value)
+                    .ok()
+                    .map(|text| (key.clone(), text))
+            })
+            .collect();
+        Ok((rows, plan.delete_secrets))
+    }
+
+    /// Deletes one secret's keychain entry.
+    pub(crate) async fn delete_secret(
+        &self,
+        id: &ExtensionId,
+        key: &str,
+    ) -> Result<(), SettingsError> {
+        self.keychain(id, key, |store, account| store.delete(account))
+            .await
+    }
+
     /// The snapshot one call of `id` reads.
     async fn take_snapshot(&self, id: &ExtensionId) -> Result<SettingsSnapshot, SettingsError> {
         let fields = self.fields(id).await?;

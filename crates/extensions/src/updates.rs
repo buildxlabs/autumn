@@ -1,0 +1,633 @@
+//! Reviewed updates, skip, one-slot rollback and cross-origin replace
+//! (#311, ADR 0013, #266 §2 and §4).
+//!
+//! What an extension author can expect:
+//!
+//! - Autumn checks each installed extension's own origin shortly after start,
+//!   every 12 hours, and when the user asks: the repository it came from
+//!   (matched by `id`), or the manifest URL it was installed from. An
+//!   extension whose repository was removed is not checked.
+//! - A version is offered only when it is strictly higher by `SemVer`
+//!   precedence (`+build` metadata is ignored, so `1.0.0+2` is not newer than
+//!   `1.0.0`). A higher version this Autumn can't run is shown as
+//!   `<version> needs a newer Autumn` and never offered.
+//! - Before the user sees an offer, its manifest and payload are fetched and
+//!   validated like an install (size caps, schema, `sha256`).
+//! - The user reviews the change before it applies: the version and `notes`,
+//!   hosts added or widened (shown as a permission change) and removed,
+//!   settings changes (new required keys, removed keys, type changes, secrets
+//!   that will be cleared), and the old and new payload side by side.
+//! - Applying keeps the previous version for one rollback, migrates settings
+//!   by `(key, type)`, clears the extension's health, and restarts it. A
+//!   failure leaves the old version installed and running.
+//! - Skipping a version hides it until a newer one appears.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    mem,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime},
+};
+
+use db::{Db, NewExtension, Rollback};
+use domain::ExtensionId;
+use semver::Version;
+use serde_json::Value;
+
+use crate::{
+    manifest::{Manifest, ManifestError, Payload, SettingField, SettingKind},
+    package::{PackageError, Packages},
+    repository::{
+        EntryProblem, MAX_MANIFEST_BYTES, PreparedInstall, Repositories, RepositoryError,
+        check_entry, parse_index,
+    },
+    settings::{ExtensionSettings, SettingsError},
+};
+
+/// How long after start the first update check runs.
+pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
+/// How often updates are checked after that.
+pub const CHECK_INTERVAL: Duration = Duration::from_hours(12);
+
+/// Why an update request failed. Each message names the extension or cause.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum UpdateError {
+    /// No update or replace is pending for this extension.
+    #[error("no update is pending for {0}")]
+    NoOffer(ExtensionId),
+    /// No earlier version is kept for this extension.
+    #[error("{0} has no earlier version to roll back to")]
+    NoRollback(ExtensionId),
+    /// Fetching or validating the candidate failed.
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+    /// The stored or candidate manifest breaks a rule.
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    /// Migrating settings failed.
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    /// The database failed; nothing was changed.
+    #[error("{0}")]
+    Package(String),
+}
+
+impl From<PackageError> for UpdateError {
+    fn from(error: PackageError) -> Self {
+        Self::Package(error.to_string())
+    }
+}
+
+impl From<db::DbError> for UpdateError {
+    fn from(error: db::DbError) -> Self {
+        PackageError::from(error).into()
+    }
+}
+
+/// Whether `candidate` is strictly newer than `installed`, ignoring `+build`.
+#[must_use]
+pub fn is_newer(installed: &Version, candidate: &Version) -> bool {
+    candidate.cmp_precedence(installed).is_gt()
+}
+
+/// What one extension's update check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UpdateState {
+    /// The origin lists nothing newer.
+    UpToDate,
+    /// A newer, validated version is ready to review.
+    Offered {
+        /// The offered version.
+        version: String,
+    },
+    /// A newer version exists, but this Autumn can't run it.
+    Incompatible {
+        /// That version.
+        version: String,
+        /// `<version> needs a newer Autumn`, or why it can't run.
+        reason: String,
+    },
+    /// The user skipped this version.
+    Skipped {
+        /// The skipped version.
+        version: String,
+    },
+    /// Its repository was removed, so it isn't checked.
+    OriginRemoved,
+    /// The check failed, for example `could not fetch <url>: HTTP 404`.
+    Failed(String),
+}
+
+/// One extension's update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateCheck {
+    /// The extension.
+    pub id: ExtensionId,
+    /// Its installed version.
+    pub installed: String,
+    /// What the check found.
+    pub state: UpdateState,
+}
+
+/// How the extension's declared hosts change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HostDiff {
+    /// New hosts it may contact.
+    pub added: Vec<String>,
+    /// Hosts widened to a wildcard, as `(old, new)`: a permission change.
+    pub widened: Vec<(String, String)>,
+    /// Hosts it no longer contacts.
+    pub removed: Vec<String>,
+}
+
+/// How the extension's settings schema changes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SettingsDiff {
+    /// New `required` keys the user must fill in.
+    pub added_required: Vec<String>,
+    /// Keys that go away, with their values.
+    pub removed: Vec<String>,
+    /// Keys whose type changes, so their values are cleared.
+    pub retyped: Vec<String>,
+    /// Secrets that will be deleted from the keychain.
+    pub secrets_cleared: Vec<String>,
+}
+
+/// What the user reviews before an update or replace applies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateReview {
+    /// The extension.
+    pub id: ExtensionId,
+    /// The installed version.
+    pub from_version: String,
+    /// The version that would be installed.
+    pub to_version: String,
+    /// The new version's `notes`.
+    pub notes: Option<String>,
+    /// For a replace, the origin change as `(old, new)`.
+    pub origin_change: Option<(String, String)>,
+    /// The declared-host changes.
+    pub hosts: HostDiff,
+    /// The settings-schema changes.
+    pub settings: SettingsDiff,
+    /// The installed payload: Luau source, or the declarative definition as
+    /// pretty JSON.
+    pub old_payload: String,
+    /// The new payload, in the same form.
+    pub new_payload: String,
+}
+
+/// A validated candidate waiting for review.
+#[derive(Debug, Clone)]
+struct Offer {
+    manifest: Manifest,
+    origin: String,
+    repository: Option<String>,
+    replace: bool,
+}
+
+/// Update checks and the apply, skip and rollback pipeline.
+///
+/// Cloning is cheap and shares the pending offers.
+#[derive(Debug, Clone)]
+pub struct Updates {
+    db: Db,
+    repositories: Repositories,
+    settings: ExtensionSettings,
+    offers: Arc<Mutex<BTreeMap<ExtensionId, Offer>>>,
+}
+
+impl Updates {
+    /// Updates over the packages in `db`, fetched through `repositories`.
+    #[must_use]
+    pub fn new(db: Db, repositories: Repositories, settings: ExtensionSettings) -> Self {
+        Self {
+            db,
+            repositories,
+            settings,
+            offers: Arc::default(),
+        }
+    }
+
+    /// Checks every installed extension's origin now. Offers are kept in
+    /// memory until applied, skipped or superseded.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::Package`] when the database fails; a failed fetch is
+    /// that extension's [`UpdateState::Failed`].
+    pub async fn check(&self, now: SystemTime) -> Result<Vec<UpdateCheck>, UpdateError> {
+        let repositories: HashSet<String> = self
+            .db
+            .repositories()
+            .list()
+            .await?
+            .into_iter()
+            .map(|row| row.url)
+            .collect();
+        let installs = self.db.repositories().installs().await?;
+        let mut checks = Vec::new();
+        for package in Packages::new(&self.db).installed().await? {
+            let id = package.manifest.id.clone();
+            let installed = package.manifest.version.clone();
+            let origin = package.origin_url.clone();
+            let state = if repositories.contains(&origin) {
+                self.check_one(&package.manifest, &origin, Some(&origin), now)
+                    .await
+            } else if installs.get(&id) == Some(&origin) {
+                UpdateState::OriginRemoved
+            } else {
+                self.check_one(&package.manifest, &origin, None, now).await
+            };
+            if !matches!(state, UpdateState::Offered { .. }) {
+                let mut offers = self.lock();
+                if offers.get(&id).is_some_and(|offer| !offer.replace) {
+                    offers.remove(&id);
+                }
+            }
+            checks.push(UpdateCheck {
+                id,
+                installed: installed.to_string(),
+                state,
+            });
+        }
+        Ok(checks)
+    }
+
+    /// The extensions with a pending update or replace, with the offered
+    /// version.
+    #[must_use]
+    pub fn pending(&self) -> Vec<(ExtensionId, String)> {
+        self.lock()
+            .iter()
+            .map(|(id, offer)| (id.clone(), offer.manifest.version.to_string()))
+            .collect()
+    }
+
+    /// The review of `id`'s pending update or replace.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::NoOffer`], or a database or stored-manifest error.
+    pub async fn review(&self, id: &ExtensionId) -> Result<UpdateReview, UpdateError> {
+        let offer = self.offer(id)?;
+        let (installed, origin) = self.installed(id).await?;
+        Ok(review(&installed, &origin, &offer))
+    }
+
+    /// Opens a review for the "needs replace" outcome of an install: the same
+    /// id from another origin. [`Self::apply`] then replaces it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::review`].
+    pub async fn offer_replace(
+        &self,
+        prepared: &PreparedInstall,
+    ) -> Result<UpdateReview, UpdateError> {
+        let manifest = Manifest::parse(&prepared.manifest_json)?;
+        let id = manifest.id.clone();
+        self.lock().insert(
+            id.clone(),
+            Offer {
+                manifest,
+                origin: prepared.summary.origin_url.clone(),
+                repository: prepared.repository.clone(),
+                replace: true,
+            },
+        );
+        self.review(&id).await
+    }
+
+    /// Applies `id`'s pending offer: snapshots the old package for one
+    /// rollback, writes the new one and its migrated settings in one
+    /// transaction, then deletes cleared secrets. On failure nothing changes
+    /// and the offer stays pending.
+    ///
+    /// The caller stops the actor first, then purges the search cache, forgets
+    /// health and restarts it.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::NoOffer`], or the error that stopped the apply.
+    pub async fn apply(&self, id: &ExtensionId, now: SystemTime) -> Result<(), UpdateError> {
+        let offer = self.offer(id)?;
+        let (installed, _) = self.installed(id).await?;
+        self.write(
+            &installed.settings,
+            &offer.manifest,
+            &offer.origin,
+            Rollback::Snapshot,
+            now,
+        )
+        .await?;
+        let repositories = self.db.repositories();
+        match &offer.repository {
+            Some(url) => repositories.record_install(id, url).await?,
+            None if offer.replace => repositories.forget_install(id).await?,
+            None => {}
+        }
+        self.lock().remove(id);
+        Ok(())
+    }
+
+    /// Skips `id`'s offered version until a newer one appears.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::NoOffer`], or a database error.
+    pub async fn skip(&self, id: &ExtensionId) -> Result<(), UpdateError> {
+        let offer = self.offer(id)?;
+        self.db
+            .extension_updates()
+            .skip(id, &offer.manifest.version.to_string())
+            .await?;
+        self.lock().remove(id);
+        Ok(())
+    }
+
+    /// Restores the package the last update replaced, with no review, and
+    /// migrates settings back. A secret the update deleted stays unset, so
+    /// a required one leaves the extension in needs configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::NoRollback`], or the error that stopped it.
+    pub async fn rollback(&self, id: &ExtensionId, now: SystemTime) -> Result<(), UpdateError> {
+        let slot = self
+            .db
+            .extension_updates()
+            .rollback_slot(id)
+            .await?
+            .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+        let previous = Manifest::from_stored(&slot.manifest_json, &slot.payload)?;
+        let (installed, _) = self.installed(id).await?;
+        self.write(
+            &installed.settings,
+            &previous,
+            &slot.origin_url,
+            Rollback::Clear,
+            now,
+        )
+        .await?;
+        self.lock().remove(id);
+        Ok(())
+    }
+
+    /// Checks one extension against its origin.
+    async fn check_one(
+        &self,
+        installed: &Manifest,
+        origin: &str,
+        repository: Option<&str>,
+        now: SystemTime,
+    ) -> UpdateState {
+        match self.candidate(installed, origin, repository, now).await {
+            Ok(state) => state,
+            Err(error) => UpdateState::Failed(error.to_string()),
+        }
+    }
+
+    async fn candidate(
+        &self,
+        installed: &Manifest,
+        origin: &str,
+        repository: Option<&str>,
+        now: SystemTime,
+    ) -> Result<UpdateState, UpdateError> {
+        let id = &installed.id;
+        let raw = if let Some(url) = repository {
+            let summary = self.repositories.refresh(url, now).await?;
+            let row = self.db.repositories().get(&summary.url).await?;
+            let index = row
+                .and_then(|row| row.index_json)
+                .map(|text| parse_index(&text))
+                .transpose()?;
+            let Some(raw) = index.and_then(|index| {
+                index
+                    .entries
+                    .into_iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            }) else {
+                return Ok(UpdateState::UpToDate);
+            };
+            raw
+        } else {
+            let url = self.repositories.normalize(origin)?;
+            let body = self.repositories.fetch(&url, MAX_MANIFEST_BYTES).await?;
+            serde_json::from_slice(&body).map_err(|error| ManifestError::Json(error.to_string()))?
+        };
+        let Some(version) = raw
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(|version| Version::parse(version).ok())
+        else {
+            return Ok(UpdateState::Failed(
+                "version: the origin lists no valid version".to_owned(),
+            ));
+        };
+        if !is_newer(&installed.version, &version) {
+            return Ok(UpdateState::UpToDate);
+        }
+        match check_entry(&raw) {
+            Err(EntryProblem::Incompatible(_)) => {
+                return Ok(UpdateState::Incompatible {
+                    version: version.to_string(),
+                    reason: format!("{version} needs a newer Autumn"),
+                });
+            }
+            Err(EntryProblem::Invalid(reason)) => return Ok(UpdateState::Failed(reason)),
+            Ok(_) => {}
+        }
+        let skipped = self.db.extension_updates().skipped(id).await?;
+        if let Some(skipped) = skipped
+            .as_deref()
+            .and_then(|text| Version::parse(text).ok())
+            && !is_newer(&skipped, &version)
+        {
+            return Ok(UpdateState::Skipped {
+                version: skipped.to_string(),
+            });
+        }
+        let Value::Object(object) = raw else {
+            return Ok(UpdateState::Failed("expected a manifest object".to_owned()));
+        };
+        let object = self.repositories.inline_payload(object).await?;
+        let manifest = Manifest::parse(&Value::Object(object).to_string())?;
+        self.lock().insert(
+            id.clone(),
+            Offer {
+                manifest,
+                origin: origin.to_owned(),
+                repository: repository.map(str::to_owned),
+                replace: false,
+            },
+        );
+        Ok(UpdateState::Offered {
+            version: version.to_string(),
+        })
+    }
+
+    /// Writes `next` over the installed package with migrated settings, then
+    /// deletes cleared secrets.
+    async fn write(
+        &self,
+        current: &[SettingField],
+        next: &Manifest,
+        origin: &str,
+        rollback: Rollback,
+        now: SystemTime,
+    ) -> Result<(), UpdateError> {
+        let id = &next.id;
+        let (rows, delete) = self
+            .settings
+            .migration_rows(id, current, &next.settings)
+            .await?;
+        let package = NewExtension {
+            id: id.clone(),
+            origin_url: origin.to_owned(),
+            version: next.version.to_string(),
+            kind: next.kind.as_str().to_owned(),
+            runtime: next.payload.runtime().to_owned(),
+            manifest_json: next.descriptor(),
+            payload: next.payload.to_stored(),
+        };
+        self.db
+            .extension_updates()
+            .apply(&package, &rows, rollback, now)
+            .await?;
+        for key in delete {
+            if let Err(error) = self.settings.delete_secret(id, &key).await {
+                tracing::warn!(extension = %id, %error, "a cleared secret was not deleted from the keychain");
+            }
+        }
+        Ok(())
+    }
+
+    async fn installed(&self, id: &ExtensionId) -> Result<(Manifest, String), UpdateError> {
+        let row = self
+            .db
+            .extensions()
+            .get(id)
+            .await?
+            .ok_or_else(|| PackageError::NotInstalled(id.clone()))?;
+        let manifest = Manifest::from_stored(&row.package.manifest_json, &row.package.payload)?;
+        Ok((manifest, row.package.origin_url))
+    }
+
+    fn offer(&self, id: &ExtensionId) -> Result<Offer, UpdateError> {
+        self.lock()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| UpdateError::NoOffer(id.clone()))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<ExtensionId, Offer>> {
+        self.offers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn review(installed: &Manifest, origin: &str, offer: &Offer) -> UpdateReview {
+    let next = &offer.manifest;
+    UpdateReview {
+        id: next.id.clone(),
+        from_version: installed.version.to_string(),
+        to_version: next.version.to_string(),
+        notes: next.notes.clone(),
+        origin_change: (offer.origin != origin).then(|| (origin.to_owned(), offer.origin.clone())),
+        hosts: host_diff(
+            &installed
+                .hosts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            &next
+                .hosts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        ),
+        settings: settings_diff(&installed.settings, &next.settings),
+        old_payload: payload_text(&installed.payload),
+        new_payload: payload_text(&next.payload),
+    }
+}
+
+/// Whether host pattern `pattern` covers `host` (an exact host or another
+/// pattern).
+fn covers(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => {
+            let host = host.strip_prefix("*.").unwrap_or(host);
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        }
+        None => pattern == host,
+    }
+}
+
+/// Compares declared hosts: a new wildcard that covers an old host is a
+/// widening, any other new host is added, and an old host nothing new covers
+/// is removed.
+#[must_use]
+pub fn host_diff(old: &[String], new: &[String]) -> HostDiff {
+    let mut diff = HostDiff::default();
+    for host in new.iter().filter(|host| !old.contains(host)) {
+        let widened: Vec<&String> = old.iter().filter(|old| covers(host, old)).collect();
+        if widened.is_empty() {
+            diff.added.push(host.clone());
+        } else {
+            diff.widened
+                .extend(widened.into_iter().map(|old| (old.clone(), host.clone())));
+        }
+    }
+    diff.removed = old
+        .iter()
+        .filter(|old| !new.iter().any(|new| covers(new, old)))
+        .cloned()
+        .collect();
+    diff
+}
+
+/// Compares settings schemas by `(key, type)`.
+#[must_use]
+pub fn settings_diff(old: &[SettingField], new: &[SettingField]) -> SettingsDiff {
+    let mut diff = SettingsDiff::default();
+    for field in new {
+        match old.iter().find(|old| old.key == field.key) {
+            None if field.required => diff.added_required.push(field.key.clone()),
+            Some(old) if mem::discriminant(&old.kind) != mem::discriminant(&field.kind) => {
+                diff.retyped.push(field.key.clone());
+            }
+            _ => {}
+        }
+    }
+    for field in old {
+        let next = new.iter().find(|new| new.key == field.key);
+        if next.is_none() {
+            diff.removed.push(field.key.clone());
+        }
+        let kept_secret = next.is_some_and(|next| matches!(next.kind, SettingKind::Secret));
+        if matches!(field.kind, SettingKind::Secret) && !kept_secret {
+            diff.secrets_cleared.push(field.key.clone());
+        }
+    }
+    diff
+}
+
+fn payload_text(payload: &Payload) -> String {
+    match payload {
+        Payload::Luau(source) => source.clone(),
+        Payload::Declarative(definition) => {
+            serde_json::to_string_pretty(definition).unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -134,6 +134,12 @@ pub enum AppEvent {
         /// Its health now.
         health: ExtensionHealth,
     },
+    /// The number of extensions with a pending update changed (#311), for
+    /// the Extensions badge.
+    ExtensionUpdatesChanged {
+        /// How many updates or replaces wait for review.
+        pending: usize,
+    },
     /// Three CPU or memory kills in a row auto-disabled an extension. Sent
     /// once, for the error toast; an [`Self::ExtensionHealthChanged`] to
     /// `AutoDisabled` is sent with it.
