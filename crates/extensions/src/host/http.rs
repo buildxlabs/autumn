@@ -199,7 +199,7 @@ fn field<T: mlua::FromLua>(
 }
 
 /// The catchable kind for a `net` failure.
-fn net_error(error: &net::Error) -> HostError {
+pub(crate) fn net_error(error: &net::Error) -> HostError {
     let kind = match error {
         net::Error::Blocked { .. } => Kind::Blocked,
         net::Error::RequestTooLarge { .. } | net::Error::ResponseTooLarge { .. } => Kind::TooLarge,

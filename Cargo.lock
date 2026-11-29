@@ -2413,6 +2413,7 @@ dependencies = [
  "domain",
  "mlua",
  "net",
+ "regex",
  "scraper",
  "semver",
  "serde",

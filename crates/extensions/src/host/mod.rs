@@ -17,8 +17,10 @@ mod time;
 
 use mlua::{FromLuaMulti, Function, IntoLua, Lua, MultiValue, Table, Value};
 
-pub(crate) use http::{Http, Network};
+pub(crate) use codec::{percent_decode, percent_encode};
+pub(crate) use http::{Http, Network, net_error};
 pub(crate) use log::CallLog;
+pub(crate) use time::parse as parse_time;
 
 /// The typed definitions of the whole `autumn` global, for the playground and
 /// editors.

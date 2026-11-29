@@ -7,19 +7,24 @@
 //! `InvalidResult` (a clean return, #268 Q4) the VM is dropped and rebuilt,
 //! re-running the chunk, on the next call.
 
-use std::sync::{
-    Arc, Mutex, PoisonError,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use domain::ExtensionId;
 use net::{DeclaredHost, ExtensionHosts, GuardedClient};
+use serde_json::{Map, Value};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
 use crate::{
+    declarative::Definition,
     error::ExtensionError,
     host::Network,
     limits::{KillSwitch, Limits, Metered, Watch},
@@ -30,7 +35,7 @@ use crate::{
 /// How many calls may wait for one extension before callers wait to queue.
 const QUEUE_DEPTH: usize = 32;
 
-/// One torrent provider to run: its identity and Luau source.
+/// One torrent provider to run: its identity and code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderSource {
     /// The manifest slug.
@@ -39,10 +44,34 @@ pub struct ProviderSource {
     pub name: String,
     /// The manifest version.
     pub version: String,
-    /// The Luau payload.
-    pub source: String,
+    /// What runs: Luau source or a declarative definition.
+    pub source: ProviderCode,
     /// The hosts its requests may reach (`permissions.hosts`).
     pub hosts: Vec<DeclaredHost>,
+}
+
+/// A provider's code, by runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProviderCode {
+    /// Luau source, run in a sandboxed VM.
+    Luau(String),
+    /// A declarative definition (the manifest's `declarative` object), run
+    /// natively (ADR 0016).
+    Declarative {
+        /// The definition.
+        definition: Map<String, Value>,
+        /// The setting keys the manifest declares, which its templates may
+        /// read as `settings.<key>`.
+        settings: Vec<String>,
+    },
+}
+
+impl From<String> for ProviderCode {
+    /// Luau source.
+    fn from(source: String) -> Self {
+        Self::Luau(source)
+    }
 }
 
 /// A provider the host can run.
@@ -135,6 +164,7 @@ impl ExtensionHost {
                 prepare,
                 stopping,
                 vm: None,
+                definition: None,
             };
             let actor = tokio::spawn(actor.run(queue));
             providers.push(Provider {
@@ -229,12 +259,14 @@ impl ExtensionHost {
 /// The task that owns one extension's VM.
 struct Actor {
     id: ExtensionId,
-    source: String,
+    source: ProviderCode,
     network: Network,
     limits: Limits,
     prepare: Prepare,
     stopping: watch::Receiver<bool>,
     vm: Option<Vm>,
+    /// A declarative source's compiled definition, kept between calls.
+    definition: Option<Definition>,
 }
 
 impl Actor {
@@ -283,6 +315,28 @@ impl Actor {
         request: &ProviderRequest,
         caller_gone: Arc<AtomicBool>,
     ) -> Result<Vec<ProviderTorrent>, ExtensionError> {
+        let source = match &self.source {
+            ProviderCode::Luau(source) => source,
+            ProviderCode::Declarative {
+                definition,
+                settings,
+            } => {
+                let compiled = match &self.definition {
+                    Some(compiled) => compiled,
+                    None => self.definition.insert(
+                        Definition::compile(definition, settings)
+                            .map_err(|error| ExtensionError::InvalidProvider(error.to_string()))?,
+                    ),
+                };
+                // Setting values arrive with the settings ticket (#304).
+                let settings = BTreeMap::new();
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                let run = compiled.search(request, &settings, &self.network, now);
+                return tokio::time::timeout(self.limits.wall, run)
+                    .await
+                    .unwrap_or(Err(ExtensionError::WallTimeout));
+            }
+        };
         let switch = self
             .vm
             .as_ref()
@@ -299,7 +353,7 @@ impl Actor {
                 vm @ None => vm.insert(
                     Vm::load(
                         self.id.clone(),
-                        &self.source,
+                        source,
                         self.limits.memory,
                         Arc::clone(&switch),
                         self.network.clone(),
@@ -369,7 +423,7 @@ mod tests {
             id: ExtensionId::new("t"),
             name: "T".to_owned(),
             version: "1.0.0".to_owned(),
-            source: lua.to_owned(),
+            source: lua.to_owned().into(),
             hosts: Vec::new(),
         }
     }

@@ -203,7 +203,7 @@ fn payloads_match_their_runtime() {
         ("payload", None),
         (
             "declarative",
-            Some(json!({ "request": { "url": "https://nyaa.si/" } })),
+            Some(json!({ "request": { "url": "https://nyaa.si/?q={{ request.keyword }}" }, "response": { "type": "html", "rows": "tr" }, "fields": { "name": "td.name", "magnet_url": { "selector": "a.magnet", "attr": "href" } } })),
         ),
     ]))
     .unwrap();
@@ -536,7 +536,9 @@ fn a_stored_manifest_round_trips() {
             ("payload", None),
             (
                 "declarative",
-                Some(json!({ "request": { "url": "https://nyaa.si/" } })),
+                Some(
+                    json!({ "request": { "url": "https://nyaa.si/?q={{ request.keyword }}" }, "response": { "type": "html", "rows": "tr" }, "fields": { "name": "td.name", "magnet_url": { "selector": "a.magnet", "attr": "href" } } }),
+                ),
             ),
         ]),
     ] {

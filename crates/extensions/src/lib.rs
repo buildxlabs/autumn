@@ -6,6 +6,7 @@
 //! [`ProviderTorrent`] rows and `search` validates them (ADR 0011).
 
 mod actor;
+mod declarative;
 mod error;
 mod health;
 mod host;
@@ -15,7 +16,8 @@ mod package;
 mod provider;
 mod runtime;
 
-pub use actor::{ExtensionHost, ProviderInfo, ProviderSource};
+pub use actor::{ExtensionHost, ProviderCode, ProviderInfo, ProviderSource};
+pub use declarative::MAX_SCANNED_ROWS;
 pub use error::ExtensionError;
 pub use health::{HealthChange, HealthMonitor, STRIKES, failure_kind};
 pub use host::{AUTUMN_D_LUAU, SUPPORTED_API_VERSIONS};
