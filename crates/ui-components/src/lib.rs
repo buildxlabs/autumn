@@ -31,4 +31,6 @@ pub use playback_hud::{
     PlaybackHudView, SkipKind,
 };
 pub use poster_grid::{POSTER_GAP, POSTER_WIDTH, PosterGrid, poster_columns};
-pub use rail::{ACCOUNT_ID, RAIL_EXPANDED_WIDTH, RAIL_WIDTH, Rail, RailExpansion, RailItem};
+pub use rail::{
+    ACCOUNT_ID, RAIL_EXPANDED_WIDTH, RAIL_WIDTH, Rail, RailExpansion, RailItem, RailTone,
+};

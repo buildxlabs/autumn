@@ -12,8 +12,11 @@ use std::{
 };
 
 use db::{Continuity, LocalFile, ResumePoint, ScanSummary};
-use domain::{ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
-use engine::{BoxFuture, EngineError, EngineServices, LibraryMediaInfo, ListedEntry, PlayRequest};
+use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
+use engine::{
+    BoxFuture, EngineError, EngineServices, ExtensionSummary, LibraryMediaInfo, ListedEntry,
+    PlayRequest,
+};
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
 
 /// The canned library snapshot a Home fake serves: files, media, resume
@@ -876,5 +879,102 @@ impl EngineServices for EntryLibraryServices {
 
     fn trash_library_files(&self, paths: &[PathBuf]) -> BoxFuture<Result<usize, EngineError>> {
         self.record(EntryLibraryCommand::Trash(paths.to_vec()))
+    }
+}
+
+/// An engine fake that serves a canned installed-extension list and update
+/// offers (#312); the other calls stay pending. Clones share the canned
+/// state, so a test can change it after the store is built.
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionServices {
+    installed: Arc<Mutex<Vec<ExtensionSummary>>>,
+    offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
+}
+
+impl ExtensionServices {
+    /// Serves `installed` with no update offers.
+    #[must_use]
+    pub fn new(installed: Vec<ExtensionSummary>) -> Self {
+        Self {
+            installed: Arc::new(Mutex::new(installed)),
+            offers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Replaces the installed list the next load serves.
+    pub fn set_installed(&self, installed: Vec<ExtensionSummary>) {
+        if let Ok(mut slot) = self.installed.lock() {
+            *slot = installed;
+        }
+    }
+
+    /// Replaces the pending update offers the next load serves.
+    pub fn set_offers(&self, offers: Vec<(ExtensionId, String)>) {
+        if let Ok(mut slot) = self.offers.lock() {
+            *slot = offers;
+        }
+    }
+}
+
+impl EngineServices for ExtensionServices {
+    fn detail(&self, _anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn local_media(
+        &self,
+        _kind: MediaKind,
+        _ids: &[ExternalId],
+    ) -> BoxFuture<Result<Option<MediaId>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn local_entry(&self, _media: MediaId) -> BoxFuture<Result<Option<ListEntry>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn save_entry(&self, _entry: &ListEntry) -> BoxFuture<Result<ListEntry, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn mint(
+        &self,
+        _kind: MediaKind,
+        _ids: &[ExternalId],
+    ) -> BoxFuture<Result<MediaId, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn home(&self) -> BoxFuture<Result<Load<HomeLoad>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn collection(&self, _kind: MediaKind) -> BoxFuture<Result<Vec<ListedEntry>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn missed_sequels(
+        &self,
+        _kind: MediaKind,
+    ) -> BoxFuture<Result<Vec<metadata::MediaSummary>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn installed_extensions(&self) -> BoxFuture<Result<Vec<ExtensionSummary>, EngineError>> {
+        let installed = self
+            .installed
+            .lock()
+            .map_or_else(|_| Vec::new(), |installed| installed.clone());
+        Box::pin(async move { Ok(installed) })
+    }
+
+    fn extension_update_offers(
+        &self,
+    ) -> BoxFuture<Result<Vec<(ExtensionId, String)>, EngineError>> {
+        let offers = self
+            .offers
+            .lock()
+            .map_or_else(|_| Vec::new(), |offers| offers.clone());
+        Box::pin(async move { Ok(offers) })
     }
 }

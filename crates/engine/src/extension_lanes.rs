@@ -67,6 +67,31 @@ pub struct ExtensionSummary {
     pub removed_origin: Option<String>,
 }
 
+impl ExtensionSummary {
+    /// An enabled, healthy, fully configured extension with no traceback and
+    /// a known origin; set the public fields for any other state. Built by
+    /// UI fakes, since the struct is `#[non_exhaustive]`.
+    #[must_use]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        runtime: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            version: version.into(),
+            runtime: runtime.into(),
+            enabled: true,
+            health: ExtensionHealth::Healthy,
+            traceback: None,
+            needs_configuration: false,
+            removed_origin: None,
+        }
+    }
+}
+
 /// The extension lanes `search` runs: the current host, swapped whole when an
 /// extension's lifecycle changes.
 ///

@@ -43,7 +43,7 @@ async fn local_anime(db: Db, gateway: PlatformGateway) -> Vec<MediaSummary> {
 
 /// Routes the palette offers with no query, in order. Every route, unlike
 /// the rail, which shows only some.
-const ROUTES: [Route; 7] = [
+const ROUTES: [Route; 8] = [
     Route::Home,
     Route::Discover,
     Route::Search(ui_state::SearchFilters::EMPTY),
@@ -53,6 +53,10 @@ const ROUTES: [Route; 7] = [
     Route::Schedule,
     Route::Torrents,
     Route::ScanSummaries,
+    Route::Extensions {
+        tab: None,
+        extension: None,
+    },
 ];
 
 /// What the palette lists, chosen by a slash command at the start of the query.

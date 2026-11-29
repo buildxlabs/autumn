@@ -11,6 +11,7 @@ pub mod entry_library;
 pub mod entry_store;
 pub mod entry_torrent;
 pub mod events;
+pub mod extensions_store;
 pub mod fetch_status;
 pub mod home_store;
 mod incoming_store;
@@ -31,8 +32,8 @@ pub mod torrent_store;
 
 pub use ::search::Availability;
 pub use account::{AccountCommand, AccountStore};
-pub use badges::RailBadges;
-pub use engine::LibraryMediaInfo;
+pub use badges::{BadgeTone, RailBadges};
+pub use engine::{ExtensionSummary, LibraryMediaInfo};
 pub use entry_library::{
     EntryLibraryStore, EpisodeLayout, EpisodeRange, Gesture, LibraryEpisode, LibrarySection,
     aired_episodes, missing_episodes, missing_label,
@@ -41,6 +42,7 @@ pub use entry_store::{EntryDraft, EntryState, EntryStore};
 pub use entry_torrent::{
     EntryTorrentStore, IN_LIBRARY, TorrentEpisode, TorrentRowState, TorrentStage, WATCHED,
 };
+pub use extensions_store::ExtensionsStore;
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};
 pub use library_store::{LibraryStore, ScanOutcome, ScanState};
@@ -50,7 +52,7 @@ pub use lists::{
 pub use platform::{ActiveKind, AniListHandle, GatewayError, GatewayErrorKind, PlatformGateway};
 pub use playback_store::{PlaybackError, PlaybackStore};
 pub use release_list::ReleaseListStore;
-pub use route::{EntryTab, Route, SettingsTab};
+pub use route::{EntryTab, ExtensionsTab, Route, SettingsTab};
 pub use router::RouterState;
 pub use scan_summaries::{PendingEdit, ScanSummariesStore};
 pub use scroll::{ContentLoaded, ScrollRestore};

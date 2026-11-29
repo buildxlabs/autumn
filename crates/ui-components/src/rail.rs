@@ -37,6 +37,18 @@ const ICON_SIZE: f32 = 20.;
 /// The element id of the "More" button.
 const MORE_ID: &str = "rail-more";
 
+/// How a rail badge is coloured. Ordered by strength, so the "More" pill,
+/// which sums the badges inside it, takes the strongest tone among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum RailTone {
+    /// The theme's primary colour: something waits for the user.
+    Accent,
+    /// The theme's danger colour: something is wrong. The default.
+    #[default]
+    Danger,
+}
+
 /// One rail entry, as the shell describes it.
 #[derive(Debug, Clone)]
 pub struct RailItem {
@@ -49,8 +61,8 @@ pub struct RailItem {
     pub icon: IconName,
     /// Whether this item's route is the one on screen.
     pub active: bool,
-    /// A count to show as a pill; `None` shows none.
-    pub badge: Option<u32>,
+    /// A count to show as a pill, with its tone; `None` shows none.
+    pub badge: Option<(u32, RailTone)>,
     /// Whether the item sits on the rail. An unpinned main item lives in
     /// "More". System items ignore this.
     pub pinned: bool,
@@ -271,8 +283,10 @@ struct Palette {
     active: Hsla,
     muted: Hsla,
     hover: Hsla,
-    badge: Hsla,
-    badge_text: Hsla,
+    danger: Hsla,
+    danger_text: Hsla,
+    accent: Hsla,
+    accent_text: Hsla,
     avatar: Hsla,
     radius: Pixels,
 }
@@ -285,8 +299,10 @@ impl Palette {
             active: theme.primary,
             muted: theme.muted_foreground,
             hover: theme.list_hover,
-            badge: theme.danger,
-            badge_text: theme.danger_foreground,
+            danger: theme.danger,
+            danger_text: theme.danger_foreground,
+            accent: theme.primary,
+            accent_text: theme.primary_foreground,
             avatar: theme.primary,
             radius: theme.radius,
         }
@@ -450,9 +466,8 @@ fn more_button(
     let hidden = || folded.iter().chain(&unpinned);
     let active = hidden().any(|item| item.active);
     // The badges of the items inside, so their counts stay in sight.
-    let total = hidden().filter_map(|item| item.badge).sum::<u32>();
-    let pill =
-        (total > 0).then(|| badge_pill(format!("{MORE_ID}-badge"), total, expansion, palette));
+    let pill = summed_badge(hidden().filter_map(|item| item.badge))
+        .map(|badge| badge_pill(format!("{MORE_ID}-badge"), badge, expansion, palette));
     let handlers = handlers.clone();
     let (inner_pill, corner_pill) = if expansion.is_expanded() {
         (pill, None)
@@ -496,6 +511,15 @@ fn more_button(
         .children(corner_pill)
 }
 
+/// The "More" pill for the badges of the items inside it: their summed
+/// count in the strongest tone among them, or `None` when the sum is 0.
+fn summed_badge(badges: impl Iterator<Item = (u32, RailTone)>) -> Option<(u32, RailTone)> {
+    let (total, tone) = badges.fold((0_u32, None), |(total, tone), (count, next)| {
+        (total.saturating_add(count), tone.max(Some(next)))
+    });
+    (total > 0).then(|| (total, tone.unwrap_or_default()))
+}
+
 fn more_menu(
     mut menu: PopupMenu,
     folded: &[RailItem],
@@ -506,7 +530,7 @@ fn more_menu(
         let on_select = Rc::clone(&handlers.on_select);
         let id = item.id.clone();
         let text = match item.badge {
-            Some(count) => format!("{} ({count})", item.label),
+            Some((count, _)) => format!("{} ({count})", item.label),
             None => item.label.to_string(),
         };
         menu = menu.item(
@@ -584,7 +608,7 @@ fn rail_row(
     } else {
         (gpui_kit::transparent_black(), palette.muted)
     };
-    let pill = badge.map(|count| badge_pill(format!("{id}-badge"), count, expansion, palette));
+    let pill = badge.map(|badge| badge_pill(format!("{id}-badge"), badge, expansion, palette));
     let row = div()
         .id(ElementId::Name(id))
         .test_support()
@@ -629,10 +653,14 @@ fn rail_row(
 /// A count pill: on the icon's corner when collapsed, trailing when expanded.
 fn badge_pill(
     id: String,
-    count: u32,
+    (count, tone): (u32, RailTone),
     expansion: RailExpansion,
     palette: Palette,
 ) -> impl IntoElement {
+    let (bg, text) = match tone {
+        RailTone::Accent => (palette.accent, palette.accent_text),
+        RailTone::Danger => (palette.danger, palette.danger_text),
+    };
     div()
         .id(ElementId::Name(id.into()))
         .test_support()
@@ -644,8 +672,8 @@ fn badge_pill(
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(palette.badge)
-        .text_color(palette.badge_text)
+        .bg(bg)
+        .text_color(text)
         .text_size(px(10.))
         .map(|pill| {
             if expansion.is_expanded() {
@@ -701,7 +729,21 @@ fn label(text: SharedString) -> gpui_kit::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_count;
+    use super::{RailTone, shown_count, summed_badge};
+
+    #[test]
+    fn more_sums_its_badges_in_the_strongest_tone() {
+        let accent = (2, RailTone::Accent);
+        let danger = (1, RailTone::Danger);
+        assert_eq!(summed_badge([accent].into_iter()), Some(accent));
+        assert_eq!(
+            summed_badge([accent, danger].into_iter()),
+            Some((3, RailTone::Danger)),
+            "one red badge turns More red"
+        );
+        assert_eq!(summed_badge(std::iter::empty()), None);
+        assert_eq!(summed_badge([(0, RailTone::Danger)].into_iter()), None);
+    }
 
     /// Rows are 44px with 4px gaps, so n rows need 48n - 4 px.
     #[test]

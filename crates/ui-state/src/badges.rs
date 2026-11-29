@@ -4,14 +4,30 @@ use std::collections::HashMap;
 
 use crate::Route;
 
-/// A count per route, shown as a pill on that route's sidebar item.
+/// How a badge is coloured. Ordered by strength, so a pill summing several
+/// badges (the rail's "More") takes the strongest tone inside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the rail draws every tone; a new one must not compile until it does"
+)]
+pub enum BadgeTone {
+    /// Something waits for the user, such as an update to review.
+    Accent,
+    /// Something is wrong, such as a failing extension. Today's default.
+    #[default]
+    Danger,
+}
+
+/// A count and tone per route, shown as a pill on that route's sidebar item.
 ///
 /// Held as an entity, so the shell redraws when a count changes. Real counts
-/// (missing episodes, active torrents, queue size, extension updates) come
-/// with their features; until then [`RailBadges::placeholder`] fills it.
+/// (missing episodes, active torrents, queue size, extensions needing
+/// action) come with their features; until then [`RailBadges::placeholder`]
+/// fills the rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RailBadges {
-    counts: HashMap<Route, u32>,
+    counts: HashMap<Route, (u32, BadgeTone)>,
 }
 
 impl RailBadges {
@@ -19,24 +35,37 @@ impl RailBadges {
     pub fn placeholder() -> Self {
         let mut badges = Self::default();
         badges.set(Route::Schedule, 3);
-        badges.set(Route::Extensions, 1);
         badges
     }
 
     /// The badge for `route`; `None` when it has no count or the count is 0.
     pub fn count(&self, route: &Route) -> Option<u32> {
-        self.counts.get(route).copied().filter(|&count| count > 0)
+        self.badge(route).map(|(count, _)| count)
     }
 
-    /// Sets the count for `route`; 0 hides its badge.
+    /// The badge for `route` with its tone; `None` when it has no count or
+    /// the count is 0.
+    pub fn badge(&self, route: &Route) -> Option<(u32, BadgeTone)> {
+        self.counts
+            .get(route)
+            .copied()
+            .filter(|&(count, _)| count > 0)
+    }
+
+    /// Sets the count for `route` in the danger tone; 0 hides its badge.
     pub fn set(&mut self, route: Route, count: u32) {
-        self.counts.insert(route, count);
+        self.set_toned(route, count, BadgeTone::Danger);
+    }
+
+    /// Sets the count and tone for `route`; 0 hides its badge.
+    pub fn set_toned(&mut self, route: Route, count: u32, tone: BadgeTone) {
+        self.counts.insert(route, (count, tone));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RailBadges;
+    use super::{BadgeTone, RailBadges};
     use crate::Route;
 
     #[test]
@@ -48,5 +77,23 @@ mod tests {
         badges.set(Route::Schedule, 0);
         assert_eq!(badges.count(&Route::Schedule), None);
         assert_eq!(badges.count(&Route::Home), None, "never set");
+    }
+
+    #[test]
+    fn each_badge_keeps_its_tone() {
+        let extensions = Route::Extensions {
+            tab: None,
+            extension: None,
+        };
+        let mut badges = RailBadges::placeholder();
+        assert_eq!(badges.badge(&extensions), None, "no placeholder count");
+        badges.set_toned(extensions.clone(), 2, BadgeTone::Accent);
+        assert_eq!(badges.badge(&extensions), Some((2, BadgeTone::Accent)));
+        assert_eq!(
+            badges.badge(&Route::Schedule),
+            Some((3, BadgeTone::Danger)),
+            "a plain count stays red"
+        );
+        assert!(BadgeTone::Danger > BadgeTone::Accent, "danger is stronger");
     }
 }
