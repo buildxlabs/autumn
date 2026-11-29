@@ -43,7 +43,7 @@ pub use entry_store::{EntryDraft, EntryState, EntryStore};
 pub use entry_torrent::{
     EntryTorrentStore, IN_LIBRARY, TorrentEpisode, TorrentRowState, TorrentStage, WATCHED,
 };
-pub use extensions_store::{ExtensionSummary, ExtensionsStore};
+pub use extensions_store::{ExtensionNotice, ExtensionSummary, ExtensionsStore, RepositoryInfo};
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};
 pub use library_store::{LibraryStore, ScanOutcome, ScanState};

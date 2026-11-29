@@ -890,6 +890,24 @@ pub struct ExtensionServices {
     installed: Arc<Mutex<Vec<crate::ExtensionSummary>>>,
     installed_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
+    calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
+    disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+}
+
+/// An extension lifecycle command a test can assert was called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtensionCommand {
+    /// [`EngineServices::enable_extension`].
+    Enable,
+    /// [`EngineServices::disable_extension`].
+    Disable,
+    /// [`EngineServices::reenable_extension`].
+    Reenable,
+    /// [`EngineServices::clear_extension_error`].
+    ClearError,
+    /// [`EngineServices::uninstall_extension`].
+    Uninstall,
 }
 
 impl ExtensionServices {
@@ -898,8 +916,20 @@ impl ExtensionServices {
     pub fn new(installed: Vec<crate::ExtensionSummary>) -> Self {
         Self {
             installed: Arc::new(Mutex::new(installed)),
-            installed_gate: Arc::default(),
-            offers: Arc::new(Mutex::new(Vec::new())),
+            ..Self::default()
+        }
+    }
+
+    /// Every lifecycle command called, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<(ExtensionCommand, ExtensionId)> {
+        self.calls.lock().map_or_else(|_| Vec::new(), |c| c.clone())
+    }
+
+    /// Records `command` and returns success.
+    fn record(&self, command: ExtensionCommand, id: &ExtensionId) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.push((command, id.clone()));
         }
     }
 
@@ -908,6 +938,16 @@ impl ExtensionServices {
     pub(crate) fn pause_next_installed(&self) -> flume::Sender<()> {
         let (release, gate) = flume::bounded(1);
         if let Ok(mut slot) = self.installed_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
+    }
+
+    #[cfg(test)]
+    /// Holds the next disable after it starts, before its write.
+    pub(crate) fn pause_next_disable(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.disable_gate.lock() {
             *slot = Some(gate);
         }
         release
@@ -1012,5 +1052,60 @@ impl EngineServices for ExtensionServices {
             .lock()
             .map_or_else(|_| Vec::new(), |offers| offers.clone());
         Box::pin(async move { Ok(offers) })
+    }
+
+    fn enable_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.record(ExtensionCommand::Enable, &id);
+        if let Ok(mut installed) = self.installed.lock()
+            && let Some(row) = installed.iter_mut().find(|row| row.id == id)
+        {
+            row.enabled = true;
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disable_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        let gate = self
+            .disable_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        Box::pin(async move {
+            services.record(ExtensionCommand::Disable, &id);
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            if let Ok(mut installed) = services.installed.lock()
+                && let Some(row) = installed.iter_mut().find(|row| row.id == id)
+            {
+                row.enabled = false;
+            }
+            Ok(())
+        })
+    }
+
+    fn reenable_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.record(ExtensionCommand::Reenable, &id);
+        if let Ok(mut installed) = self.installed.lock()
+            && let Some(row) = installed.iter_mut().find(|row| row.id == id)
+        {
+            row.enabled = true;
+            row.health = domain::ExtensionHealth::Healthy;
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clear_extension_error(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.record(ExtensionCommand::ClearError, &id);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn uninstall_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        self.record(ExtensionCommand::Uninstall, &id);
+        if let Ok(mut installed) = self.installed.lock() {
+            installed.retain(|row| row.id != id);
+        }
+        Box::pin(async { Ok(()) })
     }
 }

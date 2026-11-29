@@ -1,0 +1,874 @@
+//! The Extensions screen (#313): tab bar plus the Installed tab.
+//!
+//! Rows list every installed extension with health, a toggle and actions;
+//! rows needing action sort first. `render()` does no I/O; commands go
+//! through [`ExtensionsStore`], and navigation through [`AppShell::navigate`].
+//! Marketplace, Repositories and Playground are placeholders until their
+//! tickets land.
+
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime},
+};
+
+use domain::{ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
+use gpui_kit::StatefulInteractiveElement;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    App, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Styled, TestSupportExt, WeakEntity, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme, Icon, WindowExt,
+        button::{Button, ButtonVariants},
+        dialog::Dialog,
+        label::Label,
+        menu::{DropdownMenu, PopupMenuItem},
+        notification::Notification,
+        switch::Switch,
+    },
+    div,
+};
+use ui_state::{ExtensionNotice, ExtensionSummary, ExtensionsStore, ExtensionsTab, Route};
+
+use crate::AppShell;
+
+/// The `⋯` menu button id prefix.
+const MORE_ID: &str = "extension-more";
+/// The enabled toggle id prefix.
+const TOGGLE_ID: &str = "extension-toggle";
+/// The remove-confirmation button id.
+const REMOVE_CONFIRM_ID: &str = "extension-remove-confirm";
+
+/// Renders the Extensions screen for `tab`; `shell` navigates between tabs.
+#[must_use]
+pub(crate) fn render(
+    store: &Entity<ExtensionsStore>,
+    expanded: &HashSet<ExtensionId>,
+    tab: Option<ExtensionsTab>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let tab = ExtensionsTab::resolve(tab);
+    let colors = cx.theme().colors;
+
+    let body = match tab {
+        ExtensionsTab::Installed => render_installed(store, expanded, shell, cx).into_any_element(),
+        ExtensionsTab::Marketplace => {
+            placeholder("Marketplace", "Browse and install extensions; coming soon.")
+                .into_any_element()
+        }
+        ExtensionsTab::Repositories => placeholder(
+            "Repositories",
+            "Manage extension repositories; coming soon.",
+        )
+        .into_any_element(),
+        ExtensionsTab::Playground => placeholder(
+            "Playground",
+            "A scratch bench for one extension; coming soon.",
+        )
+        .into_any_element(),
+    };
+
+    let header_meta = {
+        let count = store.read(cx).repositories().len();
+        if count == 0 {
+            String::new()
+        } else {
+            format!("{count} repositories")
+        }
+    };
+
+    let tabs = tab_bar(tab, store, shell, cx);
+
+    div()
+        .id("extensions-screen")
+        .flex()
+        .flex_col()
+        .size_full()
+        .p_4()
+        .gap_3()
+        .text_color(colors.foreground)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    Label::new("Extensions")
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(div().flex_1())
+                .child(
+                    Label::new(SharedString::from(header_meta))
+                        .text_color(colors.muted_foreground)
+                        .text_sm(),
+                ),
+        )
+        .child(tabs)
+        .child(body)
+        .test_support()
+}
+
+/// A titled placeholder for a tab whose ticket hasn't landed.
+fn placeholder(title: &str, message: &str) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!(
+            "extensions-placeholder-{}",
+            title.to_lowercase()
+        )))
+        .p_4()
+        .child(Label::new(SharedString::from(title.to_owned())).text_lg())
+        .child(Label::new(SharedString::from(message.to_owned())))
+}
+
+/// The Installed · Marketplace · Repositories · Playground tab bar.
+fn tab_bar(
+    active: ExtensionsTab,
+    store: &Entity<ExtensionsStore>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let store = store.read(cx);
+    let mut bar = div()
+        .flex()
+        .flex_row()
+        .gap_4()
+        .border_b_1()
+        .border_color(colors.border)
+        .pb_1();
+    for tab in ExtensionsTab::ALL {
+        let selected = tab == active;
+        let count = match tab {
+            ExtensionsTab::Installed => Some(store.installed().len()),
+            ExtensionsTab::Repositories => Some(store.repositories().len()),
+            ExtensionsTab::Marketplace | ExtensionsTab::Playground => None,
+        };
+        let shell = shell.clone();
+        let mut label = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .cursor_pointer()
+            .id(SharedString::from(format!(
+                "extensions-tab-{}",
+                tab_key(tab)
+            )))
+            .child(Label::new(tab_label(tab)).text_color(if selected {
+                colors.foreground
+            } else {
+                colors.muted_foreground
+            }));
+        if selected {
+            label = label.border_b_2().border_color(colors.primary);
+        }
+        if let Some(count) = count {
+            label = label.child(
+                div().px_1().rounded_full().bg(colors.muted).child(
+                    Label::new(SharedString::from(count.to_string()))
+                        .text_xs()
+                        .text_color(colors.muted_foreground),
+                ),
+            );
+        }
+        bar = bar.child(label.on_click(move |_, _, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.navigate(
+                    Route::Extensions {
+                        tab: Some(tab),
+                        extension: None,
+                    },
+                    cx,
+                );
+            });
+        }));
+    }
+    bar
+}
+
+/// The tab bar label.
+fn tab_label(tab: ExtensionsTab) -> &'static str {
+    match tab {
+        ExtensionsTab::Installed => "Installed",
+        ExtensionsTab::Marketplace => "Marketplace",
+        ExtensionsTab::Repositories => "Repositories",
+        ExtensionsTab::Playground => "Playground",
+    }
+}
+
+/// The tab's route-key spelling, for element ids.
+fn tab_key(tab: ExtensionsTab) -> &'static str {
+    match tab {
+        ExtensionsTab::Installed => "installed",
+        ExtensionsTab::Marketplace => "marketplace",
+        ExtensionsTab::Repositories => "repositories",
+        ExtensionsTab::Playground => "playground",
+    }
+}
+
+/// The Installed tab: sorted rows, or an empty state.
+fn render_installed(
+    store: &Entity<ExtensionsStore>,
+    expanded: &HashSet<ExtensionId>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let installed_len;
+    {
+        let data = store.read(cx);
+        installed_len = data.installed().len();
+    }
+    if installed_len == 0 {
+        return empty_state(store, shell, cx).into_any_element();
+    }
+
+    // Snapshot the sorted ids, then render; reading `cx` again per row.
+    let ordered: Vec<ExtensionId> = {
+        let data = store.read(cx);
+        data.sorted_installed()
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect()
+    };
+
+    let mut list = div().flex().flex_col().gap_2();
+    for id in ordered {
+        let summary = {
+            let data = store.read(cx);
+            data.extension(&id).cloned()
+        };
+        if let Some(summary) = summary {
+            list = list.child(render_row(store, &summary, expanded, shell, cx));
+        }
+    }
+    list.into_any_element()
+}
+
+/// Empty Installed state. With no repository, point at Add repository
+/// (#274: no preset repository ships).
+fn empty_state(
+    store: &Entity<ExtensionsStore>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let store = store.read(cx);
+    let colors = cx.theme().colors;
+    let mut box_ = div()
+        .id("extensions-empty")
+        .p_6()
+        .rounded_lg()
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            Label::new(if store.has_repositories() {
+                "No extensions installed"
+            } else {
+                "No repositories yet"
+            })
+            .text_lg(),
+        )
+        .child(
+            Label::new(if store.has_repositories() {
+                "Install an extension from the Marketplace."
+            } else {
+                "Add a repository URL to browse extensions, or install one from a manifest URL."
+            })
+            .text_color(colors.muted_foreground),
+        );
+    if !store.has_repositories() {
+        let shell = shell.clone();
+        box_ = box_.child(
+            Button::new("extensions-empty-add-repository")
+                .label("Add repository…")
+                .primary()
+                .on_click(move |_, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.navigate(
+                            Route::Extensions {
+                                tab: Some(ExtensionsTab::Repositories),
+                                extension: None,
+                            },
+                            cx,
+                        );
+                    });
+                }),
+        );
+    }
+    box_
+}
+
+/// The name · version · health · state pills row.
+fn render_title(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    colors: &gpui_kit::component::ThemeColor,
+    cx: &mut Context<'_, AppShell>,
+) -> gpui_kit::Div {
+    let unhealthy = !matches!(summary.health, ExtensionHealth::Healthy);
+    let mut title = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_wrap()
+        .child(Label::new(summary.name.clone()).font_weight(FontWeight::BOLD));
+    title = title.child(
+        Label::new(SharedString::from(summary.version.clone()))
+            .text_color(colors.muted_foreground)
+            .text_sm(),
+    );
+    if unhealthy {
+        title = title.child(health_pill(&summary.health, colors.danger));
+    }
+    if summary.needs_configuration && summary.enabled {
+        let mut label = "Needs configuration".to_owned();
+        if !summary.missing_settings.is_empty() {
+            label.push_str(" · ");
+            label.push_str(&summary.missing_settings.join(", "));
+        }
+        title = title.child(pill("extension-pill-configuration", &label, colors.warning));
+    }
+    if summary.removed_origin.is_some() {
+        title = title.child(pill(
+            "extension-pill-orphan",
+            "Origin repository removed",
+            colors.muted_foreground,
+        ));
+    }
+    if let Some(offered) = store.read(cx).offer(&summary.id).map(str::to_owned) {
+        title = title.child(pill(
+            "extension-pill-update",
+            &format!("Update {offered}"),
+            colors.primary,
+        ));
+    }
+    title
+}
+
+/// The health line · `<type> · <runtime> · <origin>` line.
+fn render_meta(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    colors: &gpui_kit::component::ThemeColor,
+    cx: &mut Context<'_, AppShell>,
+) -> gpui_kit::Div {
+    let auto_disabled = matches!(summary.health, ExtensionHealth::AutoDisabled(_));
+    let user_disabled = !summary.enabled && !auto_disabled;
+    let mut meta_row = div()
+        .flex()
+        .flex_col()
+        .text_sm()
+        .text_color(colors.muted_foreground);
+    if let ExtensionHealth::AutoDisabled(Some(failure)) = &summary.health {
+        let kind = strike_label(failure.kind);
+        meta_row = meta_row.child(
+            div()
+                .text_color(colors.danger)
+                .child(Label::new(format!("Stopped after 3 {kind} kills in a row"))),
+        );
+    }
+    let mut line = {
+        let data = store.read(cx);
+        meta_line(data, summary)
+    };
+    if user_disabled {
+        line.push_str(" · disabled");
+    }
+    meta_row.child(Label::new(SharedString::from(line)))
+}
+
+/// One extension row.
+fn render_row(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    expanded: &HashSet<ExtensionId>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let id = summary.id.clone();
+    let auto_disabled = matches!(summary.health, ExtensionHealth::AutoDisabled(_));
+    let checked = summary.enabled && !auto_disabled;
+    let user_disabled = !summary.enabled && !auto_disabled;
+    let unhealthy = !matches!(summary.health, ExtensionHealth::Healthy);
+
+    let title = render_title(store, summary, &colors, cx);
+    let meta_row = render_meta(store, summary, &colors, cx);
+
+    let info = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .min_w_0()
+        .child(title)
+        .child(meta_row)
+        .children(render_error_details(store, summary, expanded, shell, cx));
+
+    let mut row = div()
+        .id(SharedString::from(format!("extension-row-{}", id.as_str())))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(if unhealthy {
+            colors.danger
+        } else {
+            colors.border
+        })
+        .bg(colors.popover)
+        .when(user_disabled, |row| row.opacity(0.6))
+        .child(Icon::new(IconName::Puzzle))
+        .child(info);
+
+    // One primary action for the state.
+    if auto_disabled {
+        let store = store.clone();
+        let id = id.clone();
+        row = row.child(
+            Button::new(SharedString::from(format!(
+                "extension-reenable-{}",
+                id.as_str()
+            )))
+            .label("Re-enable")
+            .on_click(move |_, _, cx| {
+                let id = id.clone();
+                store.update(cx, |store, cx| store.reenable(&id, cx));
+            }),
+        );
+    } else if summary.needs_configuration && summary.enabled {
+        let shell = shell.clone();
+        let id = id.clone();
+        row = row.child(
+            Button::new(SharedString::from(format!(
+                "extension-configure-{}",
+                id.as_str()
+            )))
+            .label("Configure…")
+            .on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.navigate(
+                        Route::Extensions {
+                            tab: None,
+                            extension: Some(id.clone()),
+                        },
+                        cx,
+                    );
+                });
+            }),
+        );
+    }
+
+    // Enabled toggle.
+    {
+        let store = store.clone();
+        let health = summary.health.clone();
+        row = row.child(
+            Switch::new(SharedString::from(format!("{TOGGLE_ID}-{}", id.as_str())))
+                .checked(checked)
+                .on_change(move |requested, _, cx| {
+                    let id = id.clone();
+                    let requested = *requested;
+                    let auto_disabled = matches!(health, ExtensionHealth::AutoDisabled(_));
+                    store.update(cx, |store, cx| match (requested, auto_disabled) {
+                        (true, true) => store.reenable(&id, cx),
+                        (true, false) => store.enable(&id, cx),
+                        (false, _) => store.disable(&id, cx),
+                    });
+                }),
+        );
+    }
+
+    // `⋯` menu: Settings… · Open in Playground · Remove….
+    row.child(more_menu(store, summary, shell)).test_support()
+}
+
+/// The `⋯` dropdown.
+fn more_menu(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    shell: &WeakEntity<AppShell>,
+) -> impl IntoElement {
+    let id = summary.id.clone();
+    let name = summary.name.clone();
+    let store = store.clone();
+    let shell_settings = shell.clone();
+    let shell_playground = shell.clone();
+    let id_settings = id.clone();
+    let id_playground = id.clone();
+    Button::new(SharedString::from(format!("{MORE_ID}-{}", id.as_str())))
+        .label("⋯")
+        .ghost()
+        .dropdown_menu(move |menu, _, _| {
+            let shell_settings = shell_settings.clone();
+            let shell_playground = shell_playground.clone();
+            let id_settings = id_settings.clone();
+            let id_playground = id_playground.clone();
+            let name = name.clone();
+            let store_remove = store.clone();
+            let id_remove = id.clone();
+            menu.item(PopupMenuItem::new("Settings…").on_click(move |_, _, cx| {
+                let _ = shell_settings.update(cx, |shell, cx| {
+                    shell.navigate(
+                        Route::Extensions {
+                            tab: None,
+                            extension: Some(id_settings.clone()),
+                        },
+                        cx,
+                    );
+                });
+            }))
+            .item(
+                PopupMenuItem::new("Open in Playground").on_click(move |_, _, cx| {
+                    let _ = shell_playground.update(cx, |shell, cx| {
+                        shell.navigate(
+                            Route::Extensions {
+                                tab: Some(ExtensionsTab::Playground),
+                                extension: Some(id_playground.clone()),
+                            },
+                            cx,
+                        );
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Remove…").on_click(move |_, window, cx| {
+                    open_remove_dialog(
+                        window,
+                        cx,
+                        store_remove.clone(),
+                        id_remove.clone(),
+                        name.clone(),
+                    );
+                }),
+            )
+        })
+}
+
+/// Confirmation before removing an extension.
+fn open_remove_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    store: Entity<ExtensionsStore>,
+    id: ExtensionId,
+    name: String,
+) {
+    window.open_dialog(cx, move |dialog: Dialog, _, _| {
+        let store = store.clone();
+        let id = id.clone();
+        dialog
+            .title(SharedString::from(format!("Remove {name}?")))
+            .child(Label::new(
+                "Its settings and saved secrets are deleted. Streams already running keep going.",
+            ))
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("extension-remove-cancel")
+                            .label("Cancel")
+                            .ghost()
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new(REMOVE_CONFIRM_ID)
+                            .label("Remove")
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                store.update(cx, |store, cx| store.remove(&id, cx));
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+/// The collapsed Details button and its expanded failure information.
+fn render_error_details(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    expanded: &HashSet<ExtensionId>,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> Option<gpui_kit::Div> {
+    let (ExtensionHealth::Failing(failure) | ExtensionHealth::AutoDisabled(Some(failure))) =
+        &summary.health
+    else {
+        return None;
+    };
+    let expanded = expanded.contains(&summary.id);
+    let id = summary.id.clone();
+    let details_shell = shell.clone();
+    let toggle = Button::new(SharedString::from(format!(
+        "extension-details-{}",
+        id.as_str()
+    )))
+    .label(if expanded { "Hide details" } else { "Details" })
+    .ghost()
+    .on_click(move |_, _, cx| {
+        let _ = details_shell.update(cx, |shell, cx| shell.toggle_extension_details(&id, cx));
+    });
+    Some(div().child(toggle).when(expanded, |details| {
+        details.child(render_inline_error(store, summary, failure, shell, cx))
+    }))
+}
+
+/// Inline error expansion (`Details`): message, search, time, monospace traceback,
+/// then Clear error · Open in Playground · Copy.
+fn render_inline_error(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    failure: &ExtensionFailure,
+    shell: &WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let search = failure
+        .query
+        .as_ref()
+        .map(|query| format!("Search for “{query}”"));
+    let at = ago(failure.at);
+    let traceback = summary.traceback.as_deref().filter(|text| !text.is_empty());
+    let copy_text = std::iter::once(failure.message.as_str())
+        .chain(search.as_deref())
+        .chain(std::iter::once(at.as_str()))
+        .chain(traceback)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let id = summary.id.clone();
+    let store_clear = store.clone();
+    let shell_pg = shell.clone();
+
+    let mut box_ = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .mt_2()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border);
+    box_ = box_.child(Label::new(failure.message.clone()).text_sm());
+    if let Some(search) = search {
+        box_ = box_.child(Label::new(search).text_xs());
+    }
+    box_ = box_.child(Label::new(at).text_xs());
+    if let Some(traceback) = traceback {
+        box_ = box_.child(
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(colors.background)
+                .font_family("monospace")
+                .text_xs()
+                .child(Label::new(traceback.to_owned())),
+        );
+    }
+    let clear_label = SharedString::from(format!("extension-clear-error-{}", id.as_str()));
+    let pg_label = SharedString::from(format!("extension-error-playground-{}", id.as_str()));
+    let copy_label = SharedString::from(format!("extension-error-copy-{}", id.as_str()));
+    let id_clear = id.clone();
+    box_.child(
+        div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(
+                Button::new(clear_label)
+                    .label("Clear error")
+                    .on_click(move |_, _, cx| {
+                        store_clear.update(cx, |store, cx| store.clear_error(&id_clear, cx));
+                    }),
+            )
+            .child(
+                Button::new(pg_label)
+                    .label("Open in Playground")
+                    .on_click(move |_, _, cx| {
+                        let _ = shell_pg.update(cx, |shell, cx| {
+                            shell.navigate(
+                                Route::Extensions {
+                                    tab: Some(ExtensionsTab::Playground),
+                                    extension: Some(id.clone()),
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .child(
+                Button::new(copy_label)
+                    .label("Copy")
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    }),
+            )
+            .child(Label::new("Clears on its own after the next successful search").text_xs()),
+    )
+}
+
+/// `<type> · <runtime> · <repository name | installed from manifest URL>`.
+fn meta_line(store: &ExtensionsStore, summary: &ExtensionSummary) -> String {
+    let kind = "Torrent provider";
+    let runtime = match summary.runtime.as_str() {
+        "luau" => "Luau",
+        "declarative" => "Declarative",
+        other => other,
+    };
+    let origin = if summary.removed_origin.is_some() {
+        "no update checks until the repository is re-added".to_owned()
+    } else if store.has_repository(&summary.origin_url) {
+        store
+            .repository_name(&summary.origin_url)
+            .map_or_else(|| summary.origin_url.clone(), str::to_owned)
+    } else {
+        "installed from manifest URL".to_owned()
+    };
+    format!("{kind} · {runtime} · {origin}")
+}
+
+/// A small pill.
+fn pill(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(color)
+        .child(
+            Label::new(SharedString::from(text.to_owned()))
+                .text_xs()
+                .text_color(color),
+        )
+        .test_support()
+}
+
+/// The health pill for an unhealthy extension.
+fn health_pill(health: &ExtensionHealth, danger: Hsla) -> impl IntoElement {
+    match health {
+        ExtensionHealth::Failing(failure) => pill(
+            "extension-pill-failing",
+            &format!("Failing · {}", kind_label(failure.kind)),
+            danger,
+        )
+        .into_any_element(),
+        ExtensionHealth::AutoDisabled(_) => {
+            pill("extension-pill-auto-disabled", "Auto-disabled", danger).into_any_element()
+        }
+        _ => div().into_any_element(),
+    }
+}
+
+/// A readable name for a failure kind.
+fn kind_label(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::CpuLimit => "CPU-limit",
+        FailureKind::MemoryLimit => "memory-limit",
+        FailureKind::WallTimeout => "wall-timeout",
+        FailureKind::RequestLimit => "request-limit",
+        FailureKind::RuntimeError => "runtime error",
+        FailureKind::NetworkBlocked => "network blocked",
+        _ => "failure",
+    }
+}
+
+/// `<CPU-limit|memory-limit>` for the 3-strike wording.
+fn strike_label(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::MemoryLimit => "memory-limit",
+        _ => "CPU-limit",
+    }
+}
+
+/// `<CPU|memory>` for the 3-strike toast.
+fn strike_toast_kind(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::MemoryLimit => "memory",
+        _ => "CPU",
+    }
+}
+
+/// A short relative time, e.g. `3 min ago`.
+fn ago(at: SystemTime) -> String {
+    let secs = SystemTime::now()
+        .duration_since(at)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    if secs < 5 {
+        "just now".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{} min ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{} h ago", secs / 3600)
+    } else {
+        format!("{} d ago", secs / 86400)
+    }
+}
+
+/// Wires the 3-strike toast; called once when the shell attaches the store.
+pub(crate) fn subscribe_toasts(
+    shell: &WeakEntity<AppShell>,
+    store: &Entity<ExtensionsStore>,
+    cx: &mut Context<'_, AppShell>,
+) {
+    let shell = shell.clone();
+    cx.subscribe(store, move |_, _store, notice: &ExtensionNotice, cx| {
+        let note = match notice {
+            ExtensionNotice::AutoDisabled { id, name, kind } => {
+                let title = format!("{name} was disabled");
+                let message = format!(
+                    "It hit the {} limit 3 times in a row.",
+                    strike_toast_kind(*kind)
+                );
+                let id = id.clone();
+                let shell = shell.clone();
+                Notification::new()
+                    .title(SharedString::from(title))
+                    .message(SharedString::from(message))
+                    .action(move |_, _, _| {
+                        let id = id.clone();
+                        let shell = shell.clone();
+                        Button::new("extension-autodisable-open")
+                            .label("Open")
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.navigate(
+                                        Route::Extensions {
+                                            tab: None,
+                                            extension: Some(id),
+                                        },
+                                        cx,
+                                    );
+                                });
+                            })
+                    })
+            }
+            _ => return,
+        };
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(note, cx);
+            });
+        }
+    })
+    .detach();
+}

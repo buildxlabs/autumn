@@ -10010,6 +10010,7 @@ dependencies = [
  "domain",
  "engine",
  "flume",
+ "futures",
  "gpui-kit",
  "metadata",
  "net",
