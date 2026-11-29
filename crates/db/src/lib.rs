@@ -10,6 +10,7 @@ mod extension_settings;
 mod local_file;
 mod local_list;
 mod media;
+mod repository;
 mod scan_summary;
 mod settings;
 mod transfer;
@@ -29,6 +30,7 @@ pub use extension_settings::ExtensionSettingsRepo;
 pub use local_file::{FileFlag, LocalFile, LocalFileRepo};
 pub use local_list::LocalListRepo;
 pub use media::{LinkConflict, MediaRepo, Minted};
+pub use repository::{RepositoryRepo, RepositoryRow, Visibility};
 pub use scan_summary::{
     MediaMatchSummary, ScanSummary, ScanSummaryRepo, UnmatchedFile, UnmatchedReason,
 };
@@ -75,6 +77,11 @@ impl Db {
     /// Installed extension packages.
     pub fn extensions(&self) -> ExtensionRepo<'_> {
         ExtensionRepo::new(&self.pool)
+    }
+
+    /// Extension repositories and which one each install came from.
+    pub fn repositories(&self) -> RepositoryRepo<'_> {
+        RepositoryRepo::new(&self.pool)
     }
 
     /// Installed extensions' non-secret settings and LAN host exceptions.

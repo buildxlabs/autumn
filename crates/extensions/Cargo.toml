@@ -9,6 +9,10 @@ publish                = false
 [lints]
 workspace = true
 
+[features]
+# Lets Repositories fetch http:// loopback fixtures in tests.
+test-util = [  ]
+
 [dependencies]
 base64.workspace     = true
 db.workspace         = true

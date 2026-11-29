@@ -287,6 +287,23 @@ pub(crate) enum Snapshot {
 }
 
 impl SettingsSnapshot {
+    /// What a call reads before the user saved anything: each declared
+    /// field's default, or `nil`.
+    #[must_use]
+    pub fn defaults(fields: &[SettingField]) -> Self {
+        let values = fields
+            .iter()
+            .map(|field| {
+                let value = default(&field.kind).map_or(Snapshot::Unset, Snapshot::Value);
+                (field.key.clone(), value)
+            })
+            .collect();
+        Self {
+            values,
+            ..Self::default()
+        }
+    }
+
     /// The value of a declared key, or `None` for an undeclared one.
     pub(crate) fn get(&self, key: &str) -> Option<&Snapshot> {
         self.values.get(key)

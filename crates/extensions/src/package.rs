@@ -59,6 +59,15 @@ pub struct Package {
     pub auto_disabled: bool,
 }
 
+/// Which URL schemes an install or fetch accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    /// HTTPS only, as in the app.
+    HttpsOnly,
+    /// HTTPS or HTTP, for loopback test fixtures.
+    AllowHttp,
+}
+
 /// The installed extensions in `autumn.db`.
 #[derive(Debug, Clone, Copy)]
 pub struct Packages<'db> {
@@ -87,10 +96,25 @@ impl<'db> Packages<'db> {
         origin_url: &str,
         now: SystemTime,
     ) -> Result<Manifest, PackageError> {
+        self.install_from(manifest_json, origin_url, now, Scheme::HttpsOnly)
+            .await
+    }
+
+    /// [`Self::install`], with `http://` origins allowed for loopback test
+    /// fixtures when `scheme` says so.
+    pub(crate) async fn install_from(
+        &self,
+        manifest_json: &str,
+        origin_url: &str,
+        now: SystemTime,
+        scheme: Scheme,
+    ) -> Result<Manifest, PackageError> {
         let manifest = Manifest::parse(manifest_json)?;
         let origin =
             Url::parse(origin_url).map_err(|error| PackageError::OriginUrl(error.to_string()))?;
-        if origin.scheme() != "https" {
+        let allowed = origin.scheme() == "https"
+            || (scheme == Scheme::AllowHttp && origin.scheme() == "http");
+        if !allowed {
             return Err(PackageError::OriginUrl(format!("got {}:", origin.scheme())));
         }
         let package = NewExtension {
