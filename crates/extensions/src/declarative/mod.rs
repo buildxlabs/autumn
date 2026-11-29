@@ -310,20 +310,25 @@ impl Definition {
         now: i64,
     ) -> Result<Vec<ProviderTorrent>, ExtensionError> {
         let outgoing = self.build(Context { request, settings })?;
-        let response = network
-            .client
-            .send(&network.hosts, outgoing)
-            .await
-            .map_err(|error| request_error(&error))?;
-        if !(200..300).contains(&response.status()) {
-            return Err(runtime(format!("response: HTTP {}", response.status())));
-        }
-        let base_url = Url::parse(response.final_url())
-            .map_err(|error| runtime(format!("response: bad final URL: {error}")))?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| request_error(&error))?;
+        crate::scratch::request();
+        let (base_url, body) = crate::scratch::observe_http(outgoing, async |outgoing| {
+            let response = network
+                .client
+                .send(&network.hosts, outgoing)
+                .await
+                .map_err(|error| request_error(&error))?;
+            if !(200..300).contains(&response.status()) {
+                return Err(runtime(format!("response: HTTP {}", response.status())));
+            }
+            let base_url = Url::parse(response.final_url())
+                .map_err(|error| runtime(format!("response: bad final URL: {error}")))?;
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| request_error(&error))?;
+            Ok((base_url, body))
+        })
+        .await?;
         let body = String::from_utf8_lossy(&body);
         let context = FilterContext {
             base_url: &base_url,
@@ -468,6 +473,10 @@ fn set(torrent: &mut ProviderTorrent, field: &str, value: Raw, row: usize) {
         _ => false,
     };
     if !applied {
+        crate::scratch::cleared(row, field, || {
+            "wrong type; numbers need parse_int, parse_size or parse_date, booleans parse_bool"
+                .to_owned()
+        });
         tracing::debug!(
             target: "extension",
             "results[{row}].{field}: the value has the wrong type; numbers need parse_int, \

@@ -17,7 +17,10 @@ use mlua::{Lua, LuaString, Table, Value};
 use net::{ExtensionHosts, GuardedClient, LanHostException, Method, Request};
 
 use super::{Builder, HostError, Kind};
-use crate::limits::{Kill, KillSwitch};
+use crate::{
+    limits::{Kill, KillSwitch},
+    scratch,
+};
 
 /// The most requests one call may make; the next one kills the call.
 pub(crate) const MAX_REQUESTS_PER_CALL: usize = 8;
@@ -57,7 +60,9 @@ impl Http {
 
     /// Resets the per-call request count.
     pub(crate) fn begin_call(&self) {
-        self.requests.store(0, Ordering::SeqCst);
+        if !scratch::active() {
+            self.requests.store(0, Ordering::SeqCst);
+        }
         *self.lock_blocked() = None;
     }
 
@@ -91,6 +96,7 @@ impl Http {
     /// One request. An outer `Err` is the request-limit kill, which the
     /// wrapper raises as is; an inner `Err` is a catchable host error.
     async fn fetch(&self, lua: &Lua, request: &Table) -> mlua::Result<Result<Table, HostError>> {
+        scratch::request();
         if self.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS_PER_CALL {
             self.switch.kill(Kill::Requests);
             return Err(mlua::Error::runtime(Kill::Requests.message()));
@@ -99,7 +105,8 @@ impl Http {
             Ok(request) => request,
             Err(error) => return Ok(Err(error)),
         };
-        let outcome = self.send(lua, request).await;
+        let outcome =
+            scratch::observe_http(request, async |request| self.send(lua, request).await).await;
         if let Err(error) = &outcome
             && error.kind == Kind::Blocked
         {

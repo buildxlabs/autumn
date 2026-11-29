@@ -298,6 +298,18 @@ impl Manifest {
         Value::Object(self.descriptor_object()).to_string()
     }
 
+    /// Serializes the complete package with an inline Luau payload or declarative definition.
+    #[must_use]
+    pub fn inline_json(&self) -> String {
+        let mut object = self.descriptor_object();
+        let (key, payload) = match &self.payload {
+            Payload::Luau(source) => ("payload", Value::String(source.clone())),
+            Payload::Declarative(definition) => ("declarative", Value::Object(definition.clone())),
+        };
+        object.insert(key.to_owned(), payload);
+        Value::Object(object).to_string()
+    }
+
     /// Compares this manifest's version with `other` by semantic-version precedence,
     /// ignoring build metadata (`1.0.0+a` equals `1.0.0+b`).
     #[must_use]

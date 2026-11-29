@@ -10,7 +10,10 @@ use domain::ExtensionId;
 use mlua::{Function, Lua, Table, Value, Variadic};
 
 use super::Builder;
-use crate::error::truncate;
+use crate::{
+    error::truncate,
+    scratch::{self, LogLevel},
+};
 
 /// The longest line kept, in bytes.
 const MAX_LINE_BYTES: usize = 4 * 1024;
@@ -18,14 +21,6 @@ const MAX_LINE_BYTES: usize = 4 * 1024;
 const MAX_LINES_PER_CALL: usize = 200;
 /// Shorter secrets are too likely to match ordinary text.
 const MIN_SECRET_CHARS: usize = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Level {
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
 
 /// One VM's log state. Cloning shares it.
 #[derive(Debug, Clone)]
@@ -65,8 +60,10 @@ impl CallLog {
     /// `… N lines dropped` note when the call ends, however it ends.
     pub(crate) fn begin_call(&self) -> CallGuard {
         let mut state = self.lock();
-        state.emitted = 0;
-        state.dropped = 0;
+        if !scratch::active() {
+            state.emitted = 0;
+            state.dropped = 0;
+        }
         CallGuard(self.clone())
     }
 
@@ -75,33 +72,33 @@ impl CallLog {
         build.table([
             (
                 "debug",
-                self.function(build, "autumn.log.debug", Level::Debug)?,
+                self.function(build, "autumn.log.debug", LogLevel::Debug)?,
             ),
             (
                 "info",
-                self.function(build, "autumn.log.info", Level::Info)?,
+                self.function(build, "autumn.log.info", LogLevel::Info)?,
             ),
             (
                 "warn",
-                self.function(build, "autumn.log.warn", Level::Warn)?,
+                self.function(build, "autumn.log.warn", LogLevel::Warn)?,
             ),
             (
                 "error",
-                self.function(build, "autumn.log.error", Level::Error)?,
+                self.function(build, "autumn.log.error", LogLevel::Error)?,
             ),
         ])
     }
 
     /// `print`, which logs like `autumn.log.info`.
     pub(super) fn print(&self, build: &Builder<'_>) -> mlua::Result<Function> {
-        self.function(build, "print", Level::Info)
+        self.function(build, "print", LogLevel::Info)
     }
 
     fn function(
         &self,
         build: &Builder<'_>,
         name: &'static str,
-        level: Level,
+        level: LogLevel,
     ) -> mlua::Result<Function> {
         let log = self.clone();
         build.function(name, move |_: &Lua, args: Variadic<Value>| {
@@ -114,10 +111,11 @@ impl CallLog {
         })
     }
 
-    fn line(&self, level: Level, mut line: String) {
+    fn line(&self, level: LogLevel, mut line: String) {
         let mut state = self.lock();
         if state.emitted >= MAX_LINES_PER_CALL {
             state.dropped += 1;
+            scratch::drop_log();
             return;
         }
         state.emitted += 1;
@@ -126,12 +124,15 @@ impl CallLog {
         }
         drop(state);
         truncate(&mut line, MAX_LINE_BYTES);
+        if scratch::log(level, &line) {
+            return;
+        }
         let id = &self.id;
         match level {
-            Level::Debug => tracing::debug!(target: "extension", extension = %id, "{line}"),
-            Level::Info => tracing::info!(target: "extension", extension = %id, "{line}"),
-            Level::Warn => tracing::warn!(target: "extension", extension = %id, "{line}"),
-            Level::Error => tracing::error!(target: "extension", extension = %id, "{line}"),
+            LogLevel::Debug => tracing::debug!(target: "extension", extension = %id, "{line}"),
+            LogLevel::Info => tracing::info!(target: "extension", extension = %id, "{line}"),
+            LogLevel::Warn => tracing::warn!(target: "extension", extension = %id, "{line}"),
+            LogLevel::Error => tracing::error!(target: "extension", extension = %id, "{line}"),
         }
     }
 
@@ -147,7 +148,7 @@ pub(crate) struct CallGuard(CallLog);
 impl Drop for CallGuard {
     fn drop(&mut self) {
         let dropped = std::mem::take(&mut self.0.lock().dropped);
-        if dropped > 0 {
+        if dropped > 0 && !scratch::active() {
             let id = &self.0.id;
             tracing::warn!(target: "extension", extension = %id, "… {dropped} lines dropped");
         }

@@ -29,6 +29,7 @@ use crate::{
     guard::{BlockReason, Blocked, Loopback, MAX_REDIRECTS, Policy, Target},
     hosts::NormalizedHost,
     limiter::{HostConfig, HostLimiter},
+    observation,
 };
 
 tokio::task_local! {
@@ -270,6 +271,18 @@ impl GuardedClient {
     /// while the extension is locked out, [`Error::InvalidRequest`] for a
     /// malformed request, and [`Error::Transport`] if no response arrived.
     pub async fn send(&self, hosts: &ExtensionHosts, request: Request) -> Result<Response, Error> {
+        let result = self.send_inner(hosts, request).await;
+        if let Err(error) = &result {
+            observation::record_error(error);
+        }
+        result
+    }
+
+    async fn send_inner(
+        &self,
+        hosts: &ExtensionHosts,
+        request: Request,
+    ) -> Result<Response, Error> {
         let in_flight = InFlight::begin(&self.inner.activity);
         let limit = request
             .response_limit()
@@ -318,7 +331,9 @@ impl GuardedClient {
         let response = match result {
             Ok(response) => response,
             Err(source) => {
-                debug!(extension, %method, elapsed_ms, "extension request failed");
+                if !observation::active() {
+                    debug!(extension, %method, elapsed_ms, "extension request failed");
+                }
                 return Err(match find_blocked(&source) {
                     Some(blocked) => refuse(hosts, blocked),
                     None => Error::Transport {
@@ -329,11 +344,16 @@ impl GuardedClient {
             }
         };
         let status = response.status();
-        debug!(extension, %method, status = status.as_u16(), elapsed_ms, "extension request");
+        observation::record(|metrics| metrics.status = Some(status.as_u16()));
+        if !observation::active() {
+            debug!(extension, %method, status = status.as_u16(), elapsed_ms, "extension request");
+        }
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after = parse_retry_after(response.headers()).unwrap_or(DEFAULT_LOCKOUT);
             limiter.pause(retry_after).await;
-            warn!(extension, ?retry_after, "extension was rate limited");
+            if !observation::active() {
+                warn!(extension, ?retry_after, "extension was rate limited");
+            }
             return Err(Error::RateLimited { host, retry_after });
         }
         Ok(Response::new(response, in_flight, Some(limit)))
@@ -351,6 +371,13 @@ impl GuardedClient {
 
     fn transport(&self, hosts: &ExtensionHosts) -> Result<Arc<Transport>, Error> {
         let mut state = lock(&self.inner.state);
+        // A scratch policy, including any session LAN override, lives only
+        // with the request that uses it.
+        if observation::active() {
+            return self
+                .build_transport(hosts.clone(), state.proxy_url.as_deref())
+                .map(Arc::new);
+        }
         if let Some(transport) = state.clients.get(hosts.extension_id())
             && transport.policy.hosts == *hosts
         {
@@ -388,6 +415,7 @@ impl GuardedClient {
                 dns: self.inner.dns.clone(),
             })
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                observation::record(|metrics| metrics.redirect_hops = attempt.previous().len());
                 // `previous` starts with the original URL, so 11 entries means an 11th hop.
                 if attempt.previous().len() > MAX_REDIRECTS {
                     let host = NormalizedHost::from_url(attempt.url())
@@ -433,11 +461,13 @@ fn find_blocked(error: &reqwest::Error) -> Option<Blocked> {
 }
 
 fn refuse(hosts: &ExtensionHosts, blocked: Blocked) -> Error {
-    warn!(
-        extension = hosts.extension_id(),
-        reason = %blocked.reason,
-        "outbound guard refused an extension request"
-    );
+    if !observation::active() {
+        warn!(
+            extension = hosts.extension_id(),
+            reason = %blocked.reason,
+            "outbound guard refused an extension request"
+        );
+    }
     Error::Blocked {
         host: blocked.host,
         reason: blocked.reason,

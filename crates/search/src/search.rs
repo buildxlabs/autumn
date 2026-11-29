@@ -342,7 +342,7 @@ impl<T: Transport, C: Clock> Searcher<T, C> {
                 id: meta.id.clone(),
                 message: error.to_string(),
             })?;
-        let results = validate_rows(rows, &meta)?;
+        let results = validate_rows(&rows, &meta)?;
         lock_cache(&self.cache).insert(
             CacheKey::Extension(key),
             CacheEntry {

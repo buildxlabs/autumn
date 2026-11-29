@@ -16,6 +16,7 @@ mod package;
 mod provider;
 mod repository;
 mod runtime;
+mod scratch;
 mod settings;
 mod updates;
 
@@ -29,12 +30,13 @@ pub use manifest::{
     SelectOption, SettingField, SettingKind,
 };
 pub use package::{Package, PackageError, Packages};
-pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent};
+pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent, ResultIssue};
 pub use repository::{
     EntryProblem, EntryState, INDEX_SCHEMA_VERSION, INDEX_TTL, InstallOutcome, InstallSource,
     InstallSummary, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES, MarketplaceEntry, Origin, PreparedInstall,
     Repositories, RepositoryError, RepositorySummary,
 };
+pub use scratch::{HttpTrace, LogLevel, LogLine, ScratchRun};
 pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,

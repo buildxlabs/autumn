@@ -18,6 +18,7 @@ mod guard;
 mod guarded;
 mod hosts;
 mod limiter;
+mod observation;
 mod request;
 
 pub use activity::RequestActivity;
@@ -29,4 +30,5 @@ pub use guard::BlockReason;
 pub use guarded::{GuardedClient, GuardedClientBuilder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 pub use hosts::{DeclaredHost, ExtensionHosts, LanHostException};
 pub use limiter::{RateLimit, RateLimitSnapshot};
+pub use observation::{RequestMetrics, RequestObservation};
 pub use request::{Method, Request, Response};

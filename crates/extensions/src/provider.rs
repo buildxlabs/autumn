@@ -89,3 +89,23 @@ pub struct ProviderTorrent {
     /// File names in the torrent; non-string entries are dropped.
     pub files: Option<Vec<String>>,
 }
+
+/// A row or field discarded while decoding or validating provider results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResultIssue {
+    /// The one-based position in the returned array.
+    pub row: usize,
+    /// The cleared field or item, or `None` when the entire row was dropped.
+    pub field: Option<String>,
+    /// The validation rule that discarded the data.
+    pub reason: String,
+}
+
+impl ResultIssue {
+    /// Creates a diagnostic for a discarded row or field.
+    #[must_use]
+    pub fn new(row: usize, field: Option<String>, reason: String) -> Self {
+        Self { row, field, reason }
+    }
+}
