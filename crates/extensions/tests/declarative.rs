@@ -420,11 +420,7 @@ fn bad_definitions_fail_at_load_naming_the_value() {
         ),
         (
             with("/response/type", json!("yaml")),
-            "declarative.response.type: \"yaml\" is not \"html\" or \"json\"",
-        ),
-        (
-            with("/response/type", json!("xml")),
-            "declarative.response.type: \"xml\" is not supported yet",
+            "declarative.response.type: \"yaml\" is not \"html\", \"xml\" or \"json\"",
         ),
         (
             with("/response/rows", json!("tr[")),
@@ -442,7 +438,7 @@ fn bad_definitions_fail_at_load_naming_the_value() {
                 &json!("$"),
                 &json!({ "name": { "selector": "title", "attr": "href" }, "infohash": "hash" }),
             ),
-            "declarative.fields.name.attr: only for html responses",
+            "declarative.fields.name.attr: only for html and xml responses",
         ),
         (
             with("/fields/trusted", json!("td")),

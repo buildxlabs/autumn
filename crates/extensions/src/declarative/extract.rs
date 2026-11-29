@@ -3,7 +3,10 @@
 use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 
-use super::filter::{Filter, FilterContext, Raw};
+use super::{
+    filter::{Filter, FilterContext, Raw},
+    xml::{Element, XmlPath},
+};
 
 /// A location inside a row (or the response, for rows and errors).
 #[derive(Debug, Clone)]
@@ -12,6 +15,8 @@ pub(super) enum Locator {
     Css(Selector),
     /// A dot/wildcard path, for `json` responses.
     Json(JsonPath),
+    /// A `>` tag path, for `xml` responses.
+    Xml(XmlPath),
 }
 
 /// A JSON path such as `data.results`, `files[*].name` or `$`.
@@ -101,6 +106,7 @@ impl JsonPath {
 pub(super) enum Row<'a> {
     Html(ElementRef<'a>),
     Json(&'a Value),
+    Xml(&'a Element),
 }
 
 /// One way to read a field: `{ selector?, attr?, all?, default?, filters? }`.
@@ -143,6 +149,23 @@ impl Spec {
                     }
                     _ => Box::new(read(element).into_iter()),
                 };
+                if self.all {
+                    Some(Raw::List(
+                        values.filter(|value| !value.is_empty()).collect(),
+                    ))
+                } else {
+                    values.next().map(Raw::Text)
+                }
+            }
+            Row::Xml(element) => {
+                let found = match &self.locator {
+                    Some(Locator::Xml(path)) => path.select(element),
+                    _ => vec![element],
+                };
+                let mut values = found.into_iter().filter_map(|element| match &self.attr {
+                    Some(attr) => element.attribute(attr).map(|value| value.trim().to_owned()),
+                    None => Some(element.text()),
+                });
                 if self.all {
                     Some(Raw::List(
                         values.filter(|value| !value.is_empty()).collect(),
@@ -207,12 +230,22 @@ pub(super) fn json_rows<'a>(root: &'a Value, path: &JsonPath) -> Vec<Row<'a>> {
         .collect()
 }
 
+/// The elements an XML `rows` path selects from the document.
+pub(super) fn xml_rows<'a>(root: &'a Element, path: &XmlPath) -> Vec<Row<'a>> {
+    path.select(root).into_iter().map(Row::Xml).collect()
+}
+
 /// The first non-empty text an `error` locator finds, if any.
 pub(super) fn error_text(document: &Document<'_>, locator: &Locator) -> Option<String> {
     let found = match (document, locator) {
         (Document::Html(html), Locator::Css(selector)) => html
             .select(selector)
             .map(text)
+            .find(|text| !text.is_empty()),
+        (Document::Xml(root), Locator::Xml(path)) => path
+            .select(root)
+            .into_iter()
+            .map(Element::text)
             .find(|text| !text.is_empty()),
         (Document::Json(root), Locator::Json(path)) => {
             path.select(root).into_iter().find_map(|value| match value {
@@ -233,6 +266,7 @@ pub(super) fn error_text(document: &Document<'_>, locator: &Locator) -> Option<S
 pub(super) enum Document<'a> {
     Html(&'a Html),
     Json(&'a Value),
+    Xml(&'a Element),
 }
 
 /// An element's text, trimmed.
