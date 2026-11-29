@@ -187,10 +187,6 @@ impl LanHostException {
         Ok(Self { host, port })
     }
 
-    pub(crate) fn host(&self) -> &NormalizedHost {
-        &self.host
-    }
-
     pub(crate) fn matches(&self, host: &NormalizedHost, port: Option<u16>) -> bool {
         self.host == *host && self.port.is_none_or(|own| Some(own) == port)
     }

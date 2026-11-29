@@ -509,7 +509,12 @@ fn outcome(
         match yielded {
             Ok(torrents) => merged.torrents.extend(torrents),
             Err(error) => {
-                tracing::warn!(indexer = %indexer.label(), %error, "indexer lane failed");
+                if let Indexer::Extension { id, .. } = &indexer {
+                    // Provider errors can contain extension-chosen hostnames.
+                    tracing::warn!(extension = %id, "extension indexer lane failed");
+                } else {
+                    tracing::warn!(indexer = %indexer.label(), %error, "indexer lane failed");
+                }
                 merged.failures.push(LaneFailure { indexer, error });
             }
         }

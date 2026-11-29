@@ -4,10 +4,14 @@
 use std::{fs, path::Path};
 
 use anyhow::Context as _;
-use tracing::{Subscriber, level_filters::LevelFilter};
+use tracing::{Event, Level, Metadata, Subscriber, level_filters::LevelFilter};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::{
-    EnvFilter, Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+    EnvFilter, Layer as _,
+    filter::FilterExt as _,
+    layer::{Context as LayerContext, Filter, SubscriberExt as _},
+    util::SubscriberInitExt as _,
 };
 
 /// Log files are `autumn.YYYY-MM-DD.log` (UTC).
@@ -20,7 +24,8 @@ const MAX_LOG_FILES: usize = 7;
 /// through `log`) into it.
 ///
 /// `RUST_LOG`, when set, is the filter for both the file and stderr.
-/// Otherwise the file gets INFO and stderr gets WARN.
+/// Otherwise the file gets INFO and stderr gets WARN. HTTP transport
+/// diagnostics below INFO are excluded from disk regardless of `RUST_LOG`.
 pub(crate) fn init(log_dir: &Path) -> anyhow::Result<()> {
     let rust_log = std::env::var("RUST_LOG").ok();
     subscriber(log_dir, rust_log.as_deref())?
@@ -52,12 +57,35 @@ fn subscriber(
     let file = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(appender)
-        .with_filter(filter(rust_log, LevelFilter::INFO));
+        .with_filter(filter(rust_log, LevelFilter::INFO).and(FilePrivacy));
     let stderr = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_filter(filter(rust_log, LevelFilter::WARN));
 
     Ok(tracing_subscriber::registry().with(file).with(stderr))
+}
+
+/// Keep transport diagnostics that can expose extension-chosen hostnames
+/// out of the file. This cap also applies to explicit target directives.
+struct FilePrivacy;
+
+impl<S: Subscriber> Filter<S> for FilePrivacy {
+    fn enabled(&self, metadata: &Metadata<'_>, _: &LayerContext<'_, S>) -> bool {
+        file_allows(metadata)
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, _: &LayerContext<'_, S>) -> bool {
+        // Bridged log records carry their actual target in event fields.
+        event.normalized_metadata().as_ref().is_none_or(file_allows)
+    }
+}
+
+fn file_allows(metadata: &Metadata<'_>) -> bool {
+    *metadata.level() <= Level::INFO
+        || !matches!(
+            metadata.target().split("::").next(),
+            Some("reqwest" | "hyper" | "hyper_util")
+        )
 }
 
 /// `RUST_LOG` when given (invalid directives are skipped), else `default`.
@@ -74,6 +102,7 @@ mod tests {
     use std::{fs, path::Path};
 
     use super::subscriber;
+    use tracing_subscriber::util::SubscriberInitExt as _;
 
     /// Logs one INFO and one DEBUG line into a fresh dir and returns the
     /// names of the files created and the text written.
@@ -118,6 +147,46 @@ mod tests {
         assert!(
             text.contains("debug line"),
             "RUST_LOG=debug reaches the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guarded_request_never_writes_its_hostname_to_the_debug_file() {
+        use axum::{Router, routing::get};
+        use net::{DeclaredHost, ExtensionHosts, GuardedClient, Method, Request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let _subscriber = subscriber(dir.path(), Some("debug")).unwrap().set_default();
+        let hostname = "extension-destination-marker.test";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = GuardedClient::builder()
+            .allow_loopback()
+            .static_dns([(hostname, vec![std::net::Ipv4Addr::LOCALHOST.into()])])
+            .build()
+            .unwrap();
+        let hosts =
+            ExtensionHosts::new("logging-test", vec![DeclaredHost::parse(hostname).unwrap()]);
+
+        let request = Request::new(Method::Get, format!("http://{hostname}:{port}/"));
+        let response = client.send(&hosts, request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        tracing::debug!("guarded request finished");
+        server.abort();
+
+        let logged: String = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert!(
+            logged.contains("guarded request finished"),
+            "debug logs reach the file"
+        );
+        assert!(
+            !logged.contains(hostname),
+            "destination leaked into the log file"
         );
     }
 

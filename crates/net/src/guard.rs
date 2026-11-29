@@ -56,18 +56,23 @@ pub(crate) enum Loopback {
     Allowed,
 }
 
+/// A URL's normalized host and effective port, including scheme defaults.
+pub(crate) type Target = (NormalizedHost, Option<u16>);
+
 /// Everything one extension's guarded client checks.
 #[derive(Debug)]
 pub(crate) struct Policy {
     pub(crate) hosts: ExtensionHosts,
     /// The configured proxy's own host, which the resolver must reach.
     pub(crate) proxy_host: Option<NormalizedHost>,
+    /// Whether only the proxy endpoint is resolved locally.
+    pub(crate) proxy_resolves_targets: bool,
     pub(crate) loopback: Loopback,
 }
 
 impl Policy {
     /// The pre-send and per-redirect check: scheme, names, literals, declared hosts.
-    pub(crate) fn check_url(&self, url: &Url) -> Result<(), Blocked> {
+    pub(crate) fn check_url(&self, url: &Url) -> Result<Target, Blocked> {
         let host = NormalizedHost::from_url(url);
         let label = host
             .as_ref()
@@ -83,19 +88,14 @@ impl Policy {
             return Err(block(BlockReason::Undeclared));
         };
         let port = url.port_or_known_default();
-        if self
-            .hosts
-            .lan_exceptions()
-            .iter()
-            .any(|exception| exception.matches(&host, port))
-        {
-            return Ok(());
+        if self.has_lan_exception(&host, port) {
+            return Ok((host, port));
         }
         if host.is_local_name() {
             return Err(block(BlockReason::LocalName));
         }
         if let NormalizedHost::Ip(ip) = host
-            && let Some(class) = self.blocked_class(ip, Exception::None)
+            && let Some(class) = self.blocked_class(ip)
         {
             return Err(block(BlockReason::Address(class)));
         }
@@ -107,28 +107,29 @@ impl Policy {
         {
             return Err(block(BlockReason::Undeclared));
         }
-        Ok(())
+        Ok((host, port))
     }
 
     /// The resolver check: refuse a name if any address it resolved to is blocked.
-    pub(crate) fn check_resolved(&self, name: &str, addrs: &[IpAddr]) -> Result<(), Blocked> {
-        let host = NormalizedHost::domain(name);
-        if self.proxy_host.as_ref() == Some(&host) {
+    pub(crate) fn check_resolved(
+        &self,
+        host: &NormalizedHost,
+        target: Option<&Target>,
+        addrs: &[IpAddr],
+    ) -> Result<(), Blocked> {
+        if self.proxy_host.as_ref() == Some(host)
+            && (self.proxy_resolves_targets || target.is_some_and(|(name, _)| name != host))
+        {
             return Ok(());
         }
-        let exception = if self
-            .hosts
-            .lan_exceptions()
-            .iter()
-            .any(|exception| *exception.host() == host)
-        {
-            Exception::ByName
-        } else {
-            Exception::None
-        };
+        let port = target
+            .filter(|(name, _)| name == host)
+            .and_then(|(_, port)| *port);
+        let exception = self.has_lan_exception(host, port);
         match addrs
             .iter()
-            .find_map(|&ip| self.blocked_class(ip, exception))
+            .filter_map(|&ip| self.blocked_class(ip))
+            .find(|class| !exception || !class.lan_exception_may_reach())
         {
             Some(class) => Err(Blocked {
                 host: host.to_string(),
@@ -138,16 +139,15 @@ impl Policy {
         }
     }
 
-    fn blocked_class(&self, ip: IpAddr, exception: Exception) -> Option<AddressClass> {
-        let class = classify(ip)?;
-        let allowed = (class == AddressClass::Loopback && self.loopback == Loopback::Allowed)
-            || (exception == Exception::ByName && class.lan_exception_may_reach());
-        (!allowed).then_some(class)
+    fn has_lan_exception(&self, host: &NormalizedHost, port: Option<u16>) -> bool {
+        self.hosts
+            .lan_exceptions()
+            .iter()
+            .any(|exception| exception.matches(host, port))
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Exception {
-    None,
-    ByName,
+    fn blocked_class(&self, ip: IpAddr) -> Option<AddressClass> {
+        classify(ip)
+            .filter(|class| *class != AddressClass::Loopback || self.loopback == Loopback::Blocked)
+    }
 }

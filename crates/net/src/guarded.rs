@@ -5,6 +5,7 @@
 //! hosts and LAN host exceptions. App traffic keeps using [`Client`](crate::Client).
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -25,10 +26,16 @@ use crate::{
         CONNECT_TIMEOUT, DEFAULT_LOCKOUT, REQUEST_TIMEOUT, install_tls_provider, parse_retry_after,
         validate_proxy,
     },
-    guard::{BlockReason, Blocked, Loopback, MAX_REDIRECTS, Policy},
+    guard::{BlockReason, Blocked, Loopback, MAX_REDIRECTS, Policy, Target},
     hosts::NormalizedHost,
     limiter::{HostConfig, HostLimiter},
 };
+
+tokio::task_local! {
+    /// Reqwest supplies only a name to its resolver. Carry the checked
+    /// destination of this request (or its current redirect hop) with it.
+    static DNS_TARGET: RefCell<Target>;
+}
 
 /// The largest response body an extension may read: 4 MiB (ADR 0015).
 pub const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
@@ -93,9 +100,13 @@ impl Resolve for ValidatingResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let policy = Arc::clone(&self.policy);
         let dns = self.dns.clone();
+        // Hyper can finish unused connections in the background. A lookup
+        // outside the request scope gets no port-specific permission.
+        let target = DNS_TARGET.try_with(|target| target.borrow().clone()).ok();
         Box::pin(async move {
             let addrs = dns.lookup(name.as_str()).await?;
-            policy.check_resolved(name.as_str(), &addrs)?;
+            let host = NormalizedHost::domain(name.as_str());
+            policy.check_resolved(&host, target.as_ref(), &addrs)?;
             let addrs: Addrs = Box::new(addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
@@ -266,9 +277,10 @@ impl GuardedClient {
         let body_len = u64::try_from(request.body_len()).unwrap_or(u64::MAX);
         let mut request = request.into_reqwest()?;
         let transport = self.transport(hosts)?;
-        if let Err(blocked) = transport.policy.check_url(request.url()) {
-            return Err(refuse(hosts, blocked));
-        }
+        let target = transport
+            .policy
+            .check_url(request.url())
+            .map_err(|blocked| refuse(hosts, blocked))?;
         let host = request.url().host_str().unwrap_or_default().to_owned();
         if body_len > MAX_REQUEST_BYTES {
             return Err(Error::RequestTooLarge {
@@ -295,14 +307,18 @@ impl GuardedClient {
 
         let method = request.method().clone();
         let started = Instant::now();
-        let result = transport.http.execute(request).await;
+        let result = DNS_TARGET
+            .scope(RefCell::new(target), async {
+                transport.http.execute(request).await
+            })
+            .await;
         let elapsed_ms = started.elapsed().as_millis();
         let extension = hosts.extension_id();
-        // Never log the URL: API keys travel in query strings.
+        // Extension-chosen hostnames and URLs can contain credentials.
         let response = match result {
             Ok(response) => response,
             Err(source) => {
-                debug!(extension, %method, %host, elapsed_ms, "extension request failed");
+                debug!(extension, %method, elapsed_ms, "extension request failed");
                 return Err(match find_blocked(&source) {
                     Some(blocked) => refuse(hosts, blocked),
                     None => Error::Transport {
@@ -313,11 +329,11 @@ impl GuardedClient {
             }
         };
         let status = response.status();
-        debug!(extension, %method, %host, status = status.as_u16(), elapsed_ms, "extension request");
+        debug!(extension, %method, status = status.as_u16(), elapsed_ms, "extension request");
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after = parse_retry_after(response.headers()).unwrap_or(DEFAULT_LOCKOUT);
             limiter.pause(retry_after).await;
-            warn!(extension, %host, ?retry_after, "extension was rate limited");
+            warn!(extension, ?retry_after, "extension was rate limited");
             return Err(Error::RateLimited { host, retry_after });
         }
         Ok(Response::new(response, in_flight, Some(limit)))
@@ -355,12 +371,11 @@ impl GuardedClient {
         let build_error = |source: reqwest::Error| Error::Build {
             source: HttpError::new(source),
         };
-        let proxy_host = proxy_url
-            .and_then(|url| reqwest::Url::parse(url).ok())
-            .and_then(|url| NormalizedHost::from_url(&url));
+        let proxy = proxy_url.and_then(|url| reqwest::Url::parse(url).ok());
         let policy = Arc::new(Policy {
             hosts,
-            proxy_host,
+            proxy_host: proxy.as_ref().and_then(NormalizedHost::from_url),
+            proxy_resolves_targets: proxy.is_some_and(|url| url.scheme() == "http"),
             loopback: self.inner.loopback,
         });
         let redirect_policy = Arc::clone(&policy);
@@ -383,7 +398,10 @@ impl GuardedClient {
                     });
                 }
                 match redirect_policy.check_url(attempt.url()) {
-                    Ok(()) => attempt.follow(),
+                    Ok(target) => {
+                        let _ = DNS_TARGET.try_with(|current| current.replace(target));
+                        attempt.follow()
+                    }
                     Err(blocked) => attempt.error(blocked),
                 }
             }));
@@ -417,7 +435,6 @@ fn find_blocked(error: &reqwest::Error) -> Option<Blocked> {
 fn refuse(hosts: &ExtensionHosts, blocked: Blocked) -> Error {
     warn!(
         extension = hosts.extension_id(),
-        host = %blocked.host,
         reason = %blocked.reason,
         "outbound guard refused an extension request"
     );

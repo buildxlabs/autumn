@@ -73,6 +73,7 @@ async fn to(State(fixture): State<Fixture>, Path(target): Path<String>) -> Respo
         "mapped" => format!("http://[::ffff:127.0.0.1]:{port}/ok"),
         "localhost" => format!("http://localhost:{port}/ok"),
         "ftp" => "ftp://api.test/ok".to_owned(),
+        target if target.parse::<u16>().is_ok() => format!("http://api.test:{target}/ok"),
         _ => format!("http://api.test:{port}/ok"),
     };
     Redirect::temporary(&location).into_response()
@@ -407,6 +408,35 @@ async fn a_lan_host_exception_allows_only_that_host_and_port() {
     assert_eq!(
         get_body(&client, &with(&format!("127.0.0.1:{port}")), &literal).await,
         "ok"
+    );
+}
+
+#[tokio::test]
+async fn a_lan_exception_does_not_apply_to_dns_on_another_port() {
+    let approved = serve().await;
+    let unapproved = serve().await;
+    let client = strict_client();
+    let declared = hosts(&["api.test"]).with_lan_exceptions(vec![
+        LanHostException::parse(&format!("api.test:{}", approved.port)).unwrap(),
+    ]);
+
+    let direct = format!("http://api.test:{}/ok", unapproved.port);
+    let redirected = format!("http://api.test:{}/to/{}", approved.port, unapproved.port);
+    for url in [direct, redirected] {
+        assert_eq!(
+            blocked(&client, &declared, &url).await,
+            (
+                "api.test".to_owned(),
+                BlockReason::Address(AddressClass::Loopback)
+            ),
+            "{url}"
+        );
+    }
+    assert_eq!(approved.hits(), 1, "the approved hop was reached");
+    assert_eq!(
+        unapproved.hits(),
+        0,
+        "the unapproved port was never reached"
     );
 }
 

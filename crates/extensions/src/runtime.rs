@@ -6,21 +6,26 @@
 //! of mlua's own formatting. Callers serialise access through the actor in
 //! [`crate::actor`] (ADR 0014), which also enforces [`crate::limits`].
 
-use std::sync::Arc;
+use std::{mem::size_of, sync::Arc};
 
 use domain::ExtensionId;
-use mlua::{Function, Lua, Table, Value, VmState};
+use mlua::{Function, Lua, LuaString, Table, Value, VmState};
 
 use crate::{
     error::ExtensionError,
     host::{self, CallLog, CallSettings, Http, Network},
-    limits::{Kill, KillSwitch},
+    limits::{Kill, KillSwitch, Limits},
     provider::{ProviderRequest, ProviderTorrent},
     settings::SettingsSnapshot,
 };
 
 /// Luau's error value for a failed allocation.
 const OUT_OF_MEMORY: &str = "not enough memory";
+
+/// The Luau row limit matches the number of rows search can use.
+const MAX_RESULT_ROWS: usize = 200;
+/// Limit decoded Rust row and file entries and UTF-8 text to one VM's memory budget.
+const MAX_RESULT_BYTES: usize = Limits::PHASE_4.memory;
 
 /// Prepended to the extension's source on its first line, so line numbers
 /// don't move. Luau compiles a call through the *global* `pcall` or `xpcall`
@@ -184,7 +189,8 @@ impl Vm {
     /// # Errors
     ///
     /// - [`ExtensionError::Runtime`] when the script raises.
-    /// - [`ExtensionError::InvalidResult`] when it doesn't return an array.
+    /// - [`ExtensionError::InvalidResult`] when it doesn't return an array or
+    ///   exceeds the row or decoded byte limit.
     /// - [`ExtensionError::Vm`] when encoding the request fails.
     pub(crate) async fn search(
         &self,
@@ -311,7 +317,7 @@ fn encode_request(lua: &Lua, request: &ProviderRequest) -> mlua::Result<Table> {
 }
 
 /// Checks `results` is a sequence with keys exactly `1..n` and decodes each
-/// row (#268 Q4 step 1).
+/// row under the shared result limits (#268 Q4 step 1).
 fn decode_results(
     id: &ExtensionId,
     results: Value,
@@ -322,23 +328,29 @@ fn decode_results(
             results.type_name()
         )));
     };
-    let mut len = 0_usize;
     let mut keys = Vec::new();
     for pair in results.pairs::<Value, Value>() {
         let (key, _) = pair?;
+        if keys.len() == MAX_RESULT_ROWS {
+            return Err(ExtensionError::InvalidResult(format!(
+                "results: exceeds the {MAX_RESULT_ROWS}-row limit"
+            )));
+        }
         keys.push(key);
-        len += 1;
     }
+    let len = keys.len();
     if let Some(key) = keys.iter().find(|key| !is_sequence_key(key, len)) {
         return Err(ExtensionError::InvalidResult(format!(
             "results: expected array, got table with key {}",
             describe(key)
         )));
     }
+    let mut budget = ResultBudget(MAX_RESULT_BYTES);
+    budget.charge(len * size_of::<ProviderTorrent>())?;
     let mut rows = Vec::with_capacity(len);
     for index in 1..=len {
         let row = results.raw_get::<Value>(index)?;
-        rows.push(decode_row(id, index, &row)?);
+        rows.push(decode_row(id, index, &row, &mut budget)?);
     }
     Ok(rows)
 }
@@ -357,19 +369,72 @@ fn is_sequence_key(key: &Value, len: usize) -> bool {
     }
 }
 
-/// A key as it would read in Luau source, for error paths.
+/// A short description of a malformed array key without running Luau code.
 fn describe(key: &Value) -> String {
     match key {
-        Value::String(key) => format!("{:?}", key.to_string_lossy()),
-        other => other
-            .to_string()
-            .unwrap_or_else(|_| other.type_name().to_owned()),
+        Value::String(key) => {
+            let bytes = key.as_bytes();
+            match bytes.get(..128) {
+                Some(prefix) if prefix.len() < bytes.len() => {
+                    format!("{:?}…", String::from_utf8_lossy(prefix))
+                }
+                _ => format!("{:?}", String::from_utf8_lossy(&bytes)),
+            }
+        }
+        Value::Boolean(key) => key.to_string(),
+        Value::Integer(key) => key.to_string(),
+        Value::Number(key) => key.to_string(),
+        other => other.type_name().to_owned(),
+    }
+}
+
+/// Tracks decoded storage across all rows, including repeated references.
+struct ResultBudget(usize);
+
+impl ResultBudget {
+    fn charge(&mut self, bytes: usize) -> Result<(), ExtensionError> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            ExtensionError::InvalidResult(format!(
+                "results: exceeds the {MAX_RESULT_BYTES}-byte decoded result limit"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn copy_string(&mut self, value: &LuaString) -> Result<String, ExtensionError> {
+        let bytes = value.as_bytes();
+        self.charge(bytes.len())?;
+        if let Ok(text) = str::from_utf8(&bytes) {
+            return Ok(text.to_owned());
+        }
+
+        // Lossy UTF-8 can expand invalid sequences. Count the replacement
+        // bytes before allocating the Rust copy.
+        let extra_bytes = bytes
+            .utf8_chunks()
+            .filter(|chunk| !chunk.invalid().is_empty())
+            .map(|chunk| char::REPLACEMENT_CHARACTER.len_utf8() - chunk.invalid().len())
+            .sum::<usize>();
+        self.charge(extra_bytes)?;
+        let mut text = String::with_capacity(bytes.len() + extra_bytes);
+        for chunk in bytes.utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        Ok(text)
     }
 }
 
 /// Decodes one row; a non-table row decodes to an empty one, which `search`
 /// drops for having no name.
-fn decode_row(id: &ExtensionId, index: usize, row: &Value) -> mlua::Result<ProviderTorrent> {
+fn decode_row(
+    id: &ExtensionId,
+    index: usize,
+    row: &Value,
+    budget: &mut ResultBudget,
+) -> Result<ProviderTorrent, ExtensionError> {
     let Value::Table(row) = row else {
         tracing::debug!(
             target: "extension",
@@ -379,7 +444,12 @@ fn decode_row(id: &ExtensionId, index: usize, row: &Value) -> mlua::Result<Provi
         );
         return Ok(ProviderTorrent::default());
     };
-    let field = Field { id, index, row };
+    let mut field = Field {
+        id,
+        index,
+        row,
+        budget,
+    };
     Ok(ProviderTorrent {
         name: field.string("name")?,
         infohash: field.string("infohash")?,
@@ -403,13 +473,14 @@ struct Field<'row> {
     id: &'row ExtensionId,
     index: usize,
     row: &'row Table,
+    budget: &'row mut ResultBudget,
 }
 
 impl Field<'_> {
-    fn string(&self, name: &str) -> mlua::Result<Option<String>> {
+    fn string(&mut self, name: &str) -> Result<Option<String>, ExtensionError> {
         Ok(match self.row.raw_get::<Value>(name)? {
             Value::Nil => None,
-            Value::String(value) => Some(value.to_string_lossy()),
+            Value::String(value) => Some(self.budget.copy_string(&value)?),
             other => self.wrong_type(name, "string", &other),
         })
     }
@@ -436,17 +507,19 @@ impl Field<'_> {
         })
     }
 
-    fn strings(&self, name: &str) -> mlua::Result<Option<Vec<String>>> {
+    fn strings(&mut self, name: &str) -> Result<Option<Vec<String>>, ExtensionError> {
         Ok(match self.row.raw_get::<Value>(name)? {
             Value::Nil => None,
-            Value::Table(list) => Some(
-                list.sequence_values::<Value>()
-                    .filter_map(|value| match value {
-                        Ok(Value::String(value)) => Some(value.to_string_lossy()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
+            Value::Table(list) => {
+                let mut strings = Vec::new();
+                for value in list.sequence_values::<Value>() {
+                    if let Ok(Value::String(value)) = value {
+                        self.budget.charge(size_of::<String>())?;
+                        strings.push(self.budget.copy_string(&value)?);
+                    }
+                }
+                Some(strings)
+            }
             other => self.wrong_type(name, "array of strings", &other),
         })
     }
