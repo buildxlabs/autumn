@@ -82,6 +82,8 @@ pub(crate) struct ExtensionLanes {
     events: Sender<AppEvent>,
     /// The engine's one client for extension traffic, shared by every host.
     http: GuardedClient,
+    #[cfg(test)]
+    test_time_limits: Option<(std::time::Duration, std::time::Duration)>,
     settings: ExtensionSettings,
     repositories: Repositories,
     updates: Updates,
@@ -158,7 +160,15 @@ impl ExtensionLanes {
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         let settings = ExtensionSettings::new(db.clone(), secrets);
-        let lanes = match runnable(db, &http, &settings).await {
+        let lanes = match runnable(
+            db,
+            &http,
+            &settings,
+            #[cfg(test)]
+            None,
+        )
+        .await
+        {
             Ok(lanes) => lanes,
             Err(error) => {
                 tracing::warn!(%error, "starting without extension lanes");
@@ -179,8 +189,20 @@ impl ExtensionLanes {
             ),
             pending: Arc::default(),
             http,
+            #[cfg(test)]
+            test_time_limits: None,
             settings,
         }
+    }
+
+    /// Shortens the VM time caps for hosts built on the next lane rebuild.
+    #[cfg(test)]
+    pub(crate) fn set_test_time_limits(
+        &mut self,
+        cpu: std::time::Duration,
+        wall: std::time::Duration,
+    ) {
+        self.test_time_limits = Some((cpu, wall));
     }
 
     /// Lets repositories fetch `http://` loopback fixtures, for engine tests.
@@ -463,7 +485,14 @@ impl ExtensionLanes {
     /// Swaps in a host built from the database and stops `id`'s old actor.
     /// Callers hold `lifecycle`.
     async fn rebuild(&self, id: &ExtensionId) -> Result<(), PackageError> {
-        let lanes = runnable(&self.db, &self.http, &self.settings).await?;
+        let lanes = runnable(
+            &self.db,
+            &self.http,
+            &self.settings,
+            #[cfg(test)]
+            self.test_time_limits,
+        )
+        .await?;
         let old = std::mem::replace(&mut *self.write(), lanes);
         if old.host.providers().any(|info| &info.id == id)
             && let Err(error) = old.host.stop(id).await
@@ -514,6 +543,7 @@ async fn runnable(
     db: &Db,
     http: &GuardedClient,
     settings: &ExtensionSettings,
+    #[cfg(test)] test_time_limits: Option<(std::time::Duration, std::time::Duration)>,
 ) -> Result<Lanes, PackageError> {
     let mut sources = Vec::new();
     for source in Packages::new(db).runnable().await? {
@@ -529,6 +559,11 @@ async fn runnable(
         })
         .collect();
     let shared: Arc<dyn extensions::SettingsSource> = Arc::new(settings.clone());
+    #[cfg(test)]
+    if let Some((cpu, wall)) = test_time_limits {
+        let host = ExtensionHost::start_with_test_time_limits(sources, http, &shared, cpu, wall);
+        return Ok(Lanes::new(host, hosts));
+    }
     let host = ExtensionHost::start_with_settings(sources, http, &shared);
     Ok(Lanes::new(host, hosts))
 }
@@ -546,7 +581,7 @@ async fn needs_configuration(settings: &ExtensionSettings, id: &ExtensionId) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{future::Future, sync::Arc};
 
     use db::Db;
@@ -749,8 +784,6 @@ mod tests {
 
     fn fixture_engine(runtime: &Runtime, paths: &AppPaths) -> (Engine, flume::Receiver<AppEvent>) {
         let (events, receiver) = flume::unbounded();
-        let mut engine = Engine::new(runtime, paths, events.clone()).expect("the engine");
-        // Loopback fixtures and a memory keychain instead of the OS's.
         let http = net::GuardedClient::builder()
             .allow_loopback()
             .static_dns([(
@@ -759,24 +792,9 @@ mod tests {
             )])
             .build()
             .expect("the guarded client");
-        let lanes = runtime.block_on(ExtensionLanes::load(
-            &engine.db,
-            http,
-            events,
-            Arc::new(extensions::MemoryKeychain::default()),
-        ));
-        engine.extensions = Arc::new(lanes.allow_http_repositories());
+        let engine = engine_with_fixture_extensions(runtime, paths, http, events);
         let lanes: Arc<dyn search::ProviderSet> = Arc::<ExtensionLanes>::clone(&engine.extensions);
-        let searcher = Searcher::new(FixtureNyaa).with_providers(lanes);
-        let selector = AutoSelector::new(
-            Arc::new(Arc::new(searcher)),
-            Arc::new(NoFiles),
-            Arc::new(NoIds),
-        );
-        *engine
-            .auto_select
-            .write()
-            .expect("the selector lock is not poisoned") = selector;
+        install_searcher(&engine, Searcher::new(FixtureNyaa).with_providers(lanes));
         // Only health events matter here; the torrent sampler's are noise.
         let (health, filtered) = flume::unbounded();
         std::thread::spawn(move || {
@@ -793,6 +811,37 @@ mod tests {
             }
         });
         (engine, filtered)
+    }
+
+    /// Builds the engine with loopback repositories and a memory keychain.
+    pub(crate) fn engine_with_fixture_extensions(
+        runtime: &Runtime,
+        paths: &AppPaths,
+        http: net::GuardedClient,
+        events: flume::Sender<AppEvent>,
+    ) -> Engine {
+        let mut engine = Engine::new(runtime, paths, events.clone()).expect("the engine");
+        let lanes = runtime.block_on(ExtensionLanes::load(
+            &engine.db,
+            http,
+            events,
+            Arc::new(extensions::MemoryKeychain::default()),
+        ));
+        engine.extensions = Arc::new(lanes.allow_http_repositories());
+        engine
+    }
+
+    /// Sets the manual searcher without starting torrent or metadata work.
+    pub(crate) fn install_searcher(engine: &Engine, searcher: Searcher<impl Transport + 'static>) {
+        let selector = AutoSelector::new(
+            Arc::new(Arc::new(searcher)),
+            Arc::new(NoFiles),
+            Arc::new(NoIds),
+        );
+        *engine
+            .auto_select
+            .write()
+            .expect("the selector lock is not poisoned") = selector;
     }
 
     fn summary<'a>(summaries: &'a [ExtensionSummary], id: &str) -> &'a ExtensionSummary {

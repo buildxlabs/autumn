@@ -38,6 +38,7 @@ librqbit.workspace           = true
 net                          = { features = [ "test-util" ], workspace = true }
 reqwest.workspace            = true
 serde_json.workspace         = true
+sha2.workspace               = true
 tempfile.workspace           = true
 tokio                        = { features = [ "test-util" ], workspace = true }
 tracing-subscriber.workspace = true
