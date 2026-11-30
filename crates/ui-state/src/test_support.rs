@@ -12,8 +12,11 @@ use std::{
 };
 
 use db::{Continuity, LocalFile, ResumePoint, ScanSummary};
-use domain::{ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
-use engine::{BoxFuture, EngineError, EngineServices, LibraryMediaInfo, ListedEntry, PlayRequest};
+use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
+use engine::{
+    BoxFuture, EngineError, EngineServices, ExtensionSummary as EngineExtensionSummary,
+    LibraryMediaInfo, ListedEntry, PlayRequest,
+};
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
 
 /// The canned library snapshot a Home fake serves: files, media, resume
@@ -876,5 +879,138 @@ impl EngineServices for EntryLibraryServices {
 
     fn trash_library_files(&self, paths: &[PathBuf]) -> BoxFuture<Result<usize, EngineError>> {
         self.record(EntryLibraryCommand::Trash(paths.to_vec()))
+    }
+}
+
+/// An engine fake that serves a canned installed-extension list and update
+/// offers (#312); the other calls stay pending. Clones share the canned
+/// state, so a test can change it after the store is built.
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionServices {
+    installed: Arc<Mutex<Vec<crate::ExtensionSummary>>>,
+    installed_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
+}
+
+impl ExtensionServices {
+    /// Serves `installed` with no update offers.
+    #[must_use]
+    pub fn new(installed: Vec<crate::ExtensionSummary>) -> Self {
+        Self {
+            installed: Arc::new(Mutex::new(installed)),
+            installed_gate: Arc::default(),
+            offers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    #[cfg(test)]
+    /// Holds the next installed snapshot until the sender releases it.
+    pub(crate) fn pause_next_installed(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.installed_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
+    }
+
+    /// Replaces the installed list the next load serves.
+    pub fn set_installed(&self, installed: Vec<crate::ExtensionSummary>) {
+        if let Ok(mut slot) = self.installed.lock() {
+            *slot = installed;
+        }
+    }
+
+    /// Replaces the pending update offers the next load serves.
+    pub fn set_offers(&self, offers: Vec<(ExtensionId, String)>) {
+        if let Ok(mut slot) = self.offers.lock() {
+            *slot = offers;
+        }
+    }
+}
+
+impl EngineServices for ExtensionServices {
+    fn detail(&self, _anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn local_media(
+        &self,
+        _kind: MediaKind,
+        _ids: &[ExternalId],
+    ) -> BoxFuture<Result<Option<MediaId>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn local_entry(&self, _media: MediaId) -> BoxFuture<Result<Option<ListEntry>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn save_entry(&self, _entry: &ListEntry) -> BoxFuture<Result<ListEntry, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn mint(
+        &self,
+        _kind: MediaKind,
+        _ids: &[ExternalId],
+    ) -> BoxFuture<Result<MediaId, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn home(&self) -> BoxFuture<Result<Load<HomeLoad>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn collection(&self, _kind: MediaKind) -> BoxFuture<Result<Vec<ListedEntry>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn missed_sequels(
+        &self,
+        _kind: MediaKind,
+    ) -> BoxFuture<Result<Vec<metadata::MediaSummary>, EngineError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn installed_extensions(&self) -> BoxFuture<Result<Vec<EngineExtensionSummary>, EngineError>> {
+        let installed = self
+            .installed
+            .lock()
+            .map_or_else(|_| Vec::new(), |installed| installed.clone());
+        let gate = self
+            .installed_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            Ok(installed
+                .into_iter()
+                .map(|row| {
+                    let mut summary =
+                        EngineExtensionSummary::new(row.id, row.name, row.version, row.runtime);
+                    summary.enabled = row.enabled;
+                    summary.health = row.health;
+                    summary.traceback = row.traceback;
+                    summary.needs_configuration = row.needs_configuration;
+                    summary.removed_origin = row.removed_origin;
+                    summary.origin_url = row.origin_url;
+                    summary.missing_settings = row.missing_settings;
+                    summary
+                })
+                .collect())
+        })
+    }
+
+    fn extension_update_offers(
+        &self,
+    ) -> BoxFuture<Result<Vec<(ExtensionId, String)>, EngineError>> {
+        let offers = self
+            .offers
+            .lock()
+            .map_or_else(|_| Vec::new(), |offers| offers.clone());
+        Box::pin(async move { Ok(offers) })
     }
 }

@@ -133,9 +133,10 @@ pub enum AppEvent {
         id: ExtensionId,
         /// Its health now.
         health: ExtensionHealth,
+        /// The traceback of the last script error, or `None`.
+        traceback: Option<String>,
     },
-    /// The number of extensions with a pending update changed (#311), for
-    /// the Extensions badge.
+    /// The set of pending extension update or replacement offers changed (#311).
     ExtensionUpdatesChanged {
         /// How many updates or replaces wait for review.
         pending: usize,

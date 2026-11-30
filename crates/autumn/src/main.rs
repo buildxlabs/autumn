@@ -30,8 +30,8 @@ use ui_screens::{
     TorrentServices, TorrentSettings,
 };
 use ui_state::{
-    AniListHandle, EntryLibraryStore, LibraryExplorerStore, LibraryStore, PlatformGateway,
-    ScanSummariesStore, TorrentStore,
+    AniListHandle, EntryLibraryStore, ExtensionsStore, LibraryExplorerStore, LibraryStore,
+    PlatformGateway, ScanSummariesStore, TorrentStore,
     account::{AccountCommand, AccountStore},
     entry_store::EntryStore,
     fetch_status::FetchStatus,
@@ -219,6 +219,12 @@ fn main() -> ExitCode {
             let explorer = cx.new(|_| LibraryExplorerStore::new(Arc::clone(&services)));
             let torrent_store = cx.new(|_| TorrentStore::new(Arc::clone(&services)));
             let incoming_store = cx.new(|_| ui_state::IncomingStore::new(Arc::clone(&services)));
+            // Loaded at start, so the rail badge counts before the screen opens.
+            let extensions_store = cx.new(|cx| {
+                let mut store = ExtensionsStore::new(Arc::clone(&services));
+                store.refresh(cx);
+                store
+            });
             let playback_store = cx.new(|_| PlaybackStore::new(services));
             #[cfg(debug_assertions)]
             fetch_status::debug::bind(&fetch_status, client, engine_events, cx);
@@ -232,6 +238,7 @@ fn main() -> ExitCode {
                 let torrent = torrent_store.clone();
                 let entry_library = entry_library.clone();
                 let home = home_store.clone();
+                let extensions = extensions_store.clone();
                 move |event, cx| {
                     store.update(cx, |store, cx| store.apply(event.clone(), cx));
                     account.update(cx, |store, cx| store.apply(event.clone(), cx));
@@ -241,6 +248,7 @@ fn main() -> ExitCode {
                     explorer.update(cx, |store, cx| store.apply(&event, cx));
                     entry_library.update(cx, |store, cx| store.apply(&event, cx));
                     torrent.update(cx, |store, cx| store.apply(event.clone(), cx));
+                    extensions.update(cx, |store, cx| store.apply(&event, cx));
                     playback.update(cx, |store, cx| store.apply(event, cx));
                 }
             })
@@ -277,6 +285,7 @@ fn main() -> ExitCode {
                 playback_store,
                 torrent_store,
                 incoming_store,
+                extensions_store,
                 engine.db().clone(),
                 anilist,
                 catalog,
@@ -355,6 +364,7 @@ fn open_main_window(
     playback_store: Entity<PlaybackStore>,
     torrent_store: Entity<TorrentStore>,
     incoming_store: Entity<ui_state::IncomingStore>,
+    extensions_store: Entity<ExtensionsStore>,
     db: Db,
     anilist: AniList,
     catalog: CatalogCache,
@@ -391,6 +401,7 @@ fn open_main_window(
                 entry_library,
                 home_store,
                 playback_store,
+                extensions_store,
                 general,
                 general_services,
                 keychain_available,
@@ -517,6 +528,7 @@ mod tests {
                 cx.new(|_| PlaybackStore::new(ui_state::test_support::pending_services())),
                 cx.new(|_| TorrentStore::inert()),
                 cx.new(|_| ui_state::IncomingStore::inert()),
+                cx.new(|_| ui_state::ExtensionsStore::inert()),
                 db.clone(),
                 anilist,
                 catalog,

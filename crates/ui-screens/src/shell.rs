@@ -24,14 +24,15 @@ use ui_components::{
     ACCOUNT_ID, AutoNextView, BufferOverlay, BufferOverlayActions, BufferOverlayView, BufferStage,
     BufferingView, ChapterMark, LruImageCache, PLAYBACK_HUD_HEIGHT, POSTER_IMAGE_CAPACITY,
     PieceProgressView, PlaybackHud, PlaybackHudActions, PlaybackHudView, PosterGrid, RAIL_WIDTH,
-    Rail, RailExpansion, RailItem, SkipKind,
+    Rail, RailExpansion, RailItem, RailTone, SkipKind,
     fetch_status::{
         FetchError, error_card, fetch_loader, offline_banner, offline_empty, rate_limit_chip,
     },
 };
 use ui_state::{
-    EntryLibraryStore, EntryTab, LibraryStore, RailBadges, Route, RouterState, ScanOutcome,
-    ScanSummariesStore, ScrollRestore, SearchFilters, SettingsTab, TorrentStore,
+    BadgeTone, EntryLibraryStore, EntryTab, ExtensionsStore, LibraryStore, RailBadges, Route,
+    RouterState, ScanOutcome, ScanSummariesStore, ScrollRestore, SearchFilters, SettingsTab,
+    TorrentStore,
     account::{AccountCommand, AccountStore},
     actions::{
         GoBack, GoForward, OpenCommandPalette, OpenLibraryExplorer, OpenSearch, PLAYER, PlayPause,
@@ -95,7 +96,10 @@ const RAIL_ROUTES: [Route; 4] = [
 /// The system group at the rail's bottom, top to bottom.
 /// The rail's system group, which never folds into "More".
 pub const SYSTEM_ROUTES: [Route; 3] = [
-    Route::Extensions,
+    Route::Extensions {
+        tab: None,
+        extension: None,
+    },
     Route::Sync,
     Route::Settings {
         tab: SettingsTab::Appearance,
@@ -270,6 +274,9 @@ pub struct AppShell {
     badges: Entity<RailBadges>,
     /// The Torrent List's rows, mirrored from 4 Hz engine snapshots.
     torrent_store: Entity<TorrentStore>,
+    /// The installed extensions behind the Extensions screen and its badge
+    /// (#312).
+    extensions: Entity<ExtensionsStore>,
     /// Incoming-torrent match review (#223).
     incoming: Entity<ui_state::IncomingStore>,
     incoming_task: Option<Task<()>>,
@@ -654,6 +661,7 @@ impl AppShell {
             rail_menus: 0,
             badges,
             torrent_store: cx.new(|_| TorrentStore::inert()),
+            extensions: cx.new(|_| ExtensionsStore::inert()),
             incoming: cx.new(|_| ui_state::IncomingStore::inert()),
             incoming_task: None,
             home_grid: None,
@@ -703,6 +711,7 @@ impl AppShell {
         entry_library: Entity<EntryLibraryStore>,
         home_store: Entity<HomeStore>,
         playback_store: Entity<PlaybackStore>,
+        extensions: Entity<ExtensionsStore>,
         general: GeneralSettings,
         general_services: GeneralServices,
         keychain_available: bool,
@@ -746,6 +755,7 @@ impl AppShell {
             window,
             cx,
         );
+        shell.attach_extensions(extensions, cx);
         shell.palette.update(cx, |palette, _| {
             palette.attach_sources(db.clone(), anilist.clone(), gateway.clone());
         });
@@ -865,6 +875,37 @@ impl AppShell {
     /// The route on screen.
     pub fn route(&self) -> Route {
         self.router.current().clone()
+    }
+
+    /// Uses the composition root's Extensions store and keeps the rail's
+    /// Extensions badge in step with it (#312). Viewing the screen clears
+    /// nothing: each count goes when its cause does.
+    pub(crate) fn attach_extensions(
+        &mut self,
+        store: Entity<ExtensionsStore>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let sync = |badges: &Entity<RailBadges>, store: &Entity<ExtensionsStore>, cx: &mut App| {
+            let (count, tone) = store.read(cx).badge();
+            badges.update(cx, |badges, cx| {
+                badges.set_toned(
+                    Route::Extensions {
+                        tab: None,
+                        extension: None,
+                    },
+                    count,
+                    tone,
+                );
+                cx.notify();
+            });
+        };
+        sync(&self.badges, &store, cx);
+        cx.observe(&store, move |shell, store, cx| {
+            sync(&shell.badges, &store, cx);
+            cx.notify();
+        })
+        .detach();
+        self.extensions = store;
     }
 
     /// Supplies the real Torrent store from the composition root and keeps the
@@ -1086,7 +1127,14 @@ impl AppShell {
     }
 
     /// Opens `route`, saving the current route's scroll offset.
-    pub(crate) fn navigate(&mut self, route: Route, cx: &mut Context<'_, Self>) {
+    pub(crate) fn navigate(&mut self, mut route: Route, cx: &mut Context<'_, Self>) {
+        if let Route::Extensions { extension, .. } = &mut route
+            && extension
+                .as_ref()
+                .is_some_and(|id| self.extensions.read(cx).extension(id).is_none())
+        {
+            *extension = None;
+        }
         let offset = self.leaving_scroll(cx);
         let restore = self.router.push(route, offset);
         self.show(restore, cx);
@@ -1328,6 +1376,9 @@ impl AppShell {
             }
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
+            }
+            Route::Extensions { .. } => {
+                self.extensions.update(cx, ExtensionsStore::refresh);
             }
             _ => {}
         }
@@ -1769,8 +1820,11 @@ impl AppShell {
                 || matches!(
                     (route, &current),
                     (Route::Settings { .. }, Route::Settings { .. })
+                        | (Route::Extensions { .. }, Route::Extensions { .. })
                 ),
-            badge: badges.count(route),
+            badge: badges
+                .badge(route)
+                .map(|(count, tone)| (count, rail_tone(tone))),
             pinned: !self.prefs.unpinned.contains(route),
         };
         let items = RAIL_ROUTES.iter().map(&item).collect();
@@ -2236,6 +2290,14 @@ fn rail_id(route: &Route) -> String {
     format!("rail-{}", route.key())
 }
 
+/// The rail's colour for a badge tone.
+fn rail_tone(tone: BadgeTone) -> RailTone {
+    match tone {
+        BadgeTone::Accent => RailTone::Accent,
+        BadgeTone::Danger => RailTone::Danger,
+    }
+}
+
 pub(crate) fn title(route: &Route) -> SharedString {
     match route {
         Route::Onboarding => "Setup",
@@ -2247,7 +2309,7 @@ pub(crate) fn title(route: &Route) -> SharedString {
         Route::Schedule => "Schedule",
         Route::Torrents => "Torrents",
         Route::ScanSummaries => "Scan Summaries",
-        Route::Extensions => "Extensions",
+        Route::Extensions { .. } => "Extensions",
         Route::Sync => "Offline / Sync",
         Route::Settings { .. } => "Settings",
     }
@@ -2266,7 +2328,7 @@ fn rows(route: &Route) -> usize {
         | Route::Schedule
         | Route::Torrents
         | Route::ScanSummaries
-        | Route::Extensions
+        | Route::Extensions { .. }
         | Route::Sync
         | Route::Settings { .. } => 0,
     }
@@ -2282,7 +2344,7 @@ pub(crate) fn icon(route: &Route) -> IconName {
         Route::Schedule => IconName::Calendar,
         Route::Torrents => IconName::Download,
         Route::ScanSummaries | Route::Sync => IconName::FolderSync,
-        Route::Extensions => IconName::Puzzle,
+        Route::Extensions { .. } => IconName::Puzzle,
         Route::Settings { .. } => IconName::Settings,
     }
 }
@@ -3653,6 +3715,102 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_unknown_extension_uses_the_plain_tabs_history_and_scroll(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let initial = shell.route(cx);
+        let tab = Some(ui_state::ExtensionsTab::Repositories);
+        let plain = Route::Extensions {
+            tab,
+            extension: None,
+        };
+        let gone = Route::Extensions {
+            tab,
+            extension: Some(domain::ExtensionId::new("gone")),
+        };
+        shell.view.update(cx, |shell, cx| {
+            let saved = point(px(0.), px(-80.));
+            shell.router.push(plain.clone(), Point::default());
+            shell.router.back(saved);
+
+            shell.navigate(gone, cx);
+            assert_eq!(shell.route(), plain);
+            assert_eq!(
+                shell.scroll.offset(),
+                saved,
+                "uses the plain tab's saved offset"
+            );
+        });
+        shell.mouse(cx, NavigationDirection::Back);
+        assert_eq!(shell.route(cx), initial);
+        assert!(
+            !shell
+                .view
+                .read_with(cx, |shell, _| shell.router.can_go_back())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_extensions_badge_follows_the_store(cx: &mut TestAppContext) {
+        use domain::{AppEvent, ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
+        use ui_state::{ExtensionSummary, ExtensionsStore, test_support::ExtensionServices};
+
+        let shell = Shell::open(cx);
+        assert!(
+            !shell.shows(cx, "rail-extensions-badge"),
+            "no placeholder count"
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| ui_state::bridge::init(cx, runtime.handle().clone()));
+        let id = ExtensionId::new("nyaa");
+        let mut failing = ExtensionSummary::new(id.clone(), "Nyaa", "1.0.0", "luau");
+        failing.health = ExtensionHealth::Failing(ExtensionFailure::new(
+            FailureKind::WallTimeout,
+            "timed out",
+            std::time::SystemTime::UNIX_EPOCH,
+        ));
+        let services = ExtensionServices::new(vec![failing]);
+        let store = cx.new(|_| ExtensionsStore::new(std::sync::Arc::new(services)));
+        shell.view.update(cx, |shell, cx| {
+            shell.attach_extensions(store.clone(), cx);
+        });
+        cx.update(|cx| store.update(cx, ExtensionsStore::refresh));
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if !store.read_with(cx, |store, _| store.installed().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "rail-extensions-badge"),
+            "a failing extension is counted"
+        );
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.apply(
+                    &AppEvent::ExtensionHealthChanged {
+                        id,
+                        health: ExtensionHealth::Healthy,
+                        traceback: None,
+                    },
+                    cx,
+                );
+            });
+        });
+        shell.act(cx, |_, _| {});
+        assert!(
+            !shell.shows(cx, "rail-extensions-badge"),
+            "the count goes when its cause does"
+        );
+    }
+
+    #[gpui_kit::test]
     fn rail_clicks_switch_the_route(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         assert_eq!(shell.route(cx), Route::Home, "starts at home");
@@ -4084,6 +4242,7 @@ mod tests {
                             }),
                             home_store,
                             cx.new(|_| PlaybackStore::new(pending_services())),
+                            cx.new(|_| ui_state::ExtensionsStore::inert()),
                             settings::GeneralSettings {
                                 onboarding_completed: true,
                             },

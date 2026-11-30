@@ -1,6 +1,6 @@
 //! The places the route view can show. See ARCHITECTURE §5.
 
-use domain::ListStatus;
+use domain::{ExtensionId, ListStatus};
 
 use crate::lists::ListTab;
 use crate::search::SearchFilters;
@@ -86,6 +86,41 @@ impl EntryTab {
     }
 }
 
+/// A tab of the Extensions screen (#272 Q5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the Extensions screen renders every tab"
+)]
+pub enum ExtensionsTab {
+    /// Every installed extension, with its health and toggle. The default.
+    #[default]
+    Installed,
+    /// Entries from the shown repositories, to install.
+    Marketplace,
+    /// The added repository index URLs.
+    Repositories,
+    /// The author's test bench for one extension.
+    Playground,
+}
+
+impl ExtensionsTab {
+    /// The tabs in tab-bar order.
+    pub const ALL: [Self; 4] = [
+        Self::Installed,
+        Self::Marketplace,
+        Self::Repositories,
+        Self::Playground,
+    ];
+
+    /// The tab actually shown: `None` opens Installed, as
+    /// [`EntryTab::resolve`] picks a default.
+    #[must_use]
+    pub fn resolve(tab: Option<Self>) -> Self {
+        tab.unwrap_or_default()
+    }
+}
+
 /// One screen the route view can show.
 ///
 /// ARCHITECTURE §5 lists the full set; a variant is added when its screen
@@ -123,8 +158,14 @@ pub enum Route {
     Torrents,
     /// The audit log of recent library scans (#134); not a rail item.
     ScanSummaries,
-    /// Installed and available extensions.
-    Extensions,
+    /// Installed and available extensions (#312).
+    Extensions {
+        /// The tab the user picked; `None` opens Installed.
+        tab: Option<ExtensionsTab>,
+        /// The extension whose detail sheet is open. An id that is not
+        /// installed shows the plain tab.
+        extension: Option<ExtensionId>,
+    },
     /// Offline snapshots and sync.
     Sync,
     /// App settings.
@@ -141,7 +182,10 @@ impl Route {
         Self::Discover,
         Self::Torrents,
         Self::Schedule,
-        Self::Extensions,
+        Self::Extensions {
+            tab: None,
+            extension: None,
+        },
         Self::Sync,
         Self::Settings {
             tab: SettingsTab::Appearance,
@@ -160,7 +204,10 @@ impl Route {
         Self::Schedule,
         Self::Torrents,
         Self::ScanSummaries,
-        Self::Extensions,
+        Self::Extensions {
+            tab: None,
+            extension: None,
+        },
         Self::Sync,
         Self::Settings {
             tab: SettingsTab::Appearance,
@@ -180,7 +227,7 @@ impl Route {
             Self::Schedule => "schedule",
             Self::Torrents => "torrents",
             Self::ScanSummaries => "scan_summaries",
-            Self::Extensions => "extensions",
+            Self::Extensions { .. } => "extensions",
             Self::Sync => "sync",
             Self::Settings { .. } => "settings",
         }
@@ -199,7 +246,58 @@ impl Route {
 mod tests {
     use crate::lists::ListTab;
 
-    use super::{EntryTab, Route};
+    use domain::ExtensionId;
+    use gpui_kit::{point, px};
+
+    use super::{EntryTab, ExtensionsTab, Route};
+    use crate::RouterState;
+
+    fn extensions(tab: Option<ExtensionsTab>, extension: Option<&str>) -> Route {
+        Route::Extensions {
+            tab,
+            extension: extension.map(ExtensionId::new),
+        }
+    }
+
+    #[test]
+    fn the_extensions_route_opens_installed_by_default() {
+        assert_eq!(ExtensionsTab::resolve(None), ExtensionsTab::Installed);
+        for tab in ExtensionsTab::ALL {
+            assert_eq!(ExtensionsTab::resolve(Some(tab)), tab, "{tab:?} holds");
+        }
+        // One key for every tab and sheet, so saved settings and the rail
+        // see one Extensions route.
+        assert_eq!(
+            extensions(Some(ExtensionsTab::Repositories), Some("nyaa")).key(),
+            "extensions"
+        );
+        assert_eq!(
+            Route::from_key("extensions"),
+            Some(extensions(None, None)),
+            "a persisted route restores the plain default tab"
+        );
+    }
+
+    #[test]
+    fn back_restores_the_extensions_tab_and_sheet() {
+        let marketplace = extensions(Some(ExtensionsTab::Marketplace), None);
+        let sheet = extensions(Some(ExtensionsTab::Installed), Some("nyaa"));
+        let mut router = RouterState::new(Route::Home);
+        router.push(marketplace.clone(), point(px(0.), px(0.)));
+        router.push(sheet.clone(), point(px(0.), px(120.)));
+        router.push(Route::Discover, point(px(0.), px(40.)));
+
+        assert_eq!(
+            router.back(point(px(0.), px(0.))),
+            Some(point(px(0.), px(40.)))
+        );
+        assert_eq!(router.current(), &sheet, "the open sheet comes back");
+        assert_eq!(
+            router.back(point(px(0.), px(40.))),
+            Some(point(px(0.), px(120.)))
+        );
+        assert_eq!(router.current(), &marketplace, "then the plain tab");
+    }
 
     #[test]
     fn every_route_round_trips_through_its_key() {

@@ -65,6 +65,38 @@ pub struct ExtensionSummary {
     /// since removed that repository (#310). It still runs, and skips update
     /// checks until the URL is added again.
     pub removed_origin: Option<String>,
+    /// Where it was installed from: a repository index URL or manifest URL.
+    pub origin_url: String,
+    /// Labels of `required` settings with no value (never values); the
+    /// `Needs configuration · …` message. Empty when fully configured.
+    pub missing_settings: Vec<String>,
+}
+
+impl ExtensionSummary {
+    /// An enabled, healthy, fully configured extension with no traceback and
+    /// a known origin; set the public fields for any other state. Built by
+    /// UI fakes, since the struct is `#[non_exhaustive]`.
+    #[must_use]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        runtime: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            version: version.into(),
+            runtime: runtime.into(),
+            enabled: true,
+            health: ExtensionHealth::Healthy,
+            traceback: None,
+            needs_configuration: false,
+            removed_origin: None,
+            origin_url: String::new(),
+            missing_settings: Vec::new(),
+        }
+    }
 }
 
 /// The extension lanes `search` runs: the current host, swapped whole when an
@@ -87,8 +119,9 @@ pub(crate) struct ExtensionLanes {
     settings: ExtensionSettings,
     repositories: Repositories,
     updates: Updates,
-    /// The last pending-update count sent to the UI.
-    pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The last offer set (id + version) sent; a change re-emits even when
+    /// the count is unchanged (#312).
+    offers_sent: Arc<tokio::sync::Mutex<Vec<(ExtensionId, String)>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +220,7 @@ impl ExtensionLanes {
                 Repositories::new(db.clone(), http.clone()),
                 settings.clone(),
             ),
-            pending: Arc::default(),
+            offers_sent: Arc::default(),
             http,
             #[cfg(test)]
             test_time_limits: None,
@@ -217,8 +250,7 @@ impl ExtensionLanes {
         self
     }
 
-    /// Checks every installed extension's origin for updates now, and sends
-    /// the pending count when it changed.
+    /// Checks every installed extension's origin and publishes offer changes.
     pub(crate) async fn check_updates(&self) -> Result<Vec<UpdateCheck>, UpdateError> {
         let checks = self.updates.check(SystemTime::now()).await?;
         self.publish_pending().await;
@@ -289,6 +321,7 @@ impl ExtensionLanes {
                     .send_async(AppEvent::ExtensionHealthChanged {
                         id: id.clone(),
                         health: ExtensionHealth::Healthy,
+                        traceback: None,
                     })
                     .await;
             }
@@ -299,17 +332,18 @@ impl ExtensionLanes {
         Ok(rebuilt?)
     }
 
-    /// Sends the pending-update count when it changed.
+    /// Sends the pending-update count whenever the offered ids or versions change.
     async fn publish_pending(&self) {
-        let pending = self.updates.pending().len();
-        let before = self
-            .pending
-            .swap(pending, std::sync::atomic::Ordering::SeqCst);
-        if before != pending {
+        let mut sent = self.offers_sent.lock().await;
+        let mut offers = self.updates.pending();
+        offers.sort();
+        if *sent != offers {
+            let pending = offers.len();
             let _ = self
                 .events
                 .send_async(AppEvent::ExtensionUpdatesChanged { pending })
                 .await;
+            *sent = offers;
         }
     }
 
@@ -418,19 +452,22 @@ impl ExtensionLanes {
         let mut listed = Vec::new();
         for package in Packages::new(&self.db).installed().await? {
             let id = package.manifest.id;
+            let (needs_configuration, missing_settings) = configuration(&self.settings, &id).await;
             listed.push(ExtensionSummary {
                 runtime: package.manifest.payload.runtime().to_owned(),
                 version: package.manifest.version.to_string(),
                 health: health.remove(&id).unwrap_or_default(),
                 traceback: self.health.traceback(&id),
-                needs_configuration: needs_configuration(&self.settings, &id).await,
+                needs_configuration,
                 removed_origin: match origins.remove(&id) {
                     Some(Origin::RepositoryRemoved(url)) => Some(url),
                     _ => None,
                 },
-                id,
+                id: id.clone(),
                 name: package.manifest.name,
                 enabled: package.enabled,
+                origin_url: package.origin_url,
+                missing_settings,
             });
         }
         Ok(listed)
@@ -441,8 +478,13 @@ impl ExtensionLanes {
         &self,
         id: &ExtensionId,
         outcome: &Result<Vec<ProviderTorrent>, ExtensionError>,
+        query: Option<String>,
     ) {
-        let change = match self.health.record(id, outcome, SystemTime::now()).await {
+        let change = match self
+            .health
+            .record(id, outcome, SystemTime::now(), query)
+            .await
+        {
             Ok(change) => change,
             Err(error) => {
                 tracing::warn!(extension = %id, %error, "extension health was not recorded");
@@ -469,6 +511,7 @@ impl ExtensionLanes {
         let mut events = vec![AppEvent::ExtensionHealthChanged {
             id: id.clone(),
             health: change.health,
+            traceback: self.health.traceback(id),
         }];
         if let Some(failure) = change.auto_disabled {
             events.push(AppEvent::ExtensionAutoDisabled {
@@ -527,11 +570,12 @@ impl ProviderSet for ExtensionLanes {
         request: ProviderRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ProviderTorrent>, ExtensionError>> + Send + 'static>>
     {
+        let query = Some(request.keyword.clone());
         let call = self.read().providers.search(id.clone(), request);
         let lanes = self.clone();
         Box::pin(async move {
             let outcome = call.await;
-            lanes.observe(&id, &outcome).await;
+            lanes.observe(&id, &outcome, query).await;
             outcome
         })
     }
@@ -568,8 +612,20 @@ async fn runnable(
     Ok(Lanes::new(host, hosts))
 }
 
-/// Whether `id` has a required setting unset. A failed check counts as
-/// unset, so the extension never runs half-configured.
+/// Reads the configuration status and labels from the same settings snapshot.
+async fn configuration(settings: &ExtensionSettings, id: &ExtensionId) -> (bool, Vec<String>) {
+    match settings.view(id).await {
+        Ok(view) => (
+            view.needs_configuration,
+            view.missing_required_labels().map(str::to_owned).collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(extension = %id, %error, "extension settings could not be checked");
+            (true, Vec::new())
+        }
+    }
+}
+
 async fn needs_configuration(settings: &ExtensionSettings, id: &ExtensionId) -> bool {
     settings
         .needs_configuration(id)
@@ -783,6 +839,9 @@ pub(super) mod tests {
     }
 
     fn fixture_engine(runtime: &Runtime, paths: &AppPaths) -> (Engine, flume::Receiver<AppEvent>) {
+        let (system_events, _system_receiver) = flume::unbounded();
+        let mut engine = Engine::new(runtime, paths, system_events).expect("the engine");
+        // Read the lanes' events directly, without torrent samples or a forwarding thread.
         let (events, receiver) = flume::unbounded();
         let http = net::GuardedClient::builder()
             .allow_loopback()
@@ -792,25 +851,10 @@ pub(super) mod tests {
             )])
             .build()
             .expect("the guarded client");
-        let engine = engine_with_fixture_extensions(runtime, paths, http, events);
+        install_fixture_extensions(&mut engine, runtime, http, events);
         let lanes: Arc<dyn search::ProviderSet> = Arc::<ExtensionLanes>::clone(&engine.extensions);
         install_searcher(&engine, Searcher::new(FixtureNyaa).with_providers(lanes));
-        // Only health events matter here; the torrent sampler's are noise.
-        let (health, filtered) = flume::unbounded();
-        std::thread::spawn(move || {
-            for event in receiver {
-                if matches!(
-                    event,
-                    AppEvent::ExtensionHealthChanged { .. }
-                        | AppEvent::ExtensionAutoDisabled { .. }
-                        | AppEvent::ExtensionUpdatesChanged { .. }
-                ) && health.send(event).is_err()
-                {
-                    return;
-                }
-            }
-        });
-        (engine, filtered)
+        (engine, receiver)
     }
 
     /// Builds the engine with loopback repositories and a memory keychain.
@@ -821,6 +865,16 @@ pub(super) mod tests {
         events: flume::Sender<AppEvent>,
     ) -> Engine {
         let mut engine = Engine::new(runtime, paths, events.clone()).expect("the engine");
+        install_fixture_extensions(&mut engine, runtime, http, events);
+        engine
+    }
+
+    fn install_fixture_extensions(
+        engine: &mut Engine,
+        runtime: &Runtime,
+        http: net::GuardedClient,
+        events: flume::Sender<AppEvent>,
+    ) {
         let lanes = runtime.block_on(ExtensionLanes::load(
             &engine.db,
             http,
@@ -828,7 +882,6 @@ pub(super) mod tests {
             Arc::new(extensions::MemoryKeychain::default()),
         ));
         engine.extensions = Arc::new(lanes.allow_http_repositories());
-        engine
     }
 
     /// Sets the manual searcher without starting torrent or metadata work.
@@ -904,6 +957,8 @@ pub(super) mod tests {
                 traceback: None,
                 needs_configuration: false,
                 removed_origin: None,
+                origin_url: ORIGIN.to_owned(),
+                missing_settings: Vec::new(),
             }]
         );
     }
@@ -1132,6 +1187,7 @@ pub(super) mod tests {
     fn a_provider_needing_configuration_joins_once_its_settings_are_saved() {
         let settings = serde_json::json!([
             { "key": "group", "label": "Group", "type": "text", "required": true },
+            { "key": "region", "label": "Region", "type": "text", "required": true, "default": "Default" },
         ]);
         let fixture = Fixture::start(&[manifest_with(
             "conf-ext",
@@ -1146,7 +1202,10 @@ pub(super) mod tests {
             &settings,
         )]);
         let id = ExtensionId::new("conf-ext");
-        assert!(summary(&fixture.installed(), "conf-ext").needs_configuration);
+        let installed = fixture.installed();
+        let row = summary(&installed, "conf-ext");
+        assert!(row.needs_configuration);
+        assert_eq!(row.missing_settings, ["Group"]);
         let outcome = fixture.search();
         assert!(
             extension_rows(&outcome).is_empty() && outcome.failures.is_empty(),
@@ -1205,15 +1264,15 @@ pub(super) mod tests {
 
     /// Serves a one-entry index and returns its URL.
     fn serve_index(runtime: &Runtime, entry: &serde_json::Value) -> String {
-        serve_changing_index(runtime, entry).0
+        serve_changing_index(runtime, std::slice::from_ref(entry)).0
     }
 
-    /// A one-entry index the test can change, and its URL.
+    /// An index the test can change, and its URL.
     fn serve_changing_index(
         runtime: &Runtime,
-        entry: &serde_json::Value,
+        entries: &[serde_json::Value],
     ) -> (String, Arc<std::sync::Mutex<String>>) {
-        let index = Arc::new(std::sync::Mutex::new(one_entry_index(entry)));
+        let index = Arc::new(std::sync::Mutex::new(repository_index(entries)));
         let served = Arc::clone(&index);
         let url = runtime.block_on(async move {
             let app = axum::Router::new().route(
@@ -1232,9 +1291,9 @@ pub(super) mod tests {
         (url, index)
     }
 
-    fn one_entry_index(entry: &serde_json::Value) -> String {
+    fn repository_index(entries: &[serde_json::Value]) -> String {
         serde_json::json!({
-            "schema_version": 1, "name": "Fixture repo", "extensions": [entry],
+            "schema_version": 1, "name": "Fixture repo", "extensions": entries,
         })
         .to_string()
     }
@@ -1310,11 +1369,71 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn update_events_follow_offer_ids_and_versions_at_the_same_count() {
+        let fixture = Fixture::start(&[]);
+        let rt = &fixture.runtime;
+        let entry = |id: &str, version: &str| {
+            let mut entry = versioned("[Up] Frieren - 05", version);
+            entry
+                .as_object_mut()
+                .expect("manifest object")
+                .insert("id".to_owned(), id.into());
+            entry
+        };
+        let (url, index) =
+            serve_changing_index(rt, &[entry("alpha", "1.0.0"), entry("beta", "1.0.0")]);
+        rt.block_on(fixture.engine.add_repository(url.clone()))
+            .expect("added");
+        for id in ["alpha", "beta"] {
+            let outcome = rt
+                .block_on(fixture.engine.prepare_extension_install(
+                    extensions::InstallSource::Entry {
+                        repository: url.clone(),
+                        id: id.to_owned(),
+                    },
+                ))
+                .expect("prepared");
+            let prepared = match outcome {
+                extensions::InstallOutcome::Ready(prepared) => Some(prepared),
+                _ => None,
+            }
+            .expect("the row has no prior install");
+            rt.block_on(fixture.engine.install_extension(prepared))
+                .expect("installed");
+        }
+
+        for (id, version, counts) in [
+            ("alpha", "2.0.0", &[1][..]),
+            ("beta", "2.0.0", &[1][..]),
+            ("beta", "3.0.0", &[1][..]),
+            ("beta", "3.0.0", &[][..]),
+        ] {
+            *index.lock().expect("the index lock") = repository_index(&[entry(id, version)]);
+            rt.block_on(fixture.engine.check_extension_updates())
+                .expect("checked");
+            assert_eq!(
+                rt.block_on(fixture.engine.extension_update_offers())
+                    .expect("offers"),
+                [(ExtensionId::new(id), version.to_owned())],
+            );
+            let published: Vec<_> = fixture
+                .health_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    AppEvent::ExtensionUpdatesChanged { pending } => Some(pending),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(published, counts, "offer {id} {version}");
+        }
+    }
+
+    #[test]
     fn an_update_applies_after_review_and_rolls_back() {
         let fixture = Fixture::start(&[]);
         let rt = &fixture.runtime;
         let id = ExtensionId::new("up-ext");
-        let (url, index) = serve_changing_index(rt, &versioned("[Up] v1", "1.0.0"));
+        let (url, index) = serve_changing_index(rt, &[versioned("[Up] v1", "1.0.0")]);
         rt.block_on(fixture.engine.add_repository(url.clone()))
             .expect("added");
         let prepared =
@@ -1342,7 +1461,7 @@ pub(super) mod tests {
         assert_eq!(names(&fixture), ["[Up] v1"]);
         fixture.health_events();
 
-        *index.lock().expect("the index lock") = one_entry_index(&versioned("[Up] v2", "2.0.0"));
+        *index.lock().expect("the index lock") = repository_index(&[versioned("[Up] v2", "2.0.0")]);
         let checks = rt
             .block_on(fixture.engine.check_extension_updates())
             .expect("checked");

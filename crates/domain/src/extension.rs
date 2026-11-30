@@ -77,6 +77,8 @@ pub struct ExtensionFailure {
     pub message: String,
     /// When the failure was recorded.
     pub at: SystemTime,
+    /// The search that triggered the call, when known.
+    pub query: Option<String>,
 }
 
 impl ExtensionFailure {
@@ -87,7 +89,15 @@ impl ExtensionFailure {
             kind,
             message: message.into(),
             at,
+            query: None,
         }
+    }
+
+    /// Attaches the triggering search query.
+    #[must_use]
+    pub fn with_query(mut self, query: Option<String>) -> Self {
+        self.query = query;
+        self
     }
 }
 
