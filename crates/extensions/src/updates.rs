@@ -132,6 +132,19 @@ pub struct UpdateCheck {
     pub state: UpdateState,
 }
 
+#[cfg(any(test, feature = "test-util"))]
+impl UpdateCheck {
+    /// Builds an [`UpdateCheck`] for UI and store tests.
+    #[must_use]
+    pub fn for_test(id: ExtensionId, installed: impl Into<String>, state: UpdateState) -> Self {
+        Self {
+            id,
+            installed: installed.into(),
+            state,
+        }
+    }
+}
+
 /// How the extension's declared hosts change.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -164,10 +177,20 @@ pub struct SettingsDiff {
 pub struct UpdateReview {
     /// The extension.
     pub id: ExtensionId,
+    /// The new manifest's display name.
+    pub name: String,
     /// The installed version.
     pub from_version: String,
     /// The version that would be installed.
     pub to_version: String,
+    /// The new manifest's `api_version`.
+    pub api_version: u32,
+    /// The new manifest's `runtime`: `luau` or `declarative`.
+    pub runtime: String,
+    /// Where the offer or replacement was fetched from.
+    pub origin_url: String,
+    /// Display name of the repository carrying this offer, when known.
+    pub repository: Option<String>,
     /// The new version's `notes`.
     pub notes: Option<String>,
     /// For a replace, the origin change as `(old, new)`.
@@ -181,6 +204,35 @@ pub struct UpdateReview {
     pub old_payload: String,
     /// The new payload, in the same form.
     pub new_payload: String,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl UpdateReview {
+    /// Builds an [`UpdateReview`] with sensible defaults for tests.
+    #[must_use]
+    pub fn for_test(
+        id: ExtensionId,
+        name: impl Into<String>,
+        from_version: impl Into<String>,
+        to_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            from_version: from_version.into(),
+            to_version: to_version.into(),
+            api_version: 1,
+            runtime: "luau".to_owned(),
+            origin_url: String::new(),
+            repository: None,
+            notes: None,
+            origin_change: None,
+            hosts: HostDiff::default(),
+            settings: SettingsDiff::default(),
+            old_payload: String::new(),
+            new_payload: String::new(),
+        }
+    }
 }
 
 /// A validated candidate waiting for review.
@@ -537,8 +589,13 @@ fn review(installed: &Manifest, origin: &str, offer: &Offer) -> UpdateReview {
     let next = &offer.manifest;
     UpdateReview {
         id: next.id.clone(),
+        name: next.name.clone(),
         from_version: installed.version.to_string(),
         to_version: next.version.to_string(),
+        api_version: next.api_version,
+        runtime: next.payload.runtime().to_owned(),
+        origin_url: offer.origin.clone(),
+        repository: offer.repository.clone(),
         notes: next.notes.clone(),
         origin_change: (offer.origin != origin).then(|| (origin.to_owned(), offer.origin.clone())),
         hosts: host_diff(

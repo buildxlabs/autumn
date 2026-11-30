@@ -57,6 +57,8 @@ pub struct Package {
     pub enabled: bool,
     /// Set after repeated CPU or memory kills (#269).
     pub auto_disabled: bool,
+    /// Previous version kept in the one-step rollback slot, if any.
+    pub rollback_version: Option<String>,
 }
 
 /// Which URL schemes an install or fetch accepts.
@@ -193,6 +195,7 @@ fn package(row: InstalledExtension) -> Option<Package> {
             origin_url: row.package.origin_url,
             enabled: row.enabled,
             auto_disabled: row.auto_disabled,
+            rollback_version: row.rollback_version,
         }),
         Err(error) => {
             tracing::warn!(extension = %stored.id, %error, "skipping an installed extension this version can't load");

@@ -78,6 +78,8 @@ pub struct ExtensionSummary {
     pub extension_type: String,
     /// Hosts the extension may contact, from `permissions.hosts`.
     pub declared_hosts: Vec<String>,
+    /// Previous version kept in the one-step rollback slot, if any.
+    pub rollback_version: Option<String>,
 }
 
 impl ExtensionSummary {
@@ -107,6 +109,7 @@ impl ExtensionSummary {
             license: None,
             extension_type: "torrent-provider".to_owned(),
             declared_hosts: Vec::new(),
+            rollback_version: None,
         }
     }
 }
@@ -499,6 +502,7 @@ impl ExtensionLanes {
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
+                rollback_version: package.rollback_version,
             });
         }
         Ok(listed)
@@ -994,6 +998,7 @@ pub(super) mod tests {
                 license: None,
                 extension_type: "torrent-provider".to_owned(),
                 declared_hosts: vec!["example.org".to_owned()],
+                rollback_version: None,
             }]
         );
     }
