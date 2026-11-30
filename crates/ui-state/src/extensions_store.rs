@@ -431,13 +431,13 @@ impl ExtensionsStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::SystemTime};
+    use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration, time::SystemTime};
 
     use domain::{AppEvent, ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
     use gpui_kit::{AppContext, TestAppContext};
 
     use super::{ExtensionNotice, ExtensionSummary, ExtensionsStore};
-    use crate::{BadgeTone, bridge, test_support::ExtensionServices};
+    use crate::{BadgeTone, bridge, events, test_support::ExtensionServices};
 
     /// Opens a store on `services` with the bridge running and waits for
     /// its first load. The runtime must outlive the test's bridge calls.
@@ -470,6 +470,114 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Drives the foreground until `done` holds, with no wall-clock waits.
+    fn wait_for(
+        cx: &mut TestAppContext,
+        store: &gpui_kit::Entity<ExtensionsStore>,
+        done: impl Fn(&ExtensionsStore) -> bool,
+    ) -> bool {
+        for _ in 0..64 {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| done(store)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A stand-in for a provider whose Luau loop never returns control: the
+    /// call stays on Tokio until the bridge drops it. The drop signal makes
+    /// cancellation observable without guessing at timeouts.
+    async fn looping_extension(started: flume::Sender<()>, cancelled: flume::Sender<()>) {
+        struct OnCancel(flume::Sender<()>);
+        impl Drop for OnCancel {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let _on_cancel = OnCancel(cancelled);
+        let _ = started.send(());
+        loop {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Schedules unrelated foreground work on the executor's virtual clock.
+    fn foreground_tick(cx: &mut TestAppContext, ticks: &Rc<Cell<usize>>) {
+        let for_task = Rc::clone(ticks);
+        cx.update(|cx| {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                cx.update(|_| for_task.set(for_task.get() + 1));
+            })
+            .detach();
+        });
+    }
+
+    /// Sends the failure events through the pump and checks what the store
+    /// and the badge show after each one.
+    fn assert_failure_routing(
+        cx: &mut TestAppContext,
+        store: &gpui_kit::Entity<ExtensionsStore>,
+        notices: &Rc<std::cell::RefCell<Vec<ExtensionNotice>>>,
+        sender: &flume::Sender<AppEvent>,
+        id: &ExtensionId,
+    ) {
+        let failing = ExtensionHealth::Failing(failure(FailureKind::CpuLimit));
+        sender
+            .send(AppEvent::ExtensionHealthChanged {
+                id: id.clone(),
+                health: failing.clone(),
+                traceback: Some("broken-loop:1".to_owned()),
+            })
+            .expect("the pump is alive");
+        assert!(wait_for(cx, store, |store| store
+            .extension(id)
+            .is_some_and(|row| row.health == failing)));
+        let (health, traceback, badge) = store.read_with(cx, |store, _| {
+            let row = store.extension(id);
+            (
+                row.map(|row| row.health.clone()),
+                row.and_then(|row| row.traceback.clone()),
+                store.badge(),
+            )
+        });
+        assert_eq!(health, Some(failing));
+        assert_eq!(traceback.as_deref(), Some("broken-loop:1"));
+        assert_eq!(badge, (1, BadgeTone::Danger));
+
+        // The third CPU kill disables the lane and raises the one-time toast.
+        let strike = failure(FailureKind::CpuLimit);
+        sender
+            .send(AppEvent::ExtensionAutoDisabled {
+                id: id.clone(),
+                failure: strike.clone(),
+            })
+            .expect("the pump is alive");
+        sender
+            .send(AppEvent::ExtensionHealthChanged {
+                id: id.clone(),
+                health: ExtensionHealth::AutoDisabled(Some(strike.clone())),
+                traceback: None,
+            })
+            .expect("the pump is alive");
+        let disabled = ExtensionHealth::AutoDisabled(Some(strike));
+        assert!(wait_for(cx, store, |store| store
+            .extension(id)
+            .is_some_and(|row| row.health == disabled)));
+        assert_eq!(
+            store.read_with(cx, |store, _| store.badge()),
+            (1, BadgeTone::Danger)
+        );
+        assert!(notices.borrow().contains(&ExtensionNotice::AutoDisabled {
+            id: id.clone(),
+            name: "broken-loop".to_owned(),
+            kind: FailureKind::CpuLimit,
+        }));
     }
 
     fn summary(id: &str) -> ExtensionSummary {
@@ -909,5 +1017,81 @@ mod tests {
             name: "nyaa".to_owned(),
             kind: FailureKind::CpuLimit,
         }));
+    }
+
+    #[gpui_kit::test]
+    fn a_looping_extension_keeps_the_foreground_running_and_cancels(cx: &mut TestAppContext) {
+        // Two workers so the call's loop cannot starve another engine task;
+        // the foreground executor is separate from both.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("a test runtime");
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let id = ExtensionId::new("broken-loop");
+        let services = ExtensionServices::new(vec![summary("broken-loop")]);
+        let store = cx.new(|_| ExtensionsStore::new(Arc::new(services)));
+        // The row is seeded rather than loaded: this test covers event
+        // routing, not `refresh()`, and needs no wall-clock waits on Tokio.
+        cx.update(|cx| {
+            store.update(cx, |store, _| {
+                store.installed = vec![summary("broken-loop")];
+            });
+        });
+        assert_eq!(
+            store.read_with(cx, |store, _| store.badge()),
+            (0, BadgeTone::Accent)
+        );
+
+        let notices = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let notices_for_store = Rc::clone(&notices);
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, notice: &ExtensionNotice, _| {
+                notices_for_store.borrow_mut().push(notice.clone());
+            })
+            .detach();
+        });
+
+        let (sender, receiver) = events::channel();
+        let pump_store = store.clone();
+        let _pump = cx.update(|cx| {
+            events::start_pump(cx, receiver, move |event, cx| {
+                pump_store.update(cx, |store, cx| store.apply(&event, cx));
+            })
+        });
+
+        // Unrelated foreground work, driven by the executor's virtual clock.
+        let ticks = Rc::new(Cell::new(0_usize));
+        foreground_tick(cx, &ticks);
+
+        let (started_tx, started_rx) = flume::bounded(1);
+        let (cancelled_tx, cancelled_rx) = flume::bounded(1);
+        let call = cx.update(|cx| bridge::run(cx, looping_extension(started_tx, cancelled_tx)));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the looping call reached Tokio");
+        cx.run_until_parked();
+        assert_eq!(ticks.get(), 0, "the virtual timer has not fired yet");
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            ticks.get(),
+            1,
+            "the foreground ran unrelated work while the call looped"
+        );
+
+        // The failure reaches the store through the foreground event pump.
+        assert_failure_routing(cx, &store, &notices, &sender, &id);
+        drop(sender);
+        cx.run_until_parked();
+
+        drop(call);
+        cx.run_until_parked();
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping the task cancelled the looping call");
     }
 }
