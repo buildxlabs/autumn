@@ -284,9 +284,8 @@ impl Render for InstallDialog {
             DialogState::NeedsReplace {
                 package,
                 installed_origin,
-            } => {
-                render_needs_replace(&package.preview, installed_origin, &colors).into_any_element()
-            }
+            } => render_needs_replace(package, installed_origin, self.store.clone(), &colors)
+                .into_any_element(),
             DialogState::Error {
                 message,
                 allow_retry,
@@ -517,10 +516,13 @@ fn render_summary_settings(
 }
 
 fn render_needs_replace(
-    preview: &InstallPreview,
+    package: &PreparedPackage,
     installed_origin: &str,
+    store: Entity<ExtensionsStore>,
     colors: &gpui_kit::component::ThemeColor,
 ) -> impl IntoElement {
+    let preview = &package.preview;
+    let package = package.clone();
     div()
         .id("install-needs-replace")
         .flex()
@@ -532,19 +534,38 @@ fn render_needs_replace(
         ))))
         .child(
             Label::new(SharedString::from(format!(
-                "{} is already installed from {installed_origin}. Use Replace… in the Marketplace or update review to switch origins.",
+                "{} is already installed from {installed_origin}. Review the replacement to switch origins.",
                 preview.id.as_str()
             )))
             .text_sm()
             .text_color(colors.muted_foreground),
         )
         .child(
-            div().flex().justify_end().child(
-                Button::new("install-cancel")
-                    .label("Close")
-                    .ghost()
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            ),
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("install-cancel")
+                        .label("Cancel")
+                        .ghost()
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("install-review-replace")
+                        .label("Replace…")
+                        .primary()
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            super::update_review::open_replace(
+                                window,
+                                cx,
+                                store.clone(),
+                                package.clone(),
+                            );
+                        }),
+                ),
         )
         .test_support()
 }

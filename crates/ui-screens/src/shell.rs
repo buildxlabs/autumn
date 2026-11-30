@@ -447,6 +447,9 @@ impl AppShell {
                 }
                 PaletteEvent::CheckExtensionUpdates => {
                     window.close_dialog(cx);
+                    shell
+                        .extensions
+                        .update(cx, ui_state::ExtensionsStore::check_updates);
                     shell.navigate(
                         Route::Extensions {
                             tab: None,
@@ -6796,5 +6799,470 @@ mod tests {
             store.read_with(cx, |store, _| store.installed().len() == 1),
             "installed extension stays installed when repository is removed"
         );
+    }
+
+    #[gpui_kit::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests both minimal clean review and full permission/settings/diff review sheet"
+    )]
+    fn update_review_omits_unchanged_sections_and_shows_diff_toggle_and_host_relabel(
+        cx: &mut TestAppContext,
+    ) {
+        use domain::ExtensionId;
+        use ui_state::{
+            HostChanges, SettingsChanges, UpdateReviewView, test_support::ExtensionServices,
+        };
+
+        let clean_id = ExtensionId::new("clean");
+        let dirty_id = ExtensionId::new("dirty");
+        let clean_row = extension_row("clean");
+        let dirty_row = extension_row("dirty");
+
+        let clean_review = UpdateReviewView::new(clean_id.clone(), "clean name", "1.0.0", "1.1.0")
+            .with_origin(
+                "https://repo.test/index.json",
+                Some("Community Repo".to_owned()),
+            )
+            .with_payloads("return 1\n", "return 1\n");
+
+        let dirty_review = UpdateReviewView::new(dirty_id.clone(), "dirty name", "1.0.0", "2.0.0")
+            .with_origin(
+                "https://repo.test/index.json",
+                Some("Community Repo".to_owned()),
+            )
+            .with_api_version(2)
+            .with_notes(Some("Adds mirror fallback and extra settings.".to_owned()))
+            .with_hosts(HostChanges::new(
+                vec!["mirror.example".to_owned()],
+                vec![("sub.example".to_owned(), "*.example".to_owned())],
+                vec!["legacy.example".to_owned()],
+            ))
+            .with_settings(
+                SettingsChanges::default()
+                    .with_added_required(vec!["api_key".to_owned()])
+                    .with_removed(vec!["old_flag".to_owned()])
+                    .with_retyped(vec!["limit".to_owned()])
+                    .with_secrets_cleared(vec!["token".to_owned()]),
+            )
+            .with_payloads("local a = 1\nreturn a\n", "local a = 2\nreturn a\n");
+
+        let services = ExtensionServices::new(vec![clean_row, dirty_row])
+            .with_review(clean_review)
+            .with_review(dirty_review);
+        services.set_offers(vec![
+            (clean_id, "1.1.0".to_owned()),
+            (dirty_id, "2.0.0".to_owned()),
+        ]);
+
+        let (shell, _store, _runtime) = open_installed(cx, &services);
+        assert!(shell.shows(cx, "extensions-updates-banner"));
+
+        // 1. Clean review hides Notes / Origin change / Permission change / Settings
+        //    and collapses identical payload to "Code unchanged".
+        shell.click(cx, "extension-review-update-clean");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "update-review-sheet"));
+        assert!(shell.shows(cx, "update-review-code-unchanged"));
+        assert!(!shell.shows(cx, "update-review-notes"));
+        assert!(!shell.shows(cx, "update-review-origin-change"));
+        assert!(!shell.shows(cx, "update-review-permissions"));
+        assert!(!shell.shows(cx, "update-review-settings"));
+        assert!(!shell.shows(cx, "update-review-diff-unified"));
+        shell.act(cx, |window, cx| {
+            assert!(window.has_active_sheet(cx));
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            let labels: Vec<String> = gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|snap| snap.label().map(str::to_owned))
+                .collect();
+            assert!(texts.iter().any(|t| t == "clean name · 1.0.0 → 1.1.0"));
+            assert!(texts.iter().any(|t| t == "Code unchanged"));
+            assert!(labels.iter().any(|t| t == "Update"));
+            assert!(labels.iter().any(|t| t == "Skip 1.1.0"));
+            assert!(!labels.iter().any(|t| t == "Allow new hosts and update"));
+        });
+        shell.click(cx, "update-review-later");
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+
+        // 2. Dirty review shows all changed sections in order, relabels primary button
+        //    when hosts expand/widen, and switches Unified -> Split diff mode.
+        shell.click(cx, "extension-review-update-dirty");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "update-review-notes"));
+        assert!(!shell.shows(cx, "update-review-origin-change"));
+        assert!(shell.shows(cx, "update-review-permissions"));
+        assert!(shell.shows(cx, "update-review-settings"));
+        assert!(shell.shows(cx, "update-review-code"));
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            let labels: Vec<String> = gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|snap| snap.label().map(str::to_owned))
+                .collect();
+            assert!(texts.iter().any(|t| t == "dirty name · 1.0.0 → 2.0.0"));
+            assert!(texts.iter().any(|t| t.contains("api_version 2")));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| { t == "Adds mirror fallback and extra settings. — release notes" })
+            );
+            assert!(texts.iter().any(|t| t == "Permission change"));
+            assert!(texts.iter().any(|t| t == "Adds host: mirror.example"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Widens host: sub.example → *.example")
+            );
+            assert!(texts.iter().any(|t| t == "Removes host: legacy.example"));
+            assert!(texts.iter().any(|t| t == "Settings"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "api_key — needs configuration after updating")
+            );
+            assert!(texts.iter().any(|t| t == "Removes setting: old_flag"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Clears setting on type change: limit")
+            );
+            assert!(texts.iter().any(|t| t == "Keychain secret cleared: token"));
+            assert!(texts.iter().any(|t| t == "Code · provider.luau · +1 −1"));
+            assert!(labels.iter().any(|t| t == "Allow new hosts and update"));
+        });
+        shell.click(cx, "update-review-diff-split");
+    }
+
+    #[gpui_kit::test]
+    fn update_review_queue_walks_one_by_one_and_skip_clears_offer(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            UpdateReviewView,
+            test_support::{ExtensionCommand, ExtensionServices},
+        };
+
+        let alpha = ExtensionId::new("alpha");
+        let beta = ExtensionId::new("beta");
+        let services = ExtensionServices::new(vec![extension_row("alpha"), extension_row("beta")])
+            .with_review(
+                UpdateReviewView::new(alpha.clone(), "alpha name", "1.0.0", "1.1.0")
+                    .with_payloads("a\n", "b\n"),
+            )
+            .with_review(
+                UpdateReviewView::new(beta.clone(), "beta name", "1.0.0", "2.0.0")
+                    .with_payloads("x\n", "y\n"),
+            );
+        services.set_offers(vec![
+            (alpha.clone(), "1.1.0".to_owned()),
+            (beta.clone(), "2.0.0".to_owned()),
+        ]);
+
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(texts.iter().any(|t| {
+                t == "2 updates ready to review. Updates never install without review."
+            }));
+        });
+
+        shell.click(cx, "extensions-review-updates");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-skip") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(texts.iter().any(|t| t.contains("Update 1 of 2")));
+            assert!(texts.iter().any(|t| t == "alpha name · 1.0.0 → 1.1.0"));
+            assert!(!texts.iter().any(|t| t == "Update all"));
+        });
+
+        // Skipping alpha clears its offer and advances directly to beta (Update 2 of 2).
+        shell.click(cx, "update-review-skip");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            let mut on_beta = false;
+            shell.act(cx, |window, _| {
+                on_beta = gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .any(|t| t.text() == "beta name · 1.0.0 → 2.0.0");
+            });
+            if on_beta {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.read_with(cx, |store, _| store.offer(&alpha).is_none()));
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(texts.iter().any(|t| t.contains("Update 2 of 2")));
+        });
+
+        // Applying the last item closes the sheet and keeps rollback snapshot.
+        shell.click(cx, "update-review-apply");
+        settle_extensions(cx, &store, |store| {
+            store.extension(&beta).is_some_and(|row| {
+                row.version == "2.0.0" && row.rollback_version.as_deref() == Some("1.0.0")
+            })
+        });
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+        assert!(!shell.shows(cx, "extensions-updates-banner"));
+        assert_eq!(
+            services.calls(),
+            [
+                (ExtensionCommand::SkipUpdate, alpha),
+                (ExtensionCommand::ApplyUpdate, beta),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn check_updates_button_surfaces_incompatible_pill_without_badge(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let id = ExtensionId::new("nyaa");
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_incompatible_check(id, "1.0.0", "2.0.0");
+
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        assert!(shell.shows(cx, "extensions-updates-toolbar"));
+
+        shell.click(cx, "extensions-check-updates");
+        settle_extensions(cx, &store, |store| {
+            !store.checking_updates() && store.last_update_check().is_some()
+        });
+        shell.act(cx, |_, _| {});
+
+        assert_eq!(services.check_updates_calls(), 1);
+        assert!(shell.shows(cx, "extension-pill-incompatible"));
+        assert!(!shell.shows(cx, "extensions-updates-banner"));
+        assert!(!shell.shows(cx, "extension-review-update-nyaa"));
+        assert_eq!(store.read_with(cx, |s, _| s.badge().0), 0);
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(texts.iter().any(|t| t.starts_with("Checked for updates ")));
+            assert!(texts.iter().any(|t| t == "2.0.0 needs a newer Autumn"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn marketplace_replace_opens_origin_change_review_and_replaces(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::{ExtensionCommand, ExtensionServices},
+        };
+
+        let repo_a = "https://repo-a.test/index.json";
+        let repo_b = "https://repo-b.test/index.json";
+        let mut installed = extension_row("nyaa");
+        installed.origin_url = repo_a.to_owned();
+        let id = ExtensionId::new("nyaa");
+
+        let services = ExtensionServices::new(vec![installed])
+            .with_repositories(vec![
+                RepositoryInfo::new(repo_a, Some("Repo A".to_owned())),
+                RepositoryInfo::new(repo_b, Some("Repo B".to_owned())),
+            ])
+            .with_marketplace(vec![
+                MarketplaceItem::new(
+                    repo_b,
+                    Some("nyaa".to_owned()),
+                    Some("nyaa name".to_owned()),
+                    MarketplaceItemState::OtherOrigin {
+                        origin: repo_a.to_owned(),
+                    },
+                )
+                .with_repository_name(Some("Repo B".to_owned()))
+                .with_version(Some("1.2.0".to_owned())),
+            ]);
+
+        let (shell, store, _runtime) =
+            open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
+                !store.marketplace().is_empty() && !store.repositories().is_empty()
+            });
+        shell.click(cx, "marketplace-replace-0");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-replace") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(shell.shows(cx, "update-review-origin-change"));
+        assert!(shell.shows(cx, "update-review-cancel"));
+        assert!(!shell.shows(cx, "update-review-skip"));
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            let labels: Vec<String> = gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|snap| snap.label().map(str::to_owned))
+                .collect();
+            assert!(texts.iter().any(|t| t == "Origin change"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Future updates come from Repo B only."))
+            );
+            assert!(labels.iter().any(|t| t == "Replace"));
+        });
+
+        shell.click(cx, "update-review-replace");
+        settle_extensions(cx, &store, |store| {
+            store
+                .extension(&id)
+                .is_some_and(|row| row.origin_url == repo_b && row.version == "1.2.0")
+        });
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+        assert_eq!(services.calls(), [(ExtensionCommand::ApplyUpdate, id)]);
+    }
+
+    #[gpui_kit::test]
+    fn rollback_menu_item_only_shows_when_snapshot_exists_and_confirms_rollback(
+        cx: &mut TestAppContext,
+    ) {
+        use domain::ExtensionId;
+        use ui_state::test_support::{ExtensionCommand, ExtensionServices};
+
+        let _no_snap = ExtensionId::new("no-snap");
+        let has_snap = ExtensionId::new("has-snap");
+        let row_without = extension_row("no-snap");
+        let mut row_with = extension_row("has-snap");
+        row_with.version = "1.1.0".to_owned();
+        row_with.rollback_version = Some("1.0.0".to_owned());
+
+        let services = ExtensionServices::new(vec![row_without, row_with]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+
+        // Extension without rollback snapshot omits "Roll back to ..." from `⋯`.
+        shell.click(cx, "extension-more-no-snap");
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(!texts.iter().any(|t| t.starts_with("Roll back to ")));
+        });
+
+        // Open row menu for extension WITH rollback snapshot, pick "Roll back to 1.0.0" (index 2).
+        let (shell2, store2, _runtime2) = open_installed(cx, &services);
+        shell2.click(cx, "extension-more-has-snap");
+        shell2.pick(cx, 2);
+        shell2.act(cx, |window, cx| {
+            assert!(window.has_active_dialog(cx));
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t == "Roll back has-snap to 1.0.0?"),
+                "missing rollback title in {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| {
+                    t == "1.1.0 is replaced by the copy kept on update. Settings migrate the same way as an update; you may need to re-enter a secret."
+                }),
+                "missing rollback body in {texts:?}"
+            );
+        });
+        assert!(!shell2.shows(cx, "update-review-code"));
+
+        shell2.click(cx, "extension-rollback-confirm");
+        settle_extensions(cx, &store2, |store| {
+            store
+                .extension(&has_snap)
+                .is_some_and(|row| row.version == "1.0.0" && row.rollback_version.is_none())
+        });
+        let _ = store;
+        assert_eq!(services.calls(), [(ExtensionCommand::Rollback, has_snap)]);
+    }
+
+    #[gpui_kit::test]
+    fn marketplace_review_update_opens_update_review_sheet(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo, UpdateReviewView,
+            test_support::ExtensionServices,
+        };
+
+        let repo = "https://community.test/index.json";
+        let id = ExtensionId::new("nyaa");
+        let services = ExtensionServices::new(vec![extension_row("nyaa")])
+            .with_repositories(vec![RepositoryInfo::new(
+                repo,
+                Some("Community Repo".to_owned()),
+            )])
+            .with_marketplace(vec![
+                MarketplaceItem::new(
+                    repo,
+                    Some("nyaa".to_owned()),
+                    Some("nyaa".to_owned()),
+                    MarketplaceItemState::UpdateAvailable {
+                        installed: "1.0.0".to_owned(),
+                    },
+                )
+                .with_repository_name(Some("Community Repo".to_owned()))
+                .with_version(Some("1.2.0".to_owned())),
+            ])
+            .with_review(
+                UpdateReviewView::new(id, "nyaa", "1.0.0", "1.2.0")
+                    .with_origin(repo, Some("Community Repo".to_owned()))
+                    .with_payloads("old()\n", "new()\n"),
+            );
+        services.set_offers(vec![(ExtensionId::new("nyaa"), "1.2.0".to_owned())]);
+
+        let (shell, _store, _runtime) =
+            open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
+                !store.marketplace().is_empty()
+            });
+        shell.click(cx, "marketplace-review-update-0");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "update-review-sheet"));
+        assert!(shell.shows(cx, "update-review-code"));
     }
 }
