@@ -1743,7 +1743,7 @@ pub(super) mod tests {
     ) -> serde_json::Value {
         let entry =
             serde_json::json!({"name": "fixture", "hash": FIXED_HASH, "count": "wrong type"});
-        let (url, body) = serve_changing_index(runtime, &entry);
+        let (url, body) = serve_changing_index(runtime, std::slice::from_ref(&entry));
         let url = url.replace("index.json", "{{ settings.path }}");
         let mut rows = vec![
             serde_json::json!({
