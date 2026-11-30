@@ -7,9 +7,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use domain::{AppEvent, ExtensionHealth, ExtensionId};
-use engine::EngineServices;
-use gpui_kit::{Context, Task};
+use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
+use engine::{EngineError, EngineServices};
+use futures::future::BoxFuture;
+use gpui_kit::{Context, EventEmitter, Task};
 
 use crate::{BadgeTone, entry_store::call};
 
@@ -99,11 +100,42 @@ pub struct ExtensionsStore {
     /// The offered version per extension with a compatible, unskipped
     /// update or replace waiting for review.
     offers: HashMap<ExtensionId, String>,
+    /// The added repositories' URLs and display names, for row origins and
+    /// the Repositories count.
+    repositories: Vec<RepositoryInfo>,
     load: Option<Task<()>>,
+    commands: HashMap<ExtensionId, Task<()>>,
     error: Option<String>,
     /// Health events received since the current refresh started.
     health_during_load: Option<HealthUpdates>,
 }
+
+/// An added repository index, as shown on extension rows and the count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryInfo {
+    /// The normalized index URL extensions were installed from.
+    pub url: String,
+    /// The index's `name`, once a fetch succeeded.
+    pub name: Option<String>,
+}
+
+/// What the screen needs to know happened, beyond the store's contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtensionNotice {
+    /// Three CPU or memory kills in a row turned an extension off. The
+    /// screen shows the one-time 3-strike toast (#306, #313).
+    AutoDisabled {
+        /// The extension that was turned off.
+        id: ExtensionId,
+        /// Its display name, for the toast title.
+        name: String,
+        /// The kill that made the third strike.
+        kind: FailureKind,
+    },
+}
+
+impl EventEmitter<ExtensionNotice> for ExtensionsStore {}
 
 impl std::fmt::Debug for ExtensionsStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,7 +165,9 @@ impl ExtensionsStore {
             services: None,
             installed: Vec::new(),
             offers: HashMap::new(),
+            repositories: Vec::new(),
             load: None,
+            commands: HashMap::new(),
             error: None,
             health_during_load: None,
         }
@@ -143,6 +177,27 @@ impl ExtensionsStore {
     #[must_use]
     pub fn installed(&self) -> &[ExtensionSummary] {
         &self.installed
+    }
+
+    /// Installed, rows needing action first (failing, auto-disabled, needs
+    /// configuration, update pending), then by name (#313).
+    #[must_use]
+    pub fn sorted_installed(&self) -> Vec<&ExtensionSummary> {
+        let mut rows: Vec<&ExtensionSummary> = self.installed.iter().collect();
+        rows.sort_by(|a, b| {
+            self.needs_action(b)
+                .cmp(&self.needs_action(a))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        rows
+    }
+
+    /// Whether a row needs action, sorting it first.
+    #[must_use]
+    pub fn needs_action(&self, summary: &ExtensionSummary) -> bool {
+        !matches!(summary.health, ExtensionHealth::Healthy)
+            || (summary.needs_configuration && summary.enabled)
+            || self.offers.contains_key(&summary.id)
     }
 
     /// The installed extension `id`, or `None` when it is not installed, so
@@ -156,6 +211,33 @@ impl ExtensionsStore {
     #[must_use]
     pub fn offer(&self, id: &ExtensionId) -> Option<&str> {
         self.offers.get(id).map(String::as_str)
+    }
+
+    /// The added repositories, for the row origin line and the count.
+    #[must_use]
+    pub fn repositories(&self) -> &[RepositoryInfo] {
+        &self.repositories
+    }
+
+    /// The display name of the repository `url`, once known.
+    #[must_use]
+    pub fn repository_name(&self, url: &str) -> Option<&str> {
+        self.repositories
+            .iter()
+            .find(|repo| repo.url == url)
+            .and_then(|repo| repo.name.as_deref())
+    }
+
+    /// Whether `url` is a still-added repository.
+    #[must_use]
+    pub fn has_repository(&self, url: &str) -> bool {
+        self.repositories.iter().any(|repo| repo.url == url)
+    }
+
+    /// Whether any repository is added.
+    #[must_use]
+    pub fn has_repositories(&self) -> bool {
+        !self.repositories.is_empty()
     }
 
     /// A failure from the last load, until it is read and shown.
@@ -207,6 +289,7 @@ impl ExtensionsStore {
         self.load = Some(cx.spawn(async move |store, cx| {
             let installed = call(cx, services.installed_extensions()).await;
             let offers = call(cx, services.extension_update_offers()).await;
+            let repositories = call(cx, services.repositories()).await;
             let _ = store.update(cx, |store, cx| {
                 let mut health = store.health_during_load.take().unwrap_or_default();
                 match installed.and_then(|installed| Ok((installed, offers?))) {
@@ -226,9 +309,80 @@ impl ExtensionsStore {
                     }
                     Err(message) => store.error = Some(message),
                 }
+                if let Ok(repositories) = repositories {
+                    store.repositories = repositories
+                        .into_iter()
+                        .map(|repo| RepositoryInfo {
+                            url: repo.url,
+                            name: repo.name,
+                        })
+                        .collect();
+                }
                 cx.notify();
             });
         }));
+    }
+
+    /// Turns an installed extension on; its provider joins the next search.
+    pub fn enable(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        self.run_command(id, cx, |services, id| services.enable_extension(id));
+    }
+
+    /// Turns an installed extension off, keeping its row.
+    pub fn disable(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        self.run_command(id, cx, |services, id| services.disable_extension(id));
+    }
+
+    /// Re-enable after an auto-disable: clears strikes and health (#306).
+    pub fn reenable(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        self.run_command(id, cx, |services, id| services.reenable_extension(id));
+    }
+
+    /// Forgets the last error and traceback; an auto-disable stays off.
+    pub fn clear_error(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        self.run_command(id, cx, |services, id| services.clear_extension_error(id));
+    }
+
+    /// Removes an extension; its settings and saved secrets are deleted.
+    pub fn remove(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        self.run_command(id, cx, |services, id| services.uninstall_extension(id));
+    }
+
+    /// Runs the mutation through the bridge. Only a command for the same
+    /// extension can replace it. The store reloads when it finishes.
+    fn run_command(
+        &mut self,
+        id: &ExtensionId,
+        cx: &mut Context<'_, Self>,
+        command: impl FnOnce(
+            &dyn EngineServices,
+            ExtensionId,
+        ) -> BoxFuture<'static, Result<(), EngineError>>
+        + 'static,
+    ) {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let target = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result = call(cx, command(services.as_ref(), target.clone())).await;
+            let _ = store.update(cx, |store, cx| {
+                store.commands.remove(&target);
+                store.finish_command(result, cx);
+            });
+        });
+        self.commands.insert(id.clone(), task);
+    }
+
+    /// Applies a command's outcome: reload on success, surface an error.
+    fn finish_command(&mut self, result: Result<(), String>, cx: &mut Context<'_, Self>) {
+        match result {
+            Ok(()) => self.refresh(cx),
+            Err(message) => {
+                self.error = Some(message);
+                cx.notify();
+            }
+        }
     }
 
     /// Applies an engine event from the foreground pump: a health change
@@ -256,6 +410,20 @@ impl ExtensionsStore {
                 }
             }
             AppEvent::ExtensionUpdatesChanged { .. } => self.refresh(cx),
+            AppEvent::ExtensionAutoDisabled { id, failure } => {
+                // The health itself arrives in `ExtensionHealthChanged`; this
+                // is the one-time 3-strike notice for the toast.
+                let name = self
+                    .installed
+                    .iter()
+                    .find(|summary| &summary.id == id)
+                    .map_or_else(|| id.as_str().to_owned(), |summary| summary.name.clone());
+                cx.emit(ExtensionNotice::AutoDisabled {
+                    id: id.clone(),
+                    name,
+                    kind: failure.kind,
+                });
+            }
             _ => {}
         }
     }
@@ -268,7 +436,7 @@ mod tests {
     use domain::{AppEvent, ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::{ExtensionSummary, ExtensionsStore};
+    use super::{ExtensionNotice, ExtensionSummary, ExtensionsStore};
     use crate::{BadgeTone, bridge, test_support::ExtensionServices};
 
     /// Opens a store on `services` with the bridge running and waits for
@@ -551,5 +719,195 @@ mod tests {
             Some("boom".to_owned()),
             "traceback refreshes with health"
         );
+    }
+
+    #[gpui_kit::test]
+    fn commanding_another_extension_keeps_the_first_mutation_alive(cx: &mut TestAppContext) {
+        use crate::test_support::ExtensionCommand;
+
+        let alpha = ExtensionId::new("alpha");
+        let beta = ExtensionId::new("beta");
+        let mut off = summary("beta");
+        off.enabled = false;
+        let services = ExtensionServices::new(vec![summary("alpha"), off]);
+        let (store, _runtime) = loaded(cx, &services);
+        let release = services.pause_next_disable();
+
+        cx.update(|cx| store.update(cx, |store, cx| store.disable(&alpha, cx)));
+        settle(cx, &store, |_| {
+            services.calls() == [(ExtensionCommand::Disable, alpha.clone())]
+        });
+        assert_eq!(
+            services.calls(),
+            [(ExtensionCommand::Disable, alpha.clone())]
+        );
+
+        cx.update(|cx| store.update(cx, |store, cx| store.enable(&beta, cx)));
+        settle(cx, &store, |store| {
+            store.extension(&beta).is_some_and(|row| row.enabled)
+        });
+        assert!(
+            store.read_with(cx, |store, _| {
+                store.extension(&alpha).is_some_and(|row| row.enabled)
+                    && store.extension(&beta).is_some_and(|row| row.enabled)
+            }),
+            "beta completed while alpha was paused"
+        );
+
+        release
+            .send(())
+            .expect("alpha's mutation was not cancelled");
+        settle(cx, &store, |store| {
+            store.extension(&alpha).is_some_and(|row| !row.enabled)
+        });
+        assert!(
+            store.read_with(cx, |store, _| {
+                store.extension(&alpha).is_some_and(|row| !row.enabled)
+                    && store.extension(&beta).is_some_and(|row| row.enabled)
+            }),
+            "both lifecycle mutations committed"
+        );
+    }
+
+    #[test]
+    fn sorted_installed_puts_action_first_then_name() {
+        let mut store = ExtensionsStore::inert();
+        let zeta = summary("zeta");
+        let alpha = summary("alpha");
+        let mut failing = summary("failing");
+        failing.health = ExtensionHealth::Failing(failure(FailureKind::RuntimeError));
+        let mut configure = summary("configure");
+        configure.needs_configuration = true;
+        // update pending counts as action.
+        let mut rest = summary("zzz");
+        rest.enabled = true;
+        store.installed = vec![zeta, rest, alpha, configure, failing];
+        store
+            .offers
+            .insert(ExtensionId::new("offered"), "9".to_owned());
+        store.installed.push(summary("offered"));
+
+        let order: Vec<String> = store
+            .sorted_installed()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        // action rows first (alphabetical), then plain rows alphabetical.
+        let first_plain = order.iter().position(|n| n == "alpha").unwrap();
+        assert!(order.iter().position(|n| n == "failing").unwrap() < first_plain);
+        assert!(order.iter().position(|n| n == "configure").unwrap() < first_plain);
+        assert!(order.iter().position(|n| n == "offered").unwrap() < first_plain);
+        // no-action rows sorted by name.
+        let tail: Vec<String> = order.get(first_plain..).unwrap_or(&[]).to_vec();
+        let mut sorted_tail = tail.clone();
+        sorted_tail.sort_by_key(|s| s.to_lowercase());
+        assert_eq!(tail, sorted_tail);
+    }
+
+    #[gpui_kit::test]
+    fn disabling_an_extension_calls_disable_and_reloads(cx: &mut gpui_kit::TestAppContext) {
+        let services = ExtensionServices::new(vec![summary("nyaa")]);
+        let (store, _runtime) = loaded(cx, &services);
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.disable(&ExtensionId::new("nyaa"), cx));
+        });
+        settle(cx, &store, |store| {
+            store.installed().first().is_some_and(|s| !s.enabled)
+        });
+
+        assert_eq!(
+            services.calls(),
+            vec![(
+                crate::test_support::ExtensionCommand::Disable,
+                ExtensionId::new("nyaa")
+            )]
+        );
+        assert!(!store.read_with(cx, |store, _| {
+            store.installed().first().is_none_or(|s| s.enabled)
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn reenable_and_clear_error_and_remove_call_the_engine(cx: &mut gpui_kit::TestAppContext) {
+        let services = ExtensionServices::new(vec![summary("nyaa")]);
+        let (store, _runtime) = loaded(cx, &services);
+        let id = ExtensionId::new("nyaa");
+
+        cx.update(|cx| store.update(cx, |store, cx| store.reenable(&id, cx)));
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services
+                .calls()
+                .contains(&(crate::test_support::ExtensionCommand::Reenable, id.clone()))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            services
+                .calls()
+                .contains(&(crate::test_support::ExtensionCommand::Reenable, id.clone()))
+        );
+
+        cx.update(|cx| store.update(cx, |store, cx| store.clear_error(&id, cx)));
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services.calls().contains(&(
+                crate::test_support::ExtensionCommand::ClearError,
+                id.clone(),
+            )) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(services.calls().contains(&(
+            crate::test_support::ExtensionCommand::ClearError,
+            id.clone()
+        )));
+
+        cx.update(|cx| store.update(cx, |store, cx| store.remove(&id, cx)));
+        settle(cx, &store, |store| store.installed().is_empty());
+        assert!(
+            services
+                .calls()
+                .contains(&(crate::test_support::ExtensionCommand::Uninstall, id))
+        );
+        assert!(store.read_with(cx, |store, _| store.installed().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn an_auto_disable_event_emits_a_notice(cx: &mut gpui_kit::TestAppContext) {
+        let services = ExtensionServices::new(vec![summary("nyaa")]);
+        let (store, _runtime) = loaded(cx, &services);
+
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen2 = std::rc::Rc::clone(&seen);
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, notice: &ExtensionNotice, _| {
+                seen2.borrow_mut().push(notice.clone());
+            })
+            .detach();
+        });
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.apply(
+                    &AppEvent::ExtensionAutoDisabled {
+                        id: ExtensionId::new("nyaa"),
+                        failure: failure(FailureKind::CpuLimit),
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let seen = seen.borrow();
+        assert!(seen.contains(&ExtensionNotice::AutoDisabled {
+            id: ExtensionId::new("nyaa"),
+            name: "nyaa".to_owned(),
+            kind: FailureKind::CpuLimit,
+        }));
     }
 }

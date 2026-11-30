@@ -17,6 +17,7 @@ db.workspace             = true
 domain.workspace         = true
 engine.workspace         = true
 flume.workspace          = true
+futures.workspace        = true
 gpui-kit.workspace       = true
 metadata.workspace       = true
 release-parser.workspace = true

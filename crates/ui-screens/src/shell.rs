@@ -1,9 +1,9 @@
 //! The window's root view: titlebar, rail and route view. See ARCHITECTURE §5.
 
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 
 use db::Db;
-use domain::TransferDirection;
+use domain::{ExtensionHealth, ExtensionId, TransferDirection};
 use gpui_kit::{
     App, AppContext, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     MouseButton, NavigationDirection, ParentElement, Pixels, Point, Render, Resource, SharedString,
@@ -277,6 +277,7 @@ pub struct AppShell {
     /// The installed extensions behind the Extensions screen and its badge
     /// (#312).
     extensions: Entity<ExtensionsStore>,
+    extension_details: HashSet<ExtensionId>,
     /// Incoming-torrent match review (#223).
     incoming: Entity<ui_state::IncomingStore>,
     incoming_task: Option<Task<()>>,
@@ -662,6 +663,7 @@ impl AppShell {
             badges,
             torrent_store: cx.new(|_| TorrentStore::inert()),
             extensions: cx.new(|_| ExtensionsStore::inert()),
+            extension_details: HashSet::new(),
             incoming: cx.new(|_| ui_state::IncomingStore::inert()),
             incoming_task: None,
             home_grid: None,
@@ -900,12 +902,33 @@ impl AppShell {
             });
         };
         sync(&self.badges, &store, cx);
+        crate::extensions::subscribe_toasts(&self.shell_handle, &store, cx);
         cx.observe(&store, move |shell, store, cx| {
             sync(&shell.badges, &store, cx);
+            let installed = store.read(cx);
+            shell.extension_details.retain(|id| {
+                installed.extension(id).is_some_and(|row| {
+                    matches!(
+                        row.health,
+                        ExtensionHealth::Failing(_) | ExtensionHealth::AutoDisabled(Some(_))
+                    )
+                })
+            });
             cx.notify();
         })
         .detach();
         self.extensions = store;
+    }
+
+    pub(crate) fn toggle_extension_details(
+        &mut self,
+        id: &ExtensionId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.extension_details.remove(id) {
+            self.extension_details.insert(id.clone());
+        }
+        cx.notify();
     }
 
     /// Supplies the real Torrent store from the composition root and keeps the
@@ -2014,7 +2037,18 @@ impl AppShell {
                     ))
                     .into_any_element(),
             },
-            route => route_view
+            Route::Extensions { tab, .. } => route_view
+                .overflow_y_scroll()
+                .track_scroll(self.scroll.handle())
+                .child(crate::extensions::render(
+                    &self.extensions,
+                    &self.extension_details,
+                    *tab,
+                    &self.shell_handle,
+                    cx,
+                ))
+                .into_any_element(),
+            route @ Route::Sync => route_view
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
                 .child(placeholder(
@@ -4683,6 +4717,268 @@ mod tests {
             committed,
             Some(SearchFilters::EMPTY),
             "the manga kind and format are dropped before the query is sent"
+        );
+    }
+
+    fn extension_row(id: &str) -> ui_state::ExtensionSummary {
+        ui_state::ExtensionSummary::new(domain::ExtensionId::new(id), id, "1.0.0", "luau")
+    }
+
+    fn extension_failure() -> domain::ExtensionFailure {
+        domain::ExtensionFailure::new(
+            domain::FailureKind::CpuLimit,
+            "provider exceeded its limit",
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .with_query(Some("Frieren".to_owned()))
+    }
+
+    fn open_installed(
+        cx: &mut TestAppContext,
+        services: &ui_state::test_support::ExtensionServices,
+    ) -> (
+        Shell,
+        Entity<ui_state::ExtensionsStore>,
+        tokio::runtime::Runtime,
+    ) {
+        let shell = Shell::open(cx);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| ui_state::bridge::init(cx, runtime.handle().clone()));
+        let store =
+            cx.new(|_| ui_state::ExtensionsStore::new(std::sync::Arc::new(services.clone())));
+        shell.view.update(cx, |shell, cx| {
+            shell.attach_extensions(store.clone(), cx);
+            shell.navigate(
+                Route::Extensions {
+                    tab: None,
+                    extension: None,
+                },
+                cx,
+            );
+        });
+        settle_extensions(cx, &store, |store| !store.installed().is_empty());
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "extensions-screen"));
+        (shell, store, runtime)
+    }
+
+    /// Drives the foreground until the asynchronous bridge call has been applied.
+    fn settle_extensions(
+        cx: &mut TestAppContext,
+        store: &Entity<ui_state::ExtensionsStore>,
+        ready: impl Fn(&ui_state::ExtensionsStore) -> bool,
+    ) {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| ready(store)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            store.read_with(cx, |store, _| ready(store)),
+            "Extensions store did not settle"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn installed_orders_action_rows_first_and_shows_their_pills(cx: &mut TestAppContext) {
+        use domain::{ExtensionHealth, ExtensionId};
+        use ui_state::test_support::ExtensionServices;
+
+        let mut disabled = extension_row("B-disabled");
+        disabled.enabled = false;
+        let mut auto = extension_row("Y-auto");
+        auto.health = ExtensionHealth::AutoDisabled(Some(extension_failure()));
+        let mut failed = extension_row("M-failing");
+        failed.health = ExtensionHealth::Failing(extension_failure());
+        let mut configured = extension_row("L-configure");
+        configured.needs_configuration = true;
+        configured.missing_settings = vec!["API key".to_owned(), "Region".to_owned()];
+        let mut orphan = extension_row("Z-orphan");
+        orphan.removed_origin = Some("https://repo.test/index.json".to_owned());
+        let services = ExtensionServices::new(vec![
+            orphan,
+            extension_row("T-update"),
+            disabled,
+            auto,
+            extension_row("A-healthy"),
+            failed,
+            configured,
+        ]);
+        services.set_offers(vec![(ExtensionId::new("T-update"), "2.0.0".to_owned())]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+
+        shell.act(cx, |window, _| {
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| text.text() == "Needs configuration · API key, Region"),
+                "configuration pill shows just the missing labels",
+            );
+            let expected = [
+                ("L-configure", Some("extension-pill-configuration")),
+                ("M-failing", Some("extension-pill-failing")),
+                ("T-update", Some("extension-pill-update")),
+                ("Y-auto", Some("extension-pill-auto-disabled")),
+                ("A-healthy", None),
+                ("B-disabled", None),
+                ("Z-orphan", Some("extension-pill-orphan")),
+            ];
+            let mut last = px(0.);
+            for (id, pill) in expected {
+                let row = gpui_kit::SharedString::from(format!("extension-row-{id}"));
+                let top = window.find(row.clone()).bounds().origin.y;
+                assert!(top > last, "{id} is out of order");
+                last = top;
+                let within = window.within(row);
+                for candidate in [
+                    "extension-pill-configuration",
+                    "extension-pill-failing",
+                    "extension-pill-update",
+                    "extension-pill-auto-disabled",
+                    "extension-pill-orphan",
+                ] {
+                    assert_eq!(
+                        within.try_find(candidate).is_some(),
+                        pill == Some(candidate),
+                        "{id}: {candidate}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn installed_can_enable_and_confirm_remove_from_the_row_menu(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::{ExtensionCommand, ExtensionServices};
+
+        let mut row = extension_row("nyaa");
+        row.enabled = false;
+        let services = ExtensionServices::new(vec![row]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        let id = ExtensionId::new("nyaa");
+
+        shell.click(cx, "extension-toggle-nyaa");
+        settle_extensions(cx, &store, |store| {
+            store.extension(&id).is_some_and(|row| row.enabled)
+        });
+        assert_eq!(services.calls(), [(ExtensionCommand::Enable, id.clone())]);
+
+        shell.click(cx, "extension-more-nyaa");
+        shell.pick(cx, 2);
+        shell.act(cx, |window, cx| assert!(window.has_active_dialog(cx)));
+        assert_eq!(
+            services.calls().len(),
+            1,
+            "opening the dialog keeps the extension"
+        );
+
+        shell.click(cx, "extension-remove-confirm");
+        settle_extensions(cx, &store, |store| store.extension(&id).is_none());
+        shell.act(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(!shell.shows(cx, "extension-row-nyaa"));
+        assert_eq!(
+            services.calls(),
+            [
+                (ExtensionCommand::Enable, id.clone()),
+                (ExtensionCommand::Uninstall, id),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn installed_details_expand_and_copy_the_latest_failure(cx: &mut TestAppContext) {
+        use domain::{ExtensionHealth, ExtensionId};
+        use ui_state::test_support::ExtensionServices;
+
+        let failure = extension_failure();
+        let mut row = extension_row("nyaa");
+        row.health = ExtensionHealth::Failing(failure.clone());
+        row.traceback = Some("old traceback".to_owned());
+        let services = ExtensionServices::new(vec![row]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+
+        assert!(!shell.shows(cx, "extension-error-copy-nyaa"));
+        shell.click(cx, "extension-details-nyaa");
+        assert!(shell.shows(cx, "extension-error-copy-nyaa"));
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.apply(
+                    &AppEvent::ExtensionHealthChanged {
+                        id: ExtensionId::new("nyaa"),
+                        health: ExtensionHealth::Failing(failure),
+                        traceback: Some("new traceback".to_owned()),
+                    },
+                    cx,
+                );
+            });
+        });
+        shell.click(cx, "extension-error-copy-nyaa");
+        shell.act(cx, |window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            for expected in [
+                "Search for “Frieren”",
+                "new traceback",
+                "Clears on its own after the next successful search",
+            ] {
+                assert!(
+                    texts.iter().any(|text| text.text() == expected),
+                    "missing {expected}"
+                );
+            }
+        });
+        let text = cx.update(|cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap()
+        });
+        assert!(
+            text.starts_with("provider exceeded its limit\nSearch for “Frieren”\n"),
+            "{text}"
+        );
+        assert!(text.contains(" ago\nnew traceback"), "{text}");
+
+        shell.click(cx, "extension-details-nyaa");
+        assert!(!shell.shows(cx, "extension-error-copy-nyaa"));
+    }
+
+    #[gpui_kit::test]
+    fn extension_three_strike_toast_opens_the_installed_route_for_its_id(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        let id = ExtensionId::new("nyaa");
+        shell.act(cx, |window, _| window.activate_window());
+        assert!(!shell.shows(cx, "extension-autodisable-open"));
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.apply(
+                    &AppEvent::ExtensionAutoDisabled {
+                        id: id.clone(),
+                        failure: extension_failure(),
+                    },
+                    cx,
+                );
+            });
+        });
+        shell.act(cx, |_, _| {});
+        shell.click(cx, "extension-autodisable-open");
+        assert_eq!(
+            shell.route(cx),
+            Route::Extensions {
+                tab: None,
+                extension: Some(id)
+            }
         );
     }
 }
