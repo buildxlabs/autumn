@@ -64,6 +64,8 @@ export default defineConfig({
             "AR",
             "LD",
             "RUST_SRC_PATH",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_JOBS",
           ],
         },
       },
