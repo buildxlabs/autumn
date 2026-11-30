@@ -1191,7 +1191,6 @@ impl ExtensionsStore {
     }
 }
 
-<<<<<<< HEAD
 /// An extension's settings form (#307): each declared field with its saved
 /// state, the LAN host exceptions, and whether configuration is incomplete.
 /// Secrets are never carried; a secret field only reports whether it is set.

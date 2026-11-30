@@ -1476,7 +1476,6 @@ impl EngineServices for ExtensionServices {
         Box::pin(async { Ok(()) })
     }
 
-<<<<<<< HEAD
     fn extension_package_json(
         &self,
         id: ExtensionId,
