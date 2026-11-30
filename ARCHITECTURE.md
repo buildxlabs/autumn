@@ -130,6 +130,9 @@ ui-state stores. Engine fakes for screen tests live in `ui_state::test_support`
 
 Adding an edge means changing these lists in the same commit, with the reason in the commit body.
 
+The `autumn` binary also uses `tracing-log` to read the original target of
+bridged log records when filtering the file appender.
+
 ## 4. Runtime model: GPUI ↔ Tokio
 
 GPUI runs its own executor on the main thread. `reqwest`, `librqbit`, `sqlx` and the IPC code need Tokio. The bridge is ours, in `ui_state::bridge`:

@@ -18,8 +18,7 @@ pub enum ExtensionError {
     /// `search: expected function, got nil`.
     #[error("invalid provider: {0}")]
     InvalidProvider(String),
-    /// `search` returned something other than an array, for example
-    /// `results: expected array, got string`.
+    /// `search` returned a malformed array or exceeded the result limits.
     #[error("invalid result: {0}")]
     InvalidResult(String),
     /// The script raised an error or failed to compile.

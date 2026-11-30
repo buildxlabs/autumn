@@ -273,6 +273,37 @@ async fn a_non_array_return_is_an_invalid_result() {
 }
 
 #[tokio::test]
+async fn provider_results_are_limited_to_two_hundred_rows() {
+    let request = ProviderRequest::keyword("x");
+    let at_limit = "return { search = function() return table.create(200, { name = 'ok' }) end }";
+    assert_eq!(run(at_limit, request.clone()).await.unwrap().len(), 200);
+
+    let over_limit = "return { search = function() return table.create(201, { name = 'ok' }) end }";
+    let Err(ExtensionError::InvalidResult(message)) = run(over_limit, request).await else {
+        panic!("expected the results to exceed the row limit");
+    };
+    assert_eq!(message, "results: exceeds the 200-row limit");
+}
+
+#[tokio::test]
+async fn repeated_strings_count_toward_the_decoded_result_budget() {
+    let lua = r#"
+        return { search = function()
+            local text = string.rep("x", 2 * 1024 * 1024)
+            return table.create(17, { name = text })
+        end }
+    "#;
+    let result = run(lua, ProviderRequest::keyword("x")).await;
+    let Err(ExtensionError::InvalidResult(message)) = result else {
+        panic!("expected the decoded results to exceed the byte limit");
+    };
+    assert_eq!(
+        message,
+        "results: exceeds the 33554432-byte decoded result limit"
+    );
+}
+
+#[tokio::test]
 async fn wrong_typed_fields_and_rows_decode_as_absent() {
     let lua = r#"
         return { search = function()

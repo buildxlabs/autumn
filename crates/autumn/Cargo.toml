@@ -24,6 +24,7 @@ tokio                        = { features = [ "io-util", "rt-multi-thread" ], wo
 torrent.workspace            = true
 tracing.workspace            = true
 tracing-appender.workspace   = true
+tracing-log.workspace        = true
 tracing-subscriber.workspace = true
 tracker.workspace            = true
 ui-screens.workspace         = true
@@ -33,6 +34,7 @@ ui-theme.workspace           = true
 [dev-dependencies]
 axum.workspace       = true
 gpui-kit             = { features = [ "test-support" ], workspace = true }
+net                  = { features = [ "test-util" ], workspace = true }
 serde_json.workspace = true
 tempfile.workspace   = true
 tokio                = { features = [ "macros", "rt" ], workspace = true }
