@@ -174,9 +174,12 @@ fn installed_providers_share_search_with_built_ins_and_fail_independently() {
         .unwrap();
     let mut engine = engine_with_fixture_extensions(&runtime, &paths, http, events);
     let lanes = Arc::get_mut(&mut engine.extensions).unwrap();
-    // The loop trips its CPU cap before the search deadline. The hanging
-    // request reaches that deadline well before the VM's wall cap.
-    lanes.set_test_time_limits(Duration::from_millis(250), Duration::from_secs(12));
+    // The loop trips the production 1 s CPU cap well before the 3 s search
+    // deadline. A shorter cap could also kill the OOM fixture while it
+    // allocates on a loaded machine, recording CpuLimit instead of
+    // MemoryLimit. The hanging request reaches the search deadline well
+    // before the VM's wall cap.
+    lanes.set_test_time_limits(Duration::from_secs(1), Duration::from_secs(12));
     let config = Config::default()
         .with_nyaa_base_url(&server.base)
         .with_animetosho_base_url(&server.base);
