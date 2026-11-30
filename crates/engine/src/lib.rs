@@ -20,6 +20,7 @@ mod phase3_exit;
 #[cfg(test)]
 mod phase4_exit;
 mod playback;
+mod playground;
 mod settings_store;
 #[cfg(test)]
 mod test_seeder;
@@ -74,6 +75,7 @@ pub use playback::{
     PlaybackError, PlaybackFileKind, PlaybackManager, PlaybackSession, PlayerLaunch,
     PlayerLauncher, Preloaded, ProgressSync, SyncError, sidecar_subtitles,
 };
+pub use playground::{ScratchError, ScratchInput, ScratchReport, ScratchSetting, ScratchSettings};
 pub use torrent_streams::{StreamOrigin, TorrentStreams};
 
 /// A boxed engine-service call: object-safe, `Send` and `'static`.
@@ -409,6 +411,83 @@ pub trait EngineServices: Send + Sync + 'static {
         _refresh: bool,
     ) -> BoxFuture<Result<search::SearchOutcome, search::Error>> {
         Box::pin(async { Ok(search::SearchOutcome::default()) })
+    }
+
+    /// Runs a scratch provider with live redacted logs. Dropping the future cancels it.
+    ///
+    /// An unbounded log channel receives every capped line. A full bounded
+    /// channel drops live lines without stalling the provider; the report
+    /// still carries them. Use [`Self::run_scratch_with_report`] to receive
+    /// the final report after dropping the run future.
+    ///
+    /// # Errors
+    ///
+    /// Returns an input or worker error. Execution failures are in the report.
+    fn run_scratch(
+        &self,
+        input: ScratchInput,
+        logs: Sender<extensions::LogLine>,
+    ) -> BoxFuture<Result<ScratchReport, ScratchError>> {
+        let (report, inbox) = tokio::sync::oneshot::channel();
+        let run = self.run_scratch_with_report(input, logs, report);
+        Box::pin(async move {
+            run.await?;
+            inbox.await.map_err(|_| {
+                ScratchError::Worker(extensions::ExtensionError::Vm(
+                    "scratch task ended without a report".to_owned(),
+                ))
+            })
+        })
+    }
+
+    /// Runs a scratch provider with live logs and an independent completion channel.
+    ///
+    /// Dropping the returned future cancels the run. Once execution has
+    /// started, `report` receives the final outcome and partial telemetry
+    /// even when the run future is dropped. Keep its receiver alive to
+    /// observe cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an input or worker error. Execution failures are sent in the report.
+    fn run_scratch_with_report(
+        &self,
+        _input: ScratchInput,
+        _logs: Sender<extensions::LogLine>,
+        _report: tokio::sync::oneshot::Sender<ScratchReport>,
+    ) -> BoxFuture<Result<(), ScratchError>> {
+        Box::pin(async { Err(ScratchError::Unavailable) })
+    }
+
+    /// Loads inline manifest JSON into an editable scratch package.
+    ///
+    /// # Errors
+    ///
+    /// Returns the manifest validation error. This operation does not execute the payload.
+    fn validate_scratch(
+        &self,
+        json: &str,
+    ) -> Result<extensions::Manifest, extensions::ManifestError> {
+        extensions::Manifest::parse(json)
+    }
+
+    /// Exports a scratch package as validated manifest JSON with its payload inline.
+    ///
+    /// # Errors
+    ///
+    /// Returns the manifest validation error if scratch edits made the package invalid.
+    fn export_scratch(
+        &self,
+        manifest: &extensions::Manifest,
+    ) -> Result<String, extensions::ManifestError> {
+        let json = manifest.inline_json();
+        self.validate_scratch(&json)?;
+        Ok(json)
+    }
+
+    /// The host API definitions shipped with Autumn for extension authors.
+    fn autumn_d_luau(&self) -> &'static str {
+        extensions::AUTUMN_D_LUAU
     }
 
     /// Every installed extension, enabled or not, by id, with its health
@@ -1613,6 +1692,16 @@ impl EngineServices for Engine {
                 None => Err(search::Error::AllLanesFailed),
             }
         })
+    }
+
+    fn run_scratch_with_report(
+        &self,
+        input: ScratchInput,
+        logs: Sender<extensions::LogLine>,
+        report: tokio::sync::oneshot::Sender<ScratchReport>,
+    ) -> BoxFuture<Result<(), ScratchError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move { extensions.run_scratch(input, logs, report).await })
     }
 
     fn installed_extensions(&self) -> BoxFuture<Result<Vec<ExtensionSummary>, EngineError>> {

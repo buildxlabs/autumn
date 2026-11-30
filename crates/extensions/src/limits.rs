@@ -126,6 +126,7 @@ pub(crate) struct Watch {
     switch: Arc<KillSwitch>,
     limits: Limits,
     wall_deadline: Instant,
+    sample_memory: bool,
     cpu: Mutex<CpuClock>,
     caller_gone: Arc<AtomicBool>,
     stopping: watch::Receiver<bool>,
@@ -154,6 +155,7 @@ impl Watch {
             switch,
             limits,
             wall_deadline: Instant::now() + limits.wall,
+            sample_memory: crate::scratch::active(),
             cpu: Mutex::default(),
             caller_gone,
             stopping,
@@ -172,6 +174,9 @@ impl Watch {
         } else if now >= self.wall_deadline {
             Kill::Wall
         } else {
+            if self.sample_memory {
+                self.switch.rearm();
+            }
             return;
         };
         self.switch.kill(kill);
@@ -223,6 +228,9 @@ impl<F: Future> Future for Metered<'_, F> {
         watch.resume();
         let poll = self.inner.as_mut().poll(cx);
         watch.suspend();
+        if watch.sample_memory {
+            crate::scratch::cpu(watch.cpu_used(Instant::now()));
+        }
         poll
     }
 }

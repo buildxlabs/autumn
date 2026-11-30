@@ -16,6 +16,7 @@ use crate::{
     host::{self, CallLog, CallSettings, Http, Network},
     limits::{Kill, KillSwitch, Limits},
     provider::{ProviderRequest, ProviderTorrent},
+    scratch,
     settings::SettingsSnapshot,
 };
 
@@ -137,7 +138,8 @@ impl Vm {
         prepare(&lua)?;
         lua.sandbox(true)?;
         let interrupt_switch = Arc::clone(&switch);
-        switch.attach(lua.set_interrupt_oneshot(move |_| {
+        switch.attach(lua.set_interrupt_oneshot(move |lua| {
+            sample_memory(lua);
             match interrupt_switch.reason() {
                 Some(kill) => {
                     // Raise again at the next safepoint until the call unwinds.
@@ -149,6 +151,7 @@ impl Vm {
         }));
         lua.set_memory_limit(memory)?;
 
+        sample_memory(&lua);
         let chunk = lua
             .load(format!("{GUARD_PRELUDE}{source}"))
             .set_name(format!("={id}"))
@@ -164,6 +167,7 @@ impl Vm {
         http.begin_call();
         begin_settings(&log, &http, &settings, snapshot);
         let provider = protected(&protected_call, chunk, Value::Nil).await;
+        sample_memory(&lua);
         drop(call);
         let provider = blocked_as_network(&http, provider)?;
         let search = provider_search(provider)?;
@@ -207,8 +211,15 @@ impl Vm {
             Value::Table(request),
         )
         .await;
+        sample_memory(&self.lua);
         let results = blocked_as_network(&self.http, results)?;
         decode_results(&self.id, results)
+    }
+}
+
+fn sample_memory(lua: &Lua) {
+    if scratch::active() {
+        scratch::memory(lua.used_memory());
     }
 }
 
@@ -278,6 +289,7 @@ async fn protected(
         // The handler itself failed, so `xpcall` returned its own message.
         other => (other.to_string()?, String::new()),
     };
+    scratch::traceback(&traceback);
     Err(ExtensionError::runtime(message, traceback))
 }
 
@@ -512,10 +524,14 @@ impl Field<'_> {
             Value::Nil => None,
             Value::Table(list) => {
                 let mut strings = Vec::new();
-                for value in list.sequence_values::<Value>() {
+                for (index, value) in list.sequence_values::<Value>().enumerate() {
                     if let Ok(Value::String(value)) = value {
                         self.budget.charge(size_of::<String>())?;
                         strings.push(self.budget.copy_string(&value)?);
+                    } else if scratch::active() {
+                        scratch::cleared(self.index, &format!("files[{}]", index + 1), || {
+                            "expected a string".to_owned()
+                        });
                     }
                 }
                 Some(strings)
@@ -525,6 +541,9 @@ impl Field<'_> {
     }
 
     fn wrong_type<T>(&self, name: &str, expected: &str, got: &Value) -> Option<T> {
+        scratch::cleared(self.index, name, || {
+            format!("expected {expected}, got {}", got.type_name())
+        });
         tracing::debug!(
             target: "extension",
             extension = %self.id,

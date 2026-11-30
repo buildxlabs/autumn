@@ -280,7 +280,7 @@ impl SecretStore for MemoryKeychain {
 
 /// What one call reads through `autumn.settings.get`, taken when the call
 /// starts.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SettingsSnapshot {
     values: HashMap<String, Snapshot>,
     secrets: Vec<String>,
@@ -294,6 +294,14 @@ pub(crate) enum Snapshot {
     Unset,
     /// A secret the keychain could not read; `get` raises `keychain`.
     Unreadable(String),
+}
+
+impl fmt::Debug for SettingsSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SettingsSnapshot")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SettingsSnapshot {
@@ -312,6 +320,38 @@ impl SettingsSnapshot {
             values,
             ..Self::default()
         }
+    }
+
+    /// Builds an in-memory settings snapshot from manifest defaults and test inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first undeclared key or invalid value. Absent values use
+    /// the manifest default, or read as `nil` during the run.
+    pub fn for_scratch(
+        fields: &[SettingField],
+        values: BTreeMap<String, SettingValue>,
+        lan_host: Option<LanHostException>,
+    ) -> Result<Self, SettingsError> {
+        let mut snapshot = Self::defaults(fields);
+        snapshot.lan.extend(lan_host);
+        for (key, value) in values {
+            let field = fields
+                .iter()
+                .find(|field| field.key == key)
+                .ok_or_else(|| SettingsError::UnknownKey(key.clone()))?;
+            validate(field, &value).map_err(|reason| SettingsError::Invalid {
+                key: key.clone(),
+                reason,
+            })?;
+            if matches!(field.kind, SettingKind::Secret)
+                && let SettingValue::Text(secret) = &value
+            {
+                snapshot.secrets.push(secret.clone());
+            }
+            snapshot.values.insert(key, Snapshot::Value(value));
+        }
+        Ok(snapshot)
     }
 
     /// The value of a declared key, or `None` for an undeclared one.
@@ -682,6 +722,40 @@ impl ExtensionSettings {
             .extension_settings()
             .replace_values(id, &encoded)
             .await?)
+    }
+
+    /// Reads one explicitly selected installed secret for a scratch settings snapshot.
+    ///
+    /// # Errors
+    ///
+    /// The extension must be installed, declare this key as a secret and
+    /// have a readable value saved in the keychain.
+    pub async fn scratch_secret(
+        &self,
+        id: &ExtensionId,
+        key: &str,
+    ) -> Result<SettingValue, SettingsError> {
+        let invalid = |reason: &str| SettingsError::Invalid {
+            key: key.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let fields = self.fields(id).await?;
+        if !fields
+            .iter()
+            .any(|field| field.key == key && matches!(field.kind, SettingKind::Secret))
+        {
+            return Err(invalid(
+                "the installed extension does not declare this secret",
+            ));
+        }
+        self.secret(id, key)
+            .await
+            .map_err(|error| SettingsError::Keychain {
+                key: key.to_owned(),
+                error,
+            })?
+            .map(SettingValue::Text)
+            .ok_or_else(|| invalid("the installed extension has no saved secret"))
     }
 
     async fn secret(&self, id: &ExtensionId, key: &str) -> Result<Option<String>, KeychainError> {

@@ -11,8 +11,8 @@ use domain::ExtensionId;
 use url::Url;
 
 use crate::{
-    actor::{ProviderCode, ProviderSource},
-    manifest::{Manifest, ManifestError, Payload},
+    actor::ProviderSource,
+    manifest::{Manifest, ManifestError},
 };
 
 /// Why installing or loading a package failed.
@@ -180,31 +180,7 @@ impl<'db> Packages<'db> {
             .await?
             .into_iter()
             .filter(|package| package.enabled && !package.auto_disabled)
-            .map(|package| {
-                let setting_keys = package.manifest.setting_keys();
-                let Manifest {
-                    id,
-                    name,
-                    version,
-                    payload,
-                    hosts,
-                    ..
-                } = package.manifest;
-                let source = match payload {
-                    Payload::Luau(source) => ProviderCode::Luau(source),
-                    Payload::Declarative(definition) => ProviderCode::Declarative {
-                        definition,
-                        settings: setting_keys,
-                    },
-                };
-                ProviderSource {
-                    id,
-                    name,
-                    version: version.to_string(),
-                    source,
-                    hosts,
-                }
-            })
+            .map(|package| ProviderSource::from(package.manifest))
             .collect())
     }
 }

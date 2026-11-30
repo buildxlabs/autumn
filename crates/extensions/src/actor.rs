@@ -25,8 +25,10 @@ use crate::{
     error::ExtensionError,
     host::Network,
     limits::{KillSwitch, Limits, Metered, Watch},
+    manifest::{Manifest, Payload},
     provider::{ProviderRequest, ProviderTorrent},
     runtime::{Prepare, Vm},
+    scratch::{self, LogLine, Recorder, ScratchRun},
     settings::{NoSettings, SettingsSnapshot, SettingsSource},
 };
 
@@ -46,6 +48,27 @@ pub struct ProviderSource {
     pub source: ProviderCode,
     /// The hosts its requests may reach (`permissions.hosts`).
     pub hosts: Vec<DeclaredHost>,
+}
+
+impl From<Manifest> for ProviderSource {
+    /// Takes the provider code and host permissions from a manifest.
+    fn from(manifest: Manifest) -> Self {
+        let settings = manifest.setting_keys();
+        let source = match manifest.payload {
+            Payload::Luau(source) => ProviderCode::Luau(source),
+            Payload::Declarative(definition) => ProviderCode::Declarative {
+                definition,
+                settings,
+            },
+        };
+        Self {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version.to_string(),
+            source,
+            hosts: manifest.hosts,
+        }
+    }
 }
 
 /// A provider's code, by runtime.
@@ -292,6 +315,69 @@ impl ExtensionHost {
         Ok(())
     }
 
+    /// Loads and calls one disposable provider under a single Phase 4 budget.
+    ///
+    /// The callback receives each redacted log line on the actor task. It
+    /// must return promptly. Dropping this future interrupts the actor and
+    /// cancels suspended HTTP. No installed host, settings source or health
+    /// monitor is used.
+    ///
+    /// # Errors
+    ///
+    /// Returns a VM error if the task fails before invoking `finished`. The
+    /// completion callback receives the report even after this future is
+    /// dropped, including the cancellation outcome and partial telemetry.
+    pub async fn run_scratch(
+        source: ProviderSource,
+        http: GuardedClient,
+        snapshot: SettingsSnapshot,
+        request: ProviderRequest,
+        live_log: impl Fn(LogLine) + Send + Sync + 'static,
+        finished: impl FnOnce(ScratchRun) + Send + 'static,
+    ) -> Result<(), ExtensionError> {
+        let (mut reply, answer) = oneshot::channel();
+        let caller_gone = Arc::new(AtomicBool::new(false));
+        let _guard = SetOnDrop(Arc::clone(&caller_gone));
+        let recorder = Recorder::new(snapshot.secrets(), Box::new(live_log));
+        let worker = Arc::clone(&recorder);
+        tokio::spawn(scratch::RECORDER.scope(recorder, async move {
+            let started = tokio::time::Instant::now();
+            let (_stop, stopping) = watch::channel(false);
+            let mut actor = Actor {
+                network: Network {
+                    client: http,
+                    hosts: ExtensionHosts::new(format!("scratch:{}", source.id), source.hosts),
+                },
+                id: source.id,
+                source: source.source,
+                limits: Limits::PHASE_4,
+                prepare: |_| Ok(()),
+                settings: Arc::new(NoSettings),
+                stopping,
+                vm: None,
+                definition: None,
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = reply.closed() => Err(ExtensionError::Cancelled),
+                outcome = actor.call(&request, caller_gone, Some(snapshot)) => outcome,
+            };
+            // Releasing the VM drops any suspended host futures before the
+            // recorder drains their partial traces.
+            drop(actor);
+            let mut report = worker.finish(started, outcome);
+            // A final synchronous poll can finish after the caller drops.
+            if reply.is_closed() {
+                report.outcome = Err(ExtensionError::Cancelled);
+            }
+            finished(report);
+            let _ = reply.send(());
+        }));
+        answer
+            .await
+            .map_err(|_| ExtensionError::Vm("scratch task ended without a report".to_owned()))
+    }
+
     /// Loads `source`'s chunk once under the Phase 4 limits, without calling
     /// `search`, so an install can refuse a provider that doesn't load
     /// (#310). Top-level `autumn.settings.get` reads `settings`' defaults.
@@ -371,7 +457,7 @@ impl Actor {
                 continue;
             }
             let outcome = tokio::select! {
-                outcome = self.call(&request, caller_gone) => outcome,
+                outcome = self.call(&request, caller_gone, None) => outcome,
                 () = reply.closed() => Err(ExtensionError::Cancelled),
                 _ = stopping.wait_for(|stop| *stop) => Err(ExtensionError::Cancelled),
             };
@@ -435,7 +521,18 @@ impl Actor {
         &mut self,
         request: &ProviderRequest,
         caller_gone: Arc<AtomicBool>,
+        scratch_snapshot: Option<SettingsSnapshot>,
     ) -> Result<Vec<ProviderTorrent>, ExtensionError> {
+        let snapshot = async {
+            match scratch_snapshot {
+                Some(snapshot) => Ok(snapshot),
+                None => self
+                    .settings
+                    .snapshot(&self.id)
+                    .await
+                    .map_err(ExtensionError::Vm),
+            }
+        };
         let source = match &self.source {
             ProviderCode::Luau(source) => source,
             ProviderCode::Declarative {
@@ -449,13 +546,11 @@ impl Actor {
                             .map_err(|error| ExtensionError::InvalidProvider(error.to_string()))?,
                     ),
                 };
-                let settings = &self.settings;
-                let id = &self.id;
                 let network = &self.network;
                 let run = async {
                     // The same per-call snapshot a Luau call reads: values,
                     // secrets and LAN host exceptions (#307).
-                    let snapshot = settings.snapshot(id).await.map_err(ExtensionError::Vm)?;
+                    let snapshot = snapshot.await?;
                     let network = Network {
                         client: network.client.clone(),
                         hosts: network.hosts.clone().with_lan_exceptions(snapshot.lan()),
@@ -481,11 +576,7 @@ impl Actor {
             self.stopping.clone(),
         )?;
         let run = Metered::new(&watch, async {
-            let snapshot = self
-                .settings
-                .snapshot(&self.id)
-                .await
-                .map_err(ExtensionError::Vm)?;
+            let snapshot = snapshot.await?;
             let vm = match &mut self.vm {
                 Some(vm) => vm,
                 vm @ None => vm.insert(
@@ -569,6 +660,53 @@ mod tests {
 
     fn host(lua: &str) -> ExtensionHost {
         ExtensionHost::start_with(vec![source(lua)], &client(), TEST_LIMITS, install_hang)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scratch_cancellation_during_synchronous_finalization_wins() {
+        let finishing = Arc::new(tokio::sync::Notify::new());
+        let blocked = Arc::clone(&finishing);
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let (finished, report) = oneshot::channel();
+        let script = source(
+            r#"
+            return {search = function()
+                for _ = 1, 201 do print("line") end
+                return {}
+            end}
+        "#,
+        );
+        let run = tokio::spawn(ExtensionHost::run_scratch(
+            script,
+            client(),
+            SettingsSnapshot::default(),
+            ProviderRequest::keyword("fixture"),
+            move |line| {
+                // The overflow note is emitted after search has returned.
+                if line.message.ends_with("lines dropped") {
+                    blocked.notify_one();
+                    resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+            move |run| finished.send(run).unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), finishing.notified())
+            .await
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), report)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.outcome.unwrap_err(), ExtensionError::Cancelled);
+        assert_eq!(report.logs.len(), 201);
     }
 
     /// Calls `search` with `keyword`.

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use domain::InfoHash;
-use extensions::ProviderTorrent;
+use extensions::{ProviderTorrent, ResultIssue};
 use url::Url;
 
 use crate::provider::ProviderMeta;
@@ -24,24 +24,62 @@ pub(crate) const MAX_ROWS: usize = 200;
 /// Returns [`Error::ProviderInvalidResult`] when rows came back but none
 /// survived validation, naming the first row's first required-field error.
 pub(crate) fn validate_rows(
-    rows: Vec<ProviderTorrent>,
+    rows: &[ProviderTorrent],
     meta: &ProviderMeta,
+) -> Result<Vec<Torrent>, Error> {
+    map_rows(rows, meta, None)
+}
+
+/// Maps rows exactly as a search lane does and appends every drop or clear to `issues`.
+///
+/// # Errors
+///
+/// Returns [`Error::ProviderInvalidResult`] if a nonempty result has no valid rows.
+/// Diagnostics are available even in that case.
+pub fn validate_rows_with_issues(
+    rows: &[ProviderTorrent],
+    meta: &ProviderMeta,
+    issues: &mut Vec<ResultIssue>,
+) -> Result<Vec<Torrent>, Error> {
+    map_rows(rows, meta, Some(issues))
+}
+
+fn map_rows(
+    rows: &[ProviderTorrent],
+    meta: &ProviderMeta,
+    mut issues: Option<&mut Vec<ResultIssue>>,
 ) -> Result<Vec<Torrent>, Error> {
     let total = rows.len();
     let mut kept = Vec::new();
     let mut first_error: Option<String> = None;
-    for (index, row) in rows.into_iter().enumerate() {
-        let path = format!("results[{index}]");
+    for (index, row) in rows.iter().enumerate() {
+        let number = index + 1;
+        let path = if issues.is_some() {
+            format!("results[{number}]")
+        } else {
+            format!("results[{index}]")
+        };
+        let mut checks = RowChecks {
+            meta,
+            path: &path,
+            number,
+            issues: issues.as_deref_mut(),
+        };
         if index >= MAX_ROWS {
             if index == MAX_ROWS {
                 tracing::warn!(extension = %meta.id, %path, "truncated provider rows");
             }
-            break;
+            if checks.issues.is_none() {
+                break;
+            }
+            checks.issue(None, "exceeds the 200-row search limit");
+            continue;
         }
-        match validate_row(row, meta, &path) {
+        match validate_row(row, &mut checks) {
             Ok(torrent) => kept.push(torrent),
             Err(reason) => {
                 tracing::debug!(extension = %meta.id, %path, %reason, "dropped provider row");
+                checks.issue(None, &reason);
                 if first_error.is_none() {
                     first_error = Some(reason);
                 }
@@ -57,7 +95,8 @@ pub(crate) fn validate_rows(
     Ok(kept)
 }
 
-fn validate_row(row: ProviderTorrent, meta: &ProviderMeta, path: &str) -> Result<Torrent, String> {
+fn validate_row(row: &ProviderTorrent, checks: &mut RowChecks<'_>) -> Result<Torrent, String> {
+    let RowChecks { meta, path, .. } = *checks;
     let name = row
         .name
         .as_deref()
@@ -101,27 +140,27 @@ fn validate_row(row: ProviderTorrent, meta: &ProviderMeta, path: &str) -> Result
         if magnet.to_ascii_lowercase().starts_with("magnet:") {
             torrent.magnet_url = Some(magnet.to_owned());
         } else {
-            clear(meta, path, "magnet_url", "expected a magnet: URI");
+            checks.clear("magnet_url", "expected a magnet: URI");
         }
     }
     if let Some(link) = row.torrent_url.as_deref() {
         if valid_link(link, meta) {
             torrent.torrent_url = Some(link.to_owned());
         } else {
-            clear(meta, path, "torrent_url", "not http(s) on a declared host");
+            checks.clear("torrent_url", "not http(s) on a declared host");
         }
     }
 
-    torrent.size = uint(row.size, 0, u64::MAX, meta, path, "size");
-    torrent.published = uint(row.published, 0, u64::MAX, meta, path, "published");
-    torrent.seeders = u32_field(row.seeders, 0, meta, path, "seeders");
-    torrent.leechers = u32_field(row.leechers, 0, meta, path, "leechers");
-    torrent.downloads = u32_field(row.downloads, 0, meta, path, "downloads");
-    torrent.anidb_aid = u32_field(row.anidb_aid, 1, meta, path, "anidb_aid");
-    torrent.anidb_eid = u32_field(row.anidb_eid, 1, meta, path, "anidb_eid");
-    torrent.num_files = u32_field(row.num_files, 0, meta, path, "num_files");
+    torrent.size = uint(row.size, 0, u64::MAX, checks, "size");
+    torrent.published = uint(row.published, 0, u64::MAX, checks, "published");
+    torrent.seeders = u32_field(row.seeders, 0, checks, "seeders");
+    torrent.leechers = u32_field(row.leechers, 0, checks, "leechers");
+    torrent.downloads = u32_field(row.downloads, 0, checks, "downloads");
+    torrent.anidb_aid = u32_field(row.anidb_aid, 1, checks, "anidb_aid");
+    torrent.anidb_eid = u32_field(row.anidb_eid, 1, checks, "anidb_eid");
+    torrent.num_files = u32_field(row.num_files, 0, checks, "num_files");
     torrent.is_batch = row.is_batch.unwrap_or(false);
-    torrent.files = row.files.unwrap_or_default();
+    torrent.files = row.files.clone().unwrap_or_default();
     Ok(torrent)
 }
 
@@ -148,15 +187,8 @@ fn magnet_btih(magnet: &str) -> Option<&str> {
 }
 
 /// A `u32`-valued field, narrowed only after the range check.
-fn u32_field(
-    value: Option<f64>,
-    min: u64,
-    meta: &ProviderMeta,
-    path: &str,
-    field: &str,
-) -> Option<u32> {
-    uint(value, min, u64::from(u32::MAX), meta, path, field)
-        .and_then(|value| u32::try_from(value).ok())
+fn u32_field(value: Option<f64>, min: u64, checks: &mut RowChecks<'_>, field: &str) -> Option<u32> {
+    uint(value, min, u64::from(u32::MAX), checks, field).and_then(|value| u32::try_from(value).ok())
 }
 
 /// An integer in `min..=max`, or `None` (with a debug line) when absent or out
@@ -172,15 +204,14 @@ fn uint(
     value: Option<f64>,
     min: u64,
     max: u64,
-    meta: &ProviderMeta,
-    path: &str,
+    checks: &mut RowChecks<'_>,
     field: &str,
 ) -> Option<u64> {
     let value = value?;
     if value.is_finite() && value.fract() == 0. && value >= min as f64 && value <= max as f64 {
         Some(value as u64)
     } else {
-        clear(meta, path, field, "expected an integer in range");
+        checks.clear(field, "expected an integer in range");
         None
     }
 }
@@ -212,8 +243,28 @@ fn host_matches(host: &str, pattern: &str) -> bool {
     }
 }
 
-fn clear(meta: &ProviderMeta, path: &str, field: &str, reason: &str) {
-    tracing::debug!(extension = %meta.id, %path, field, reason, "cleared provider field");
+struct RowChecks<'row> {
+    meta: &'row ProviderMeta,
+    path: &'row str,
+    number: usize,
+    issues: Option<&'row mut Vec<ResultIssue>>,
+}
+
+impl RowChecks<'_> {
+    fn issue(&mut self, field: Option<&str>, reason: &str) {
+        if let Some(issues) = &mut self.issues {
+            issues.push(ResultIssue::new(
+                self.number,
+                field.map(str::to_owned),
+                reason.to_owned(),
+            ));
+        }
+    }
+
+    fn clear(&mut self, field: &str, reason: &str) {
+        tracing::debug!(extension = %self.meta.id, path = %self.path, field, reason, "cleared provider field");
+        self.issue(Some(field), reason);
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +327,7 @@ mod tests {
         ];
 
         for (label, input, check) in cases {
-            let kept = validate_rows(vec![input], &hosts).unwrap_or_default();
+            let kept = validate_rows(&[input], &hosts).unwrap_or_default();
             assert_eq!(kept.len(), 1, "{label}: row should survive");
             assert!(check(kept.first().expect("one row")), "{label}: {kept:?}");
         }
@@ -377,7 +428,7 @@ mod tests {
         ];
 
         for (label, input, check) in cases {
-            let kept = validate_rows(vec![input], &hosts).unwrap_or_default();
+            let kept = validate_rows(&[input], &hosts).unwrap_or_default();
             assert_eq!(kept.len(), 1, "{label}: row should survive");
             assert!(check(kept.first().expect("one row")), "{label}: {kept:?}");
         }
@@ -418,7 +469,7 @@ mod tests {
             ),
         ];
         for (label, input) in invalid {
-            let error = validate_rows(vec![input], &hosts).unwrap_err();
+            let error = validate_rows(&[input], &hosts).unwrap_err();
             assert!(
                 matches!(error, Error::ProviderInvalidResult { .. }),
                 "{label}: {error:?}"
@@ -436,11 +487,11 @@ mod tests {
         let mut good = row();
         good.seeders = Some(-1.);
 
-        let kept = validate_rows(vec![bad_name.clone(), good], &hosts).expect("one survives");
+        let kept = validate_rows(&[bad_name.clone(), good], &hosts).expect("one survives");
         assert_eq!(kept.len(), 1);
         assert!(kept.first().and_then(|torrent| torrent.seeders).is_none());
 
-        let error = validate_rows(vec![bad_name, bad_hash], &hosts).unwrap_err();
+        let error = validate_rows(&[bad_name, bad_hash], &hosts).unwrap_err();
         assert!(
             matches!(&error, Error::ProviderInvalidResult { message, .. } if message.contains(".name")),
             "the first row's first error is named: {error:?}"
@@ -450,13 +501,13 @@ mod tests {
     #[test]
     fn rows_after_the_cap_are_truncated() {
         let hosts = meta(&[]);
-        let rows = (0..=MAX_ROWS)
+        let rows: Vec<_> = (0..=MAX_ROWS)
             .map(|index| ProviderTorrent {
                 name: Some(format!("row {index}")),
                 ..row()
             })
             .collect();
-        let kept = validate_rows(rows, &hosts).expect("the first rows survive");
+        let kept = validate_rows(&rows, &hosts).expect("the first rows survive");
         assert_eq!(kept.len(), MAX_ROWS);
     }
 }

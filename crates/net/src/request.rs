@@ -93,6 +93,12 @@ impl Request {
         self
     }
 
+    /// The request's HTTP method.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        self.method
+    }
+
     /// The target URL.
     #[must_use]
     pub fn url(&self) -> &str {
@@ -197,7 +203,15 @@ impl Response {
     ///
     /// Returns [`Error::Body`] if the response cannot be read, and
     /// [`Error::ResponseTooLarge`] as soon as it outgrows the request's cap.
-    pub async fn bytes(mut self) -> Result<Vec<u8>, Error> {
+    pub async fn bytes(self) -> Result<Vec<u8>, Error> {
+        let result = self.read_bytes().await;
+        if let Err(error) = &result {
+            crate::observation::record_error(error);
+        }
+        result
+    }
+
+    async fn read_bytes(mut self) -> Result<Vec<u8>, Error> {
         let body_error = |source: reqwest::Error| Error::Body {
             source: HttpError::new(source.without_url()),
         };
@@ -222,7 +236,9 @@ impl Response {
         }
         let mut body = Vec::new();
         while let Some(chunk) = self.inner.chunk().await.map_err(body_error)? {
-            let length = u64::try_from(body.len() + chunk.len()).unwrap_or(u64::MAX);
+            let received = body.len() + chunk.len();
+            crate::observation::record(|metrics| metrics.response_bytes = received);
+            let length = u64::try_from(received).unwrap_or(u64::MAX);
             if length > limit {
                 return Err(too_large(&self.inner));
             }

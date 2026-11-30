@@ -62,8 +62,10 @@ pub enum ExtensionError {
 impl ExtensionError {
     /// A [`Self::Runtime`] with both parts truncated to their caps.
     pub(crate) fn runtime(mut message: String, mut traceback: String) -> Self {
-        truncate(&mut message, MAX_MESSAGE_BYTES);
-        truncate(&mut traceback, MAX_TRACEBACK_BYTES);
+        if !crate::scratch::active() {
+            truncate(&mut message, MAX_MESSAGE_BYTES);
+            truncate(&mut traceback, MAX_TRACEBACK_BYTES);
+        }
         Self::Runtime { message, traceback }
     }
 }

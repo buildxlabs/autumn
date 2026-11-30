@@ -310,20 +310,25 @@ impl Definition {
         now: i64,
     ) -> Result<Vec<ProviderTorrent>, ExtensionError> {
         let outgoing = self.build(Context { request, settings })?;
-        let response = network
-            .client
-            .send(&network.hosts, outgoing)
-            .await
-            .map_err(|error| request_error(&error))?;
-        if !(200..300).contains(&response.status()) {
-            return Err(runtime(format!("response: HTTP {}", response.status())));
-        }
-        let base_url = Url::parse(response.final_url())
-            .map_err(|error| runtime(format!("response: bad final URL: {error}")))?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| request_error(&error))?;
+        crate::scratch::request();
+        let (base_url, body) = crate::scratch::observe_http(outgoing, async |outgoing| {
+            let response = network
+                .client
+                .send(&network.hosts, outgoing)
+                .await
+                .map_err(|error| request_error(&error))?;
+            if !(200..300).contains(&response.status()) {
+                return Err(runtime(format!("response: HTTP {}", response.status())));
+            }
+            let base_url = Url::parse(response.final_url())
+                .map_err(|error| runtime(format!("response: bad final URL: {error}")))?;
+            let body = response
+                .bytes()
+                .await
+                .map_err(|error| request_error(&error))?;
+            Ok((base_url, body))
+        })
+        .await?;
         let body = String::from_utf8_lossy(&body);
         let context = FilterContext {
             base_url: &base_url,
@@ -426,22 +431,43 @@ impl Definition {
 
     fn map_rows<'a>(
         &self,
-        rows: impl Iterator<Item = Row<'a>>,
+        mut rows: impl Iterator<Item = Row<'a>>,
         context: FilterContext<'_>,
     ) -> Vec<ProviderTorrent> {
-        rows.take(MAX_SCANNED_ROWS)
+        let results = rows
+            .by_ref()
+            .take(MAX_SCANNED_ROWS)
             .enumerate()
             .map(|(index, row)| {
                 let mut torrent = ProviderTorrent::default();
                 for (field, specs) in &self.fields {
-                    let value = specs.iter().find_map(|spec| spec.read(row, context));
+                    let mut failure = None;
+                    let value = specs.iter().find_map(|spec| {
+                        spec.read(row, context, |reason| {
+                            failure.get_or_insert(reason);
+                        })
+                    });
                     if let Some(value) = value {
                         set(&mut torrent, field, value, index + 1);
+                    } else if let Some(reason) = failure {
+                        crate::scratch::cleared(index + 1, field, || reason.to_owned());
                     }
                 }
                 torrent
             })
-            .collect()
+            .collect();
+        if crate::scratch::active() {
+            let dropped = rows.count();
+            if dropped > 0 {
+                crate::scratch::dropped_rows(
+                    MAX_SCANNED_ROWS + 1,
+                    format!(
+                        "declarative scan limit of {MAX_SCANNED_ROWS} rows exceeded ({dropped} dropped)"
+                    ),
+                );
+            }
+        }
+        results
     }
 }
 
@@ -468,6 +494,10 @@ fn set(torrent: &mut ProviderTorrent, field: &str, value: Raw, row: usize) {
         _ => false,
     };
     if !applied {
+        crate::scratch::cleared(row, field, || {
+            "wrong type; numbers need parse_int, parse_size or parse_date, booleans parse_bool"
+                .to_owned()
+        });
         tracing::debug!(
             target: "extension",
             "results[{row}].{field}: the value has the wrong type; numbers need parse_int, \

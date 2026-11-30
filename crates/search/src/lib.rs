@@ -42,3 +42,4 @@ pub use search::{
     SystemClock, Transport, query_url,
 };
 pub use util::trackers_from_magnet;
+pub use validation::validate_rows_with_issues;

@@ -17,7 +17,10 @@ use mlua::{Lua, LuaString, Table, Value};
 use net::{ExtensionHosts, GuardedClient, LanHostException, Method, Request};
 
 use super::{Builder, HostError, Kind};
-use crate::limits::{Kill, KillSwitch};
+use crate::{
+    limits::{Kill, KillSwitch},
+    scratch,
+};
 
 /// The most requests one call may make; the next one kills the call.
 pub(crate) const MAX_REQUESTS_PER_CALL: usize = 8;
@@ -57,7 +60,9 @@ impl Http {
 
     /// Resets the per-call request count.
     pub(crate) fn begin_call(&self) {
-        self.requests.store(0, Ordering::SeqCst);
+        if !scratch::active() {
+            self.requests.store(0, Ordering::SeqCst);
+        }
         *self.lock_blocked() = None;
     }
 
@@ -91,15 +96,21 @@ impl Http {
     /// One request. An outer `Err` is the request-limit kill, which the
     /// wrapper raises as is; an inner `Err` is a catchable host error.
     async fn fetch(&self, lua: &Lua, request: &Table) -> mlua::Result<Result<Table, HostError>> {
+        scratch::request();
         if self.requests.fetch_add(1, Ordering::SeqCst) >= MAX_REQUESTS_PER_CALL {
+            trace_rejection(lua, request, || Kill::Requests.message().to_owned());
             self.switch.kill(Kill::Requests);
             return Err(mlua::Error::runtime(Kill::Requests.message()));
         }
         let request = match parse_request(lua, request) {
             Ok(request) => request,
-            Err(error) => return Ok(Err(error)),
+            Err((error, reason)) => {
+                trace_rejection(lua, request, || reason.to_owned());
+                return Ok(Err(error));
+            }
         };
-        let outcome = self.send(lua, request).await;
+        let outcome =
+            scratch::observe_http(request, async |request| self.send(lua, request).await).await;
         if let Err(error) = &outcome
             && error.kind == Kind::Blocked
         {
@@ -145,45 +156,72 @@ impl Http {
 const NAME: &str = "autumn.http.fetch";
 
 /// Reads `{ url, method, headers, body, query }` into a guarded request.
-fn parse_request(lua: &Lua, table: &Table) -> Result<Request, HostError> {
-    let url: String =
-        field(lua, table, "url", "string")?.ok_or_else(|| HostError::invalid("url: missing"))?;
-    let method = match field::<String>(lua, table, "method", "string")?.as_deref() {
-        None => Method::Get,
-        Some(method) => match method.to_ascii_uppercase().as_str() {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            "PUT" => Method::Put,
-            "PATCH" => Method::Patch,
-            "DELETE" => Method::Delete,
-            _ => {
-                return Err(HostError::invalid(format!(
-                    "method: {method:?} is not GET, POST, PUT, PATCH or DELETE"
-                )));
-            }
-        },
-    };
-    url::Url::parse(&url).map_err(|error| HostError::invalid(format!("url: {error}")))?;
-    let url = match field::<Table>(lua, table, "query", "table")? {
-        // Errors name the field, `query.<key>`.
-        Some(query) => super::codec::build_url(&url, &query)?,
+fn parse_request(lua: &Lua, table: &Table) -> Result<Request, (HostError, &'static str)> {
+    let invalid_url = |error| (error, "invalid_argument: invalid URL");
+    let url: String = field(lua, table, "url", "string")
+        .map_err(invalid_url)?
+        .ok_or_else(|| invalid_url(HostError::invalid("url: missing")))?;
+    let method = parse_method(lua, table)
+        .map_err(|error| (error, "invalid_argument: invalid HTTP method"))?;
+    url::Url::parse(&url)
+        .map_err(|error| invalid_url(HostError::invalid(format!("url: {error}"))))?;
+    let invalid_query = |error| (error, "invalid query parameters");
+    let url = match field::<Table>(lua, table, "query", "table").map_err(invalid_query)? {
+        Some(query) => super::codec::build_url(&url, &query).map_err(invalid_query)?,
         None => url,
     };
     let mut request = Request::new(method, url);
-    if let Some(headers) = field::<Table>(lua, table, "headers", "table")? {
+    if let Some(headers) = field::<Table>(lua, table, "headers", "table")
+        .map_err(|error| (error, "invalid headers table"))?
+    {
+        let invalid_header = |error| (error, "invalid header name or value");
         for pair in headers.pairs::<String, String>() {
             let (name, value) = pair.map_err(|_| {
-                HostError::invalid("headers: expected string names and string values")
+                invalid_header(HostError::invalid(
+                    "headers: expected string names and string values",
+                ))
             })?;
-            request = request
-                .header(&name, &value)
-                .map_err(|error| HostError::invalid(format!("headers.{name}: {error}")))?;
+            request = request.header(&name, &value).map_err(|error| {
+                invalid_header(HostError::invalid(format!("headers.{name}: {error}")))
+            })?;
         }
     }
-    if let Some(body) = field::<LuaString>(lua, table, "body", "string")? {
+    if let Some(body) = field::<LuaString>(lua, table, "body", "string")
+        .map_err(|error| (error, "invalid request body"))?
+    {
         request = request.body(body.as_bytes().to_vec());
     }
     Ok(request)
+}
+
+fn parse_method(lua: &Lua, table: &Table) -> Result<Method, HostError> {
+    Ok(
+        match field::<String>(lua, table, "method", "string")?.as_deref() {
+            None => Method::Get,
+            Some(method) => match method.to_ascii_uppercase().as_str() {
+                "GET" => Method::Get,
+                "POST" => Method::Post,
+                "PUT" => Method::Put,
+                "PATCH" => Method::Patch,
+                "DELETE" => Method::Delete,
+                _ => {
+                    return Err(HostError::invalid(format!(
+                        "method: {method:?} is not GET, POST, PUT, PATCH or DELETE"
+                    )));
+                }
+            },
+        },
+    )
+}
+
+fn trace_rejection(lua: &Lua, request: &Table, reason: impl FnOnce() -> String) {
+    scratch::rejected_http(|| {
+        let method = parse_method(lua, request).ok();
+        let url = field::<String>(lua, request, "url", "string")
+            .ok()
+            .flatten();
+        (method, url, reason())
+    });
 }
 
 /// An optional field of type `T`, or `invalid_argument` naming it.

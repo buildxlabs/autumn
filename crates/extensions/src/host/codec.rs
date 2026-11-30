@@ -179,11 +179,8 @@ pub(crate) fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some((&byte, tail)) = rest.split_first() {
-        if byte == b'%'
-            && let [high, low, after @ ..] = tail
-            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
-        {
-            out.push(high << 4 | low);
+        if let Some((decoded, after)) = percent_prefix(rest) {
+            out.push(decoded);
             rest = after;
             continue;
         }
@@ -191,6 +188,14 @@ pub(crate) fn percent_decode(bytes: &[u8]) -> Vec<u8> {
         rest = tail;
     }
     out
+}
+
+/// Decodes one leading `%XX` escape and returns the remaining bytes.
+pub(crate) fn percent_prefix(bytes: &[u8]) -> Option<(u8, &[u8])> {
+    let [b'%', high, low, after @ ..] = bytes else {
+        return None;
+    };
+    Some((hex_digit(*high)? << 4 | hex_digit(*low)?, after))
 }
 
 fn to_hex(bytes: &[u8]) -> String {

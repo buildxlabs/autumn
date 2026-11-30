@@ -139,7 +139,10 @@ impl Filter {
     /// Applies the filter; `None` means the value is gone.
     pub(super) fn apply(&self, value: Raw, context: FilterContext<'_>) -> Option<Raw> {
         if let Raw::List(items) = value {
-            if self.is_typed() {
+            if matches!(
+                self,
+                Self::ParseSize | Self::ParseInt | Self::ParseDate | Self::ParseBool
+            ) {
                 return None;
             }
             let items = items
@@ -160,11 +163,25 @@ impl Filter {
         }
     }
 
-    fn is_typed(&self) -> bool {
-        matches!(
-            self,
-            Self::ParseSize | Self::ParseInt | Self::ParseDate | Self::ParseBool
-        )
+    /// Diagnostic for a filter that left the field without a usable value.
+    pub(super) fn failure(&self) -> &'static str {
+        match self {
+            Self::Trim => "trim produced empty text",
+            Self::Prepend(_) => "prepend produced empty text",
+            Self::Append(_) => "append produced empty text",
+            Self::Replace(..) => "replace produced empty text",
+            Self::RegexExtract(..) => "regex_extract found no usable match",
+            Self::RegexReplace(..) => "regex_replace produced empty text",
+            Self::Split(..) => "split found no usable part",
+            Self::UrlDecode => "urldecode produced empty text",
+            Self::ResolveUrl => "resolve_url could not resolve the URL",
+            Self::Map(_) => "map produced empty text",
+            Self::ParseSize => "parse_size could not parse a size",
+            Self::ParseInt => "parse_int could not parse an integer",
+            Self::ParseDate => "parse_date could not parse a date",
+            Self::ParseBool => "parse_bool could not parse a boolean",
+            Self::InfohashFromMagnet => "infohash_from_magnet found no usable infohash",
+        }
     }
 
     fn text(&self, text: String, context: FilterContext<'_>) -> Option<Raw> {
