@@ -118,7 +118,9 @@ impl HealthMonitor {
             return Ok(None);
         };
         let failure = ExtensionFailure::new(kind, error.to_string(), now);
-        tracing::warn!(extension = %id, ?kind, message = %failure.message, "extension call failed");
+        // The message can carry an extension-chosen hostname (#342). It is
+        // stored for the UI, never written to the log.
+        tracing::warn!(extension = %id, ?kind, "extension call failed");
         let tripped = self.strike(id, error, kind, &before);
         let auto_disabled = row.auto_disabled || tripped;
         if tripped {
