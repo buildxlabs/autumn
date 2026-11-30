@@ -520,45 +520,33 @@ fn row_action_button(
                 })
                 .into_any_element()
         }),
-        MarketplaceItemState::UpdateAvailable { .. } => {
-            let shell = shell.clone();
-            let id = item.id.clone();
-            Some(
-                Button::new(SharedString::from(format!(
-                    "marketplace-review-update-{idx}"
-                )))
-                .label("Review update")
-                .on_click(move |_, _, cx| {
-                    let _ = shell.update(cx, |shell, cx| {
-                        shell.navigate(
-                            Route::Extensions {
-                                tab: Some(ExtensionsTab::Installed),
-                                extension: id.as_deref().map(domain::ExtensionId::new),
-                            },
-                            cx,
-                        );
-                    });
-                })
-                .into_any_element(),
-            )
-        }
+        MarketplaceItemState::UpdateAvailable { .. } => item.id.as_ref().map(|entry_id| {
+            let store = store.clone();
+            let id = domain::ExtensionId::new(entry_id);
+            Button::new(SharedString::from(format!(
+                "marketplace-review-update-{idx}"
+            )))
+            .label("Review update")
+            .on_click(move |_, window, cx| {
+                super::update_review::open_review(window, cx, store.clone(), vec![id.clone()]);
+            })
+            .into_any_element()
+        }),
         MarketplaceItemState::OtherOrigin { .. } => item.id.as_ref().map(|entry_id| {
             let store = store.clone();
-            let shell = shell.clone();
             let repo = item.repository.clone();
             let id = entry_id.clone();
             let display = name.to_owned();
             Button::new(SharedString::from(format!("marketplace-replace-{idx}")))
                 .label("Replace…")
                 .on_click(move |_, window, cx| {
-                    install::open_from_entry(
+                    super::update_review::open_replace_from_entry(
                         window,
                         cx,
                         store.clone(),
-                        shell.clone(),
                         repo.clone(),
                         id.clone(),
-                        display.clone(),
+                        &display,
                     );
                 })
                 .into_any_element()
