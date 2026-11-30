@@ -2103,6 +2103,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn scratch_luau_rejects_the_whole_result_above_the_row_limit() {
+        let fixture = Fixture::start(&[]);
+        let run = |count| {
+            let script = format!(
+                r#"
+                return {{ search = function()
+                    print("returning rows")
+                    local row = {{ name = "release", infohash = "{FIXED_HASH}" }}
+                    local rows = table.create({count}, row)
+                    rows[1] = {{ name = row.name, infohash = row.infohash,
+                                 files = {{ "first.mkv", false, "last.mkv" }} }}
+                    return rows
+                end }}
+            "#
+            );
+            let input = crate::ScratchInput {
+                manifest: fixture
+                    .engine
+                    .validate_scratch(&manifest("scratch", &script))
+                    .unwrap(),
+                request: extensions::ProviderRequest::keyword("test"),
+                settings: crate::ScratchSettings::default(),
+            };
+            let (logs, _events) = flume::unbounded();
+            fixture
+                .runtime
+                .block_on(fixture.engine.run_scratch(input, logs))
+                .unwrap()
+        };
+
+        let accepted = run(200);
+        assert_eq!(accepted.raw_rows.len(), 200);
+        let rows = accepted.outcome.unwrap();
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows.first().unwrap().files, ["first.mkv", "last.mkv"]);
+        assert_eq!(accepted.issues.len(), 1);
+        let issue = accepted.issues.first().unwrap();
+        assert_eq!(issue.row, 1);
+        assert_eq!(issue.field.as_deref(), Some("files[2]"));
+        assert_eq!(issue.reason, "expected a string");
+
+        let rejected = run(201);
+        assert_eq!(
+            rejected.outcome.unwrap_err(),
+            extensions::ExtensionError::InvalidResult(
+                "results: exceeds the 200-row limit".to_owned()
+            )
+        );
+        assert_eq!(rejected.raw_rows, []);
+        assert_eq!(rejected.issues, []);
+        assert_eq!(rejected.logs.first().unwrap().message, "returning rows");
+    }
+
+    #[test]
     fn scratch_oom_reports_the_memory_limit() {
         let fixture = Fixture::start(&[]);
         let manifest = fixture

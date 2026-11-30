@@ -80,9 +80,11 @@ pub enum ScratchError {
 pub struct ScratchReport {
     /// Search-validated results or the provider's error kind.
     pub outcome: Result<Vec<Torrent>, ExtensionError>,
-    /// Decoded provider rows before search mapping.
+    /// Decoded provider rows before search mapping. Empty when the runtime
+    /// rejects the result array, including when Luau returns more than 200 rows.
     pub raw_rows: Vec<ProviderTorrent>,
-    /// Every row or field dropped by runtime decoding or search validation.
+    /// Diagnostics from runtime decoding and search validation. A Luau array
+    /// over the row cap fails before per-row diagnostics can be collected.
     pub issues: Vec<ResultIssue>,
     /// Wall time in milliseconds, including loading the provider and host waits.
     pub wall_ms: u128,
