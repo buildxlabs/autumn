@@ -42,6 +42,8 @@ pub struct InstalledExtension {
     pub auto_disabled: bool,
     /// The last recorded failure, as the health ticket stores it.
     pub last_error: Option<String>,
+    /// Previous version kept in the one-step rollback slot, if any.
+    pub rollback_version: Option<String>,
     /// When the package was installed.
     pub installed_at: SystemTime,
     /// When the row last changed.
@@ -76,6 +78,7 @@ struct Row {
     enabled: i64,
     auto_disabled: i64,
     last_error: Option<String>,
+    rollback_version: Option<String>,
     installed_at: i64,
     updated_at: i64,
 }
@@ -95,6 +98,7 @@ impl Row {
             enabled: self.enabled != 0,
             auto_disabled: self.auto_disabled != 0,
             last_error: self.last_error,
+            rollback_version: self.rollback_version,
             installed_at: time(self.installed_at, "extensions.installed_at")?,
             updated_at: time(self.updated_at, "extensions.updated_at")?,
         })
@@ -150,7 +154,8 @@ impl<'a> ExtensionRepo<'a> {
     pub async fn list(&self) -> Result<Vec<InstalledExtension>, DbError> {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, origin_url, version, type, runtime, manifest_json, payload,
-                    enabled, auto_disabled, last_error, installed_at, updated_at
+                    enabled, auto_disabled, last_error, rollback_version,
+                    installed_at, updated_at
              FROM extensions ORDER BY id",
         )
         .fetch_all(self.pool)
@@ -166,7 +171,8 @@ impl<'a> ExtensionRepo<'a> {
     pub async fn get(&self, id: &ExtensionId) -> Result<Option<InstalledExtension>, DbError> {
         let row: Option<Row> = sqlx::query_as(
             "SELECT id, origin_url, version, type, runtime, manifest_json, payload,
-                        enabled, auto_disabled, last_error, installed_at, updated_at
+                        enabled, auto_disabled, last_error, rollback_version,
+                        installed_at, updated_at
                  FROM extensions WHERE id = ?",
         )
         .bind(id.as_str())
