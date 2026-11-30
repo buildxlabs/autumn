@@ -12,7 +12,7 @@ use url::Url;
 use crate::{
     ExtensionError, ProviderTorrent, ResultIssue,
     error::{MAX_MESSAGE_BYTES, MAX_TRACEBACK_BYTES, truncate},
-    host::{MAX_REQUESTS_PER_CALL, percent_decode, percent_encode},
+    host::{MAX_REQUESTS_PER_CALL, percent_prefix},
     limits::Limits,
 };
 
@@ -133,58 +133,89 @@ impl ScratchRedactor {
             .into_iter()
             .filter(|secret| !secret.is_empty())
             .flat_map(|secret| {
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
-                let path_encoded = percent_encode(secret.as_bytes());
                 let host = secret.to_ascii_lowercase();
-                [secret, encoded, path_encoded, host]
+                [secret, host]
             })
             .collect();
-        variants.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        variants.sort_unstable();
         variants.dedup();
         Self(variants.into())
     }
 
     /// Replaces literal, percent-encoded and query-encoded test secrets.
     #[must_use]
-    pub fn redact(&self, mut text: String) -> String {
-        if !self.0.is_empty() && text.contains('%') {
-            // URL encodings can mix uppercase and lowercase hex digits.
-            let mut normalized = text.as_bytes().to_vec();
-            for index in 0..normalized.len().saturating_sub(2) {
-                if let Some([b'%', high, low]) = normalized.get_mut(index..index + 3)
-                    && high.is_ascii_hexdigit()
-                    && low.is_ascii_hexdigit()
-                {
-                    high.make_ascii_uppercase();
-                    low.make_ascii_uppercase();
-                }
-            }
-            if let Ok(normalized) = String::from_utf8(normalized)
-                && self.0.iter().any(|secret| normalized.contains(secret))
-            {
-                text = normalized;
-            }
+    pub fn redact(&self, text: String) -> String {
+        if self.0.is_empty() {
+            return text;
         }
+        let mut matches = Vec::new();
         for secret in self.0.iter() {
-            if text.contains(secret) {
-                text = text.replace(secret, "<redacted>");
+            matches.extend(
+                text.match_indices(secret)
+                    .map(|(start, found)| (start, start + found.len())),
+            );
+        }
+        if text.contains('%') {
+            self.encoded_matches(&text, b'+', &mut matches);
+        }
+        if text.contains('+') {
+            self.encoded_matches(&text, b' ', &mut matches);
+        }
+        if matches.is_empty() {
+            return text;
+        }
+
+        matches.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in matches {
+            if let Some(last) = merged.last_mut()
+                && start < last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
             }
         }
-        text
+        let mut redacted = String::new();
+        let mut cursor = 0;
+        for (start, end) in merged {
+            redacted.push_str(text.get(cursor..start).unwrap_or_default());
+            redacted.push_str("<redacted>");
+            cursor = end;
+        }
+        redacted.push_str(text.get(cursor..).unwrap_or_default());
+        redacted
     }
 
-    fn redact_path(&self, path: String) -> String {
-        if !self.0.is_empty() && path.contains('%') {
-            // Partial encodings can disguise a secret without changing the
-            // path seen by the server, for example `%6Bey` for `key`.
-            let decoded = percent_decode(path.as_bytes());
-            let decoded = String::from_utf8_lossy(&decoded);
-            if self.0.iter().any(|secret| decoded.contains(secret)) {
-                return self.redact(decoded.into_owned());
+    fn encoded_matches(&self, text: &str, plus: u8, matches: &mut Vec<(usize, usize)>) {
+        let mut remaining = text.as_bytes();
+        let mut decoded = Vec::new();
+        let mut escapes = Vec::new();
+        while let Some((&byte, tail)) = remaining.split_first() {
+            if let Some((byte, after)) = percent_prefix(remaining) {
+                decoded.push(byte);
+                escapes.push(decoded.len());
+                remaining = after;
+            } else {
+                decoded.push(if byte == b'+' { plus } else { byte });
+                remaining = tail;
             }
         }
-        self.redact(path)
+        // Each escape consumes two extra source bytes. Map only the
+        // matching spans back so unrelated URL escapes stay intact.
+        let source_offset = |offset| offset + 2 * escapes.partition_point(|&end| end <= offset);
+        let mut base = 0;
+        for chunk in decoded.utf8_chunks() {
+            for secret in self.0.iter() {
+                for (start, found) in chunk.valid().match_indices(secret) {
+                    matches.push((
+                        source_offset(base + start),
+                        source_offset(base + start + found.len()),
+                    ));
+                }
+            }
+            base += chunk.valid().len() + chunk.invalid().len();
+        }
     }
 }
 
@@ -411,7 +442,7 @@ impl Drop for PendingTrace {
             path: self
                 .recorder
                 .redactor
-                .redact_path(std::mem::take(&mut self.path)),
+                .redact(std::mem::take(&mut self.path)),
             status: metrics.status,
             error,
             duration_ms: self.started.elapsed().as_millis(),

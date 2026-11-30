@@ -16,7 +16,7 @@ mod time;
 
 use mlua::{FromLuaMulti, Function, IntoLua, Lua, MultiValue, Table, Value};
 
-pub(crate) use codec::{percent_decode, percent_encode};
+pub(crate) use codec::{percent_decode, percent_encode, percent_prefix};
 pub(crate) use http::{Http, MAX_REQUESTS_PER_CALL, Network, net_error};
 pub(crate) use log::CallLog;
 pub(crate) use settings::CallSettings;

@@ -365,7 +365,12 @@ impl ExtensionHost {
             // Releasing the VM drops any suspended host futures before the
             // recorder drains their partial traces.
             drop(actor);
-            finished(worker.finish(started, outcome));
+            let mut report = worker.finish(started, outcome);
+            // A final synchronous poll can finish after the caller drops.
+            if reply.is_closed() {
+                report.outcome = Err(ExtensionError::Cancelled);
+            }
+            finished(report);
             let _ = reply.send(());
         }));
         answer
@@ -655,6 +660,53 @@ mod tests {
 
     fn host(lua: &str) -> ExtensionHost {
         ExtensionHost::start_with(vec![source(lua)], &client(), TEST_LIMITS, install_hang)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scratch_cancellation_during_synchronous_finalization_wins() {
+        let finishing = Arc::new(tokio::sync::Notify::new());
+        let blocked = Arc::clone(&finishing);
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let (finished, report) = oneshot::channel();
+        let script = source(
+            r#"
+            return {search = function()
+                for _ = 1, 201 do print("line") end
+                return {}
+            end}
+        "#,
+        );
+        let run = tokio::spawn(ExtensionHost::run_scratch(
+            script,
+            client(),
+            SettingsSnapshot::default(),
+            ProviderRequest::keyword("fixture"),
+            move |line| {
+                // The overflow note is emitted after search has returned.
+                if line.message.ends_with("lines dropped") {
+                    blocked.notify_one();
+                    resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+            move |run| finished.send(run).unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), finishing.notified())
+            .await
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), report)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.outcome.unwrap_err(), ExtensionError::Cancelled);
+        assert_eq!(report.logs.len(), 201);
     }
 
     /// Calls `search` with `keyword`.

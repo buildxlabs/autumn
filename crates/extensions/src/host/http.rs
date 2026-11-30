@@ -104,8 +104,8 @@ impl Http {
         }
         let request = match parse_request(lua, request) {
             Ok(request) => request,
-            Err(error) => {
-                trace_rejection(lua, request, || error.message(NAME));
+            Err((error, reason)) => {
+                trace_rejection(lua, request, || reason.to_owned());
                 return Ok(Err(error));
             }
         };
@@ -156,28 +156,39 @@ impl Http {
 const NAME: &str = "autumn.http.fetch";
 
 /// Reads `{ url, method, headers, body, query }` into a guarded request.
-fn parse_request(lua: &Lua, table: &Table) -> Result<Request, HostError> {
-    let url: String =
-        field(lua, table, "url", "string")?.ok_or_else(|| HostError::invalid("url: missing"))?;
-    let method = parse_method(lua, table)?;
-    url::Url::parse(&url).map_err(|error| HostError::invalid(format!("url: {error}")))?;
-    let url = match field::<Table>(lua, table, "query", "table")? {
-        // Errors name the field, `query.<key>`.
-        Some(query) => super::codec::build_url(&url, &query)?,
+fn parse_request(lua: &Lua, table: &Table) -> Result<Request, (HostError, &'static str)> {
+    let invalid_url = |error| (error, "invalid_argument: invalid URL");
+    let url: String = field(lua, table, "url", "string")
+        .map_err(invalid_url)?
+        .ok_or_else(|| invalid_url(HostError::invalid("url: missing")))?;
+    let method = parse_method(lua, table)
+        .map_err(|error| (error, "invalid_argument: invalid HTTP method"))?;
+    url::Url::parse(&url)
+        .map_err(|error| invalid_url(HostError::invalid(format!("url: {error}"))))?;
+    let invalid_query = |error| (error, "invalid query parameters");
+    let url = match field::<Table>(lua, table, "query", "table").map_err(invalid_query)? {
+        Some(query) => super::codec::build_url(&url, &query).map_err(invalid_query)?,
         None => url,
     };
     let mut request = Request::new(method, url);
-    if let Some(headers) = field::<Table>(lua, table, "headers", "table")? {
+    if let Some(headers) = field::<Table>(lua, table, "headers", "table")
+        .map_err(|error| (error, "invalid headers table"))?
+    {
+        let invalid_header = |error| (error, "invalid header name or value");
         for pair in headers.pairs::<String, String>() {
             let (name, value) = pair.map_err(|_| {
-                HostError::invalid("headers: expected string names and string values")
+                invalid_header(HostError::invalid(
+                    "headers: expected string names and string values",
+                ))
             })?;
-            request = request
-                .header(&name, &value)
-                .map_err(|error| HostError::invalid(format!("headers.{name}: {error}")))?;
+            request = request.header(&name, &value).map_err(|error| {
+                invalid_header(HostError::invalid(format!("headers.{name}: {error}")))
+            })?;
         }
     }
-    if let Some(body) = field::<LuaString>(lua, table, "body", "string")? {
+    if let Some(body) = field::<LuaString>(lua, table, "body", "string")
+        .map_err(|error| (error, "invalid request body"))?
+    {
         request = request.body(body.as_bytes().to_vec());
     }
     Ok(request)
