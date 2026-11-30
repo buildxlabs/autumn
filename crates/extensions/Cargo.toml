@@ -10,7 +10,7 @@ publish                = false
 workspace = true
 
 [features]
-# Lets Repositories fetch http:// loopback fixtures in tests.
+# Lets tests use HTTP loopback repositories and shorten VM time limits.
 test-util = [  ]
 
 [dependencies]

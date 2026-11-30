@@ -17,6 +17,8 @@ pub mod network;
 mod phase2_exit;
 #[cfg(test)]
 mod phase3_exit;
+#[cfg(test)]
+mod phase4_exit;
 mod playback;
 mod settings_store;
 #[cfg(test)]

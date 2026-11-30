@@ -146,6 +146,25 @@ impl ExtensionHost {
         Self::spawn(sources, http, Limits::PHASE_4, |_| Ok(()), settings)
     }
 
+    /// Starts a host with shorter active CPU and wall-clock caps for fixtures.
+    /// Memory and HTTP request caps are the same as in production.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn start_with_test_time_limits(
+        sources: Vec<ProviderSource>,
+        http: &GuardedClient,
+        settings: &Arc<dyn SettingsSource>,
+        cpu: std::time::Duration,
+        wall: std::time::Duration,
+    ) -> Self {
+        let limits = Limits {
+            cpu,
+            wall,
+            ..Limits::PHASE_4
+        };
+        Self::spawn(sources, http, limits, |_| Ok(()), settings)
+    }
+
     /// [`Self::start`] under other caps and with extra globals, for tests.
     #[cfg(test)]
     pub(crate) fn start_with(
