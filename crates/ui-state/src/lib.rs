@@ -33,7 +33,8 @@ pub mod torrent_store;
 pub use ::search::Availability;
 pub use account::{AccountCommand, AccountStore};
 pub use badges::{BadgeTone, RailBadges};
-pub use engine::{ExtensionSummary, LibraryMediaInfo};
+pub use engine::LibraryMediaInfo;
+
 pub use entry_library::{
     EntryLibraryStore, EpisodeLayout, EpisodeRange, Gesture, LibraryEpisode, LibrarySection,
     aired_episodes, missing_episodes, missing_label,
@@ -42,7 +43,7 @@ pub use entry_store::{EntryDraft, EntryState, EntryStore};
 pub use entry_torrent::{
     EntryTorrentStore, IN_LIBRARY, TorrentEpisode, TorrentRowState, TorrentStage, WATCHED,
 };
-pub use extensions_store::ExtensionsStore;
+pub use extensions_store::{ExtensionSummary, ExtensionsStore};
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};
 pub use library_store::{LibraryStore, ScanOutcome, ScanState};

@@ -8,10 +8,89 @@
 use std::{collections::HashMap, sync::Arc};
 
 use domain::{AppEvent, ExtensionHealth, ExtensionId};
-use engine::{EngineServices, ExtensionSummary};
+use engine::EngineServices;
 use gpui_kit::{Context, Task};
 
 use crate::{BadgeTone, entry_store::call};
+
+/// Installed extension information used by the sidebar and Extensions screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExtensionSummary {
+    /// The manifest slug, unique among installed extensions.
+    pub id: ExtensionId,
+    /// The manifest's display name.
+    pub name: String,
+    /// The manifest's semantic version, as written.
+    pub version: String,
+    /// The manifest's `runtime`: `luau` or `declarative`.
+    pub runtime: String,
+    /// The user's toggle. A disabled extension keeps its row and settings but
+    /// gets no search calls.
+    pub enabled: bool,
+    /// Healthy, failing with its last error, or auto-disabled. Survives a
+    /// restart.
+    pub health: ExtensionHealth,
+    /// The traceback of the last script error, kept in memory until the next
+    /// success, Clear error or restart.
+    pub traceback: Option<String>,
+    /// A `required` setting has no value, so the extension gets no search
+    /// calls until the user fills it in (#307).
+    pub needs_configuration: bool,
+    /// The URL of the repository it was installed from, when the user has
+    /// since removed that repository (#310). It still runs, and skips update
+    /// checks until the URL is added again.
+    pub removed_origin: Option<String>,
+    /// Where it was installed from: a repository index URL or manifest URL.
+    pub origin_url: String,
+    /// Labels of `required` settings with no value (never values); the
+    /// `Needs configuration · …` message. Empty when fully configured.
+    pub missing_settings: Vec<String>,
+}
+
+impl ExtensionSummary {
+    /// An enabled, healthy, fully configured extension with no traceback and
+    /// an unspecified origin.
+    #[must_use]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        runtime: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            version: version.into(),
+            runtime: runtime.into(),
+            enabled: true,
+            health: ExtensionHealth::Healthy,
+            traceback: None,
+            needs_configuration: false,
+            removed_origin: None,
+            origin_url: String::new(),
+            missing_settings: Vec::new(),
+        }
+    }
+
+    fn from_engine(row: engine::ExtensionSummary) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            version: row.version,
+            runtime: row.runtime,
+            enabled: row.enabled,
+            health: row.health,
+            traceback: row.traceback,
+            needs_configuration: row.needs_configuration,
+            removed_origin: row.removed_origin,
+            origin_url: row.origin_url,
+            missing_settings: row.missing_settings,
+        }
+    }
+}
+
+type HealthUpdates = HashMap<ExtensionId, (ExtensionHealth, Option<String>)>;
 
 /// The installed extensions, their health and their pending update offers.
 pub struct ExtensionsStore {
@@ -22,6 +101,8 @@ pub struct ExtensionsStore {
     offers: HashMap<ExtensionId, String>,
     load: Option<Task<()>>,
     error: Option<String>,
+    /// Health events received since the current refresh started.
+    health_during_load: Option<HealthUpdates>,
 }
 
 impl std::fmt::Debug for ExtensionsStore {
@@ -54,6 +135,7 @@ impl ExtensionsStore {
             offers: HashMap::new(),
             load: None,
             error: None,
+            health_during_load: None,
         }
     }
 
@@ -97,10 +179,14 @@ impl ExtensionsStore {
         let mut count = 0_u32;
         let mut tone = BadgeTone::Accent;
         for summary in &self.installed {
+            // A user-disabled extension gets no calls and no updates, so it
+            // is never counted (#312/#313). An auto-disabled one is
+            // enabled in the engine but broken, so it still counts.
+            if !summary.enabled {
+                continue;
+            }
             let broken = !matches!(summary.health, ExtensionHealth::Healthy);
-            // A disabled extension gets no calls, so its missing setting
-            // does not need action yet.
-            let configure = summary.needs_configuration && summary.enabled;
+            let configure = summary.needs_configuration;
             if broken || configure || self.offers.contains_key(&summary.id) {
                 count = count.saturating_add(1);
             }
@@ -117,13 +203,25 @@ impl ExtensionsStore {
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
+        self.health_during_load = Some(HashMap::new());
         self.load = Some(cx.spawn(async move |store, cx| {
             let installed = call(cx, services.installed_extensions()).await;
             let offers = call(cx, services.extension_update_offers()).await;
             let _ = store.update(cx, |store, cx| {
+                let mut health = store.health_during_load.take().unwrap_or_default();
                 match installed.and_then(|installed| Ok((installed, offers?))) {
                     Ok((installed, offers)) => {
-                        store.installed = installed;
+                        store.installed = installed
+                            .into_iter()
+                            .map(|row| {
+                                let mut row = ExtensionSummary::from_engine(row);
+                                if let Some((latest, traceback)) = health.remove(&row.id) {
+                                    row.health = latest;
+                                    row.traceback = traceback;
+                                }
+                                row
+                            })
+                            .collect();
                         store.offers = offers.into_iter().collect();
                     }
                     Err(message) => store.error = Some(message),
@@ -138,16 +236,23 @@ impl ExtensionsStore {
     /// offers.
     pub fn apply(&mut self, event: &AppEvent, cx: &mut Context<'_, Self>) {
         match event {
-            AppEvent::ExtensionHealthChanged { id, health } => {
-                match self.installed.iter_mut().find(|summary| &summary.id == id) {
-                    Some(summary) => {
-                        if &summary.health != health {
-                            summary.health = health.clone();
-                            cx.notify();
-                        }
+            AppEvent::ExtensionHealthChanged {
+                id,
+                health,
+                traceback,
+            } => {
+                if let Some(summary) = self.installed.iter_mut().find(|row| &row.id == id) {
+                    if &summary.health != health || &summary.traceback != traceback {
+                        summary.health.clone_from(health);
+                        summary.traceback.clone_from(traceback);
+                        cx.notify();
                     }
-                    // Installed since the last load.
-                    None => self.refresh(cx),
+                } else {
+                    // The snapshot underway may predate this extension.
+                    self.refresh(cx);
+                }
+                if let Some(events) = &mut self.health_during_load {
+                    events.insert(id.clone(), (health.clone(), traceback.clone()));
                 }
             }
             AppEvent::ExtensionUpdatesChanged { .. } => self.refresh(cx),
@@ -161,10 +266,9 @@ mod tests {
     use std::{sync::Arc, time::SystemTime};
 
     use domain::{AppEvent, ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
-    use engine::ExtensionSummary;
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::ExtensionsStore;
+    use super::{ExtensionSummary, ExtensionsStore};
     use crate::{BadgeTone, bridge, test_support::ExtensionServices};
 
     /// Opens a store on `services` with the bridge running and waits for
@@ -231,9 +335,6 @@ mod tests {
         failing.health = ExtensionHealth::Failing(failure(FailureKind::WallTimeout));
         let mut auto_disabled = summary("auto-disabled");
         auto_disabled.health = ExtensionHealth::AutoDisabled(Some(failure(FailureKind::CpuLimit)));
-        let mut configure_disabled = summary("configure-disabled");
-        configure_disabled.needs_configuration = true;
-        configure_disabled.enabled = false;
         let mut both = summary("both");
         both.needs_configuration = true;
         both.health = ExtensionHealth::Failing(failure(FailureKind::RuntimeError));
@@ -280,12 +381,6 @@ mod tests {
                 "needs configuration",
             ),
             (
-                vec![configure_disabled],
-                vec![],
-                (0, BadgeTone::Accent),
-                "needs configuration but user-disabled",
-            ),
-            (
                 vec![failing.clone()],
                 vec![],
                 (1, BadgeTone::Danger),
@@ -321,6 +416,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn user_disabled_rows_are_excluded_from_the_badge() {
+        for (health, offer, missing) in [
+            (
+                ExtensionHealth::Failing(failure(FailureKind::WallTimeout)),
+                false,
+                false,
+            ),
+            (ExtensionHealth::Healthy, true, false),
+            (ExtensionHealth::Healthy, false, true),
+            (
+                ExtensionHealth::Failing(failure(FailureKind::WallTimeout)),
+                true,
+                true,
+            ),
+        ] {
+            let mut row = summary("off");
+            row.enabled = false;
+            row.health = health;
+            row.needs_configuration = missing;
+            let offers = if offer { &["off"][..] } else { &[][..] };
+            assert_eq!(badge(vec![row], offers), (0, BadgeTone::Accent));
+        }
+    }
+
     #[gpui_kit::test]
     fn a_health_event_updates_the_store_and_the_badge(cx: &mut TestAppContext) {
         let services = ExtensionServices::new(vec![summary("nyaa")]);
@@ -338,6 +458,7 @@ mod tests {
                     &AppEvent::ExtensionHealthChanged {
                         id: ExtensionId::new("nyaa"),
                         health: health.clone(),
+                        traceback: None,
                     },
                     cx,
                 );
@@ -382,5 +503,53 @@ mod tests {
         store.installed = vec![summary("nyaa")];
         assert!(store.extension(&ExtensionId::new("nyaa")).is_some());
         assert!(store.extension(&ExtensionId::new("gone")).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_health_event_mid_refresh_is_not_overwritten(cx: &mut gpui_kit::TestAppContext) {
+        let services = ExtensionServices::new(vec![summary("nyaa")]);
+        let (store, _runtime) = loaded(cx, &services);
+
+        let mut updated = summary("nyaa");
+        updated.version = "2.0.0".to_owned();
+        services.set_installed(vec![updated]);
+        let release = services.pause_next_installed();
+        cx.update(|cx| store.update(cx, ExtensionsStore::refresh));
+        cx.run_until_parked();
+        let health = ExtensionHealth::Failing(failure(FailureKind::WallTimeout));
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.apply(
+                    &AppEvent::ExtensionHealthChanged {
+                        id: ExtensionId::new("nyaa"),
+                        health: health.clone(),
+                        traceback: Some("boom".to_owned()),
+                    },
+                    cx,
+                );
+            });
+        });
+        release.send(()).expect("the refresh is waiting");
+        settle(cx, &store, |store| store.health_during_load.is_none());
+
+        let (h, tb, version) = store.read_with(cx, |store, _| {
+            let row = store.extension(&ExtensionId::new("nyaa"));
+            (
+                row.map(|r| r.health.clone()),
+                row.and_then(|r| r.traceback.clone()),
+                row.map(|r| r.version.clone()),
+            )
+        });
+        assert_eq!(
+            version.as_deref(),
+            Some("2.0.0"),
+            "the snapshot still lands"
+        );
+        assert_eq!(h, Some(health), "the newer health wins");
+        assert_eq!(
+            tb,
+            Some("boom".to_owned()),
+            "traceback refreshes with health"
+        );
     }
 }

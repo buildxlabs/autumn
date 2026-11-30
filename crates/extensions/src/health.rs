@@ -102,6 +102,7 @@ impl HealthMonitor {
         id: &ExtensionId,
         outcome: &Result<T, ExtensionError>,
         now: SystemTime,
+        query: Option<String>,
     ) -> Result<Option<HealthChange>, PackageError> {
         let Some(row) = self.db.extensions().get(id).await? else {
             return Ok(None);
@@ -117,7 +118,7 @@ impl HealthMonitor {
         let Some(kind) = failure_kind(error) else {
             return Ok(None);
         };
-        let failure = ExtensionFailure::new(kind, error.to_string(), now);
+        let failure = ExtensionFailure::new(kind, error.to_string(), now).with_query(query);
         // The message can carry an extension-chosen hostname (#342). It is
         // stored for the UI, never written to the log.
         tracing::warn!(extension = %id, ?kind, "extension call failed");
@@ -371,7 +372,7 @@ mod tests {
         for (second, kill) in (10..).zip(kills) {
             changes.push(
                 monitor
-                    .record(&id(), &fail(kill), at(second))
+                    .record(&id(), &fail(kill), at(second), None)
                     .await
                     .expect("recorded"),
             );
@@ -398,7 +399,7 @@ mod tests {
         assert!(runnable.is_empty(), "the lane set skips it: {runnable:?}");
 
         let again = monitor
-            .record(&id(), &fail(ExtensionError::CpuLimit), at(13))
+            .record(&id(), &fail(ExtensionError::CpuLimit), at(13), None)
             .await
             .expect("recorded");
         assert!(
@@ -418,7 +419,7 @@ mod tests {
             fail(ExtensionError::MemoryLimit),
         ]) {
             monitor
-                .record(&id(), &outcome, at(second))
+                .record(&id(), &outcome, at(second), None)
                 .await
                 .expect("recorded");
         }
@@ -441,7 +442,7 @@ mod tests {
         ];
         for (second, error) in (10..).zip(errors.into_iter().cycle().take(10)) {
             let change = monitor
-                .record(&id(), &fail(error), at(second))
+                .record(&id(), &fail(error), at(second), None)
                 .await
                 .expect("recorded");
             assert!(
@@ -459,7 +460,7 @@ mod tests {
     async fn a_cancelled_call_leaves_health_unchanged() {
         let (_dir, _db, monitor) = monitor().await;
         monitor
-            .record(&id(), &fail(ExtensionError::WallTimeout), at(10))
+            .record(&id(), &fail(ExtensionError::WallTimeout), at(10), None)
             .await
             .expect("recorded");
         let before = health(&monitor).await;
@@ -469,7 +470,7 @@ mod tests {
             ExtensionError::UnknownExtension(id()),
         ] {
             let change = monitor
-                .record(&id(), &fail(error), at(20))
+                .record(&id(), &fail(error), at(20), None)
                 .await
                 .expect("recorded");
             assert_eq!(change, None);
@@ -481,11 +482,11 @@ mod tests {
     async fn changes_are_reported_once() {
         let (_dir, _db, monitor) = monitor().await;
         let (id, success) = (id(), Ok::<(), ExtensionError>(()));
-        let ok = || monitor.record(&id, &success, at(5));
+        let ok = || monitor.record(&id, &success, at(5), None);
         assert_eq!(ok().await.expect("recorded"), None, "healthy stays healthy");
 
         let failed = monitor
-            .record(&id, &fail(ExtensionError::WallTimeout), at(10))
+            .record(&id, &fail(ExtensionError::WallTimeout), at(10), None)
             .await
             .expect("recorded");
         assert!(matches!(
@@ -508,7 +509,7 @@ mod tests {
         let (_dir, db, monitor) = monitor().await;
         let error = ExtensionError::runtime("broken".to_owned(), "my-ext:3".to_owned());
         monitor
-            .record(&id(), &fail(error), at(10))
+            .record(&id(), &fail(error), at(10), None)
             .await
             .expect("recorded");
         assert_eq!(monitor.traceback(&id()).as_deref(), Some("my-ext:3"));
@@ -530,7 +531,7 @@ mod tests {
         let (_dir, db, monitor) = monitor().await;
         for second in 10..13 {
             monitor
-                .record(&id(), &fail(ExtensionError::MemoryLimit), at(second))
+                .record(&id(), &fail(ExtensionError::MemoryLimit), at(second), None)
                 .await
                 .expect("recorded");
         }
@@ -553,7 +554,7 @@ mod tests {
         );
         for second in 40..42 {
             monitor
-                .record(&id(), &fail(ExtensionError::CpuLimit), at(second))
+                .record(&id(), &fail(ExtensionError::CpuLimit), at(second), None)
                 .await
                 .expect("recorded");
         }

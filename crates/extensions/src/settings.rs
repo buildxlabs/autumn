@@ -107,6 +107,16 @@ pub struct SettingsView {
     pub needs_configuration: bool,
 }
 
+impl SettingsView {
+    /// The display labels of required fields that have neither a value nor a default.
+    pub fn missing_required_labels(&self) -> impl Iterator<Item = &str> {
+        self.fields
+            .iter()
+            .filter(|(field, state)| unset(field, state))
+            .map(|(field, _)| field.label.as_str())
+    }
+}
+
 /// Why reading or saving settings failed. Each message names the setting or
 /// the cause.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -14,8 +14,8 @@ use std::{
 use db::{Continuity, LocalFile, ResumePoint, ScanSummary};
 use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
 use engine::{
-    BoxFuture, EngineError, EngineServices, ExtensionSummary, LibraryMediaInfo, ListedEntry,
-    PlayRequest,
+    BoxFuture, EngineError, EngineServices, ExtensionSummary as EngineExtensionSummary,
+    LibraryMediaInfo, ListedEntry, PlayRequest,
 };
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
 
@@ -887,22 +887,34 @@ impl EngineServices for EntryLibraryServices {
 /// state, so a test can change it after the store is built.
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionServices {
-    installed: Arc<Mutex<Vec<ExtensionSummary>>>,
+    installed: Arc<Mutex<Vec<crate::ExtensionSummary>>>,
+    installed_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
 }
 
 impl ExtensionServices {
     /// Serves `installed` with no update offers.
     #[must_use]
-    pub fn new(installed: Vec<ExtensionSummary>) -> Self {
+    pub fn new(installed: Vec<crate::ExtensionSummary>) -> Self {
         Self {
             installed: Arc::new(Mutex::new(installed)),
+            installed_gate: Arc::default(),
             offers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
+    #[cfg(test)]
+    /// Holds the next installed snapshot until the sender releases it.
+    pub(crate) fn pause_next_installed(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.installed_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
+    }
+
     /// Replaces the installed list the next load serves.
-    pub fn set_installed(&self, installed: Vec<ExtensionSummary>) {
+    pub fn set_installed(&self, installed: Vec<crate::ExtensionSummary>) {
         if let Ok(mut slot) = self.installed.lock() {
             *slot = installed;
         }
@@ -960,12 +972,36 @@ impl EngineServices for ExtensionServices {
         Box::pin(std::future::pending())
     }
 
-    fn installed_extensions(&self) -> BoxFuture<Result<Vec<ExtensionSummary>, EngineError>> {
+    fn installed_extensions(&self) -> BoxFuture<Result<Vec<EngineExtensionSummary>, EngineError>> {
         let installed = self
             .installed
             .lock()
             .map_or_else(|_| Vec::new(), |installed| installed.clone());
-        Box::pin(async move { Ok(installed) })
+        let gate = self
+            .installed_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            Ok(installed
+                .into_iter()
+                .map(|row| {
+                    let mut summary =
+                        EngineExtensionSummary::new(row.id, row.name, row.version, row.runtime);
+                    summary.enabled = row.enabled;
+                    summary.health = row.health;
+                    summary.traceback = row.traceback;
+                    summary.needs_configuration = row.needs_configuration;
+                    summary.removed_origin = row.removed_origin;
+                    summary.origin_url = row.origin_url;
+                    summary.missing_settings = row.missing_settings;
+                    summary
+                })
+                .collect())
+        })
     }
 
     fn extension_update_offers(

@@ -1127,7 +1127,14 @@ impl AppShell {
     }
 
     /// Opens `route`, saving the current route's scroll offset.
-    pub(crate) fn navigate(&mut self, route: Route, cx: &mut Context<'_, Self>) {
+    pub(crate) fn navigate(&mut self, mut route: Route, cx: &mut Context<'_, Self>) {
+        if let Route::Extensions { extension, .. } = &mut route
+            && extension
+                .as_ref()
+                .is_some_and(|id| self.extensions.read(cx).extension(id).is_none())
+        {
+            *extension = None;
+        }
         let offset = self.leaving_scroll(cx);
         let restore = self.router.push(route, offset);
         self.show(restore, cx);
@@ -3708,6 +3715,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn an_unknown_extension_uses_the_plain_tabs_history_and_scroll(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let initial = shell.route(cx);
+        let tab = Some(ui_state::ExtensionsTab::Repositories);
+        let plain = Route::Extensions {
+            tab,
+            extension: None,
+        };
+        let gone = Route::Extensions {
+            tab,
+            extension: Some(domain::ExtensionId::new("gone")),
+        };
+        shell.view.update(cx, |shell, cx| {
+            let saved = point(px(0.), px(-80.));
+            shell.router.push(plain.clone(), Point::default());
+            shell.router.back(saved);
+
+            shell.navigate(gone, cx);
+            assert_eq!(shell.route(), plain);
+            assert_eq!(
+                shell.scroll.offset(),
+                saved,
+                "uses the plain tab's saved offset"
+            );
+        });
+        shell.mouse(cx, NavigationDirection::Back);
+        assert_eq!(shell.route(cx), initial);
+        assert!(
+            !shell
+                .view
+                .read_with(cx, |shell, _| shell.router.can_go_back())
+        );
+    }
+
+    #[gpui_kit::test]
     fn the_extensions_badge_follows_the_store(cx: &mut TestAppContext) {
         use domain::{AppEvent, ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
         use ui_state::{ExtensionSummary, ExtensionsStore, test_support::ExtensionServices};
@@ -3755,6 +3797,7 @@ mod tests {
                     &AppEvent::ExtensionHealthChanged {
                         id,
                         health: ExtensionHealth::Healthy,
+                        traceback: None,
                     },
                     cx,
                 );
