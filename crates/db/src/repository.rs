@@ -26,8 +26,10 @@ pub struct RepositoryRow {
     pub hidden: bool,
     /// The last index body that parsed.
     pub index_json: Option<String>,
-    /// When the last refresh was attempted.
+    /// When the cached index was last successfully refreshed, if known.
     pub refreshed_at: Option<SystemTime>,
+    /// When the last refresh was attempted, whether it succeeded or failed.
+    pub last_attempted_at: Option<SystemTime>,
     /// Why the last refresh failed, if it did.
     pub last_error: Option<String>,
     /// When the user added it.
@@ -41,6 +43,7 @@ struct Row {
     hidden: i64,
     index_json: Option<String>,
     refreshed_at: Option<i64>,
+    last_attempted_at: Option<i64>,
     last_error: Option<String>,
     added_at: i64,
 }
@@ -55,6 +58,10 @@ impl Row {
             refreshed_at: self
                 .refreshed_at
                 .map(|at| time(at, "repositories.refreshed_at"))
+                .transpose()?,
+            last_attempted_at: self
+                .last_attempted_at
+                .map(|at| time(at, "repositories.last_attempted_at"))
                 .transpose()?,
             last_error: self.last_error,
             added_at: time(self.added_at, "repositories.added_at")?,
@@ -97,7 +104,7 @@ impl<'a> RepositoryRepo<'a> {
     /// when a stored time is negative.
     pub async fn list(&self) -> Result<Vec<RepositoryRow>, DbError> {
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT url, name, hidden, index_json, refreshed_at, last_error, added_at
+            "SELECT url, name, hidden, index_json, refreshed_at, last_attempted_at, last_error, added_at
                  FROM repositories ORDER BY url",
         )
         .fetch_all(self.pool)
@@ -112,7 +119,7 @@ impl<'a> RepositoryRepo<'a> {
     /// As [`Self::list`].
     pub async fn get(&self, url: &str) -> Result<Option<RepositoryRow>, DbError> {
         let row: Option<Row> = sqlx::query_as(
-            "SELECT url, name, hidden, index_json, refreshed_at, last_error, added_at
+            "SELECT url, name, hidden, index_json, refreshed_at, last_attempted_at, last_error, added_at
                  FROM repositories WHERE url = ?",
         )
         .bind(url)
@@ -165,8 +172,9 @@ impl<'a> RepositoryRepo<'a> {
         now: SystemTime,
     ) -> Result<(), DbError> {
         sqlx::query(
-            "UPDATE repositories SET name = ?, index_json = ?, refreshed_at = ?, last_error = NULL
-             WHERE url = ?",
+            "UPDATE repositories SET name = ?, index_json = ?, refreshed_at = ?3,
+             last_attempted_at = ?3, last_error = NULL
+             WHERE url = ?4",
         )
         .bind(name)
         .bind(index_json)
@@ -188,7 +196,7 @@ impl<'a> RepositoryRepo<'a> {
         error: &str,
         now: SystemTime,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE repositories SET last_error = ?, refreshed_at = ? WHERE url = ?")
+        sqlx::query("UPDATE repositories SET last_error = ?, last_attempted_at = ? WHERE url = ?")
             .bind(error)
             .bind(seconds(now))
             .bind(url)
@@ -301,7 +309,8 @@ mod tests {
         assert_eq!(row.name.as_deref(), Some("Example"));
         assert_eq!(row.index_json.as_deref(), Some("{}"), "kept on failure");
         assert_eq!(row.last_error.as_deref(), Some("timed out"));
-        assert_eq!(row.refreshed_at, Some(at(20)));
+        assert_eq!(row.refreshed_at, Some(at(10)));
+        assert_eq!(row.last_attempted_at, Some(at(20)));
         assert_eq!(row.added_at, at(1));
 
         assert!(repo.set_hidden(URL, Visibility::Hidden).await.unwrap());

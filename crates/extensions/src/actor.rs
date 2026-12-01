@@ -380,7 +380,8 @@ impl ExtensionHost {
 
     /// Loads `source`'s chunk once under the Phase 4 limits, without calling
     /// `search`, so an install can refuse a provider that doesn't load
-    /// (#310). Top-level `autumn.settings.get` reads `settings`' defaults.
+    /// (#310). During this preview HTTP requests are blocked locally.
+    /// Top-level `autumn.settings.get` reads `settings`' defaults.
     /// A declarative source is compiled instead, so a bad definition is
     /// refused the same way.
     ///
@@ -398,7 +399,7 @@ impl ExtensionHost {
         let mut actor = Actor {
             network: Network {
                 client: http.clone(),
-                hosts: ExtensionHosts::new(source.id.as_str(), source.hosts),
+                hosts: ExtensionHosts::new(source.id.as_str(), Vec::new()),
             },
             id: source.id,
             source: source.source,
