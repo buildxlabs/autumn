@@ -209,6 +209,12 @@ impl ExtensionsStore {
         }
     }
 
+    /// The engine services behind this store, when any.
+    #[must_use]
+    pub fn services_handle(&self) -> Option<Arc<dyn EngineServices>> {
+        self.services.as_ref().map(Arc::clone)
+    }
+
     /// A store with no engine behind it, used until the composition root
     /// supplies one. It lists nothing and ignores refreshes.
     #[must_use]

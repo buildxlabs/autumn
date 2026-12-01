@@ -490,6 +490,15 @@ pub trait EngineServices: Send + Sync + 'static {
         extensions::AUTUMN_D_LUAU
     }
 
+    /// An installed package re-emitted as inline manifest JSON (a scratch
+    /// copy source for the Playground, #318). `None` when not installed.
+    fn extension_package_json(
+        &self,
+        _id: ExtensionId,
+    ) -> BoxFuture<Result<Option<String>, EngineError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Every installed extension, enabled or not, by id, with its health
     /// (#304, #306). The default is empty for fakes.
     fn installed_extensions(&self) -> BoxFuture<Result<Vec<ExtensionSummary>, EngineError>> {
@@ -1224,6 +1233,20 @@ impl Engine {
 }
 
 impl EngineServices for Engine {
+    fn extension_package_json(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<String>, EngineError>> {
+        let db = self.db.clone();
+        Box::pin(async move {
+            let row = db.extensions().get(&id).await?;
+            Ok(row.and_then(|row| {
+                extensions::Manifest::from_stored(&row.package.manifest_json, &row.package.payload)
+                    .ok()
+                    .map(|manifest| manifest.inline_json())
+            }))
+        })
+    }
     fn detail(&self, anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
         let catalog = self.catalog.clone();
         Box::pin(async move { catalog.media(anilist_id).await.map_err(EngineError::from) })

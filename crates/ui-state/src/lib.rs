@@ -12,6 +12,10 @@ pub mod entry_store;
 pub mod entry_torrent;
 pub mod events;
 pub mod extensions_store;
+pub mod playground_store;
+pub use playground_store::{
+    PlaygroundReport, PlaygroundStore, SCRATCH_TEMPLATE, ScratchSettingView, ScratchValueView,
+};
 pub mod fetch_status;
 pub mod home_store;
 mod incoming_store;

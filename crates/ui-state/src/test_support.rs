@@ -1243,6 +1243,15 @@ impl EngineServices for ExtensionServices {
         Box::pin(async { Ok(()) })
     }
 
+    fn extension_package_json(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<String>, EngineError>> {
+        let settings = self.settings.lock().ok().and_then(|s| s.get(&id).cloned());
+        let _ = settings;
+        Box::pin(async move { Ok(Some(crate::playground_store::SCRATCH_TEMPLATE.to_owned())) })
+    }
+
     fn extension_settings(
         &self,
         id: ExtensionId,

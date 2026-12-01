@@ -7,6 +7,7 @@
 //! tickets land.
 
 pub(crate) mod detail;
+pub(crate) mod playground;
 
 use std::{
     collections::HashSet,

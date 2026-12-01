@@ -274,6 +274,8 @@ pub struct AppShell {
     badges: Entity<RailBadges>,
     /// The Torrent List's rows, mirrored from 4 Hz engine snapshots.
     torrent_store: Entity<TorrentStore>,
+    /// The Playground tab's scratch store (#318).
+    playground: Entity<ui_state::PlaygroundStore>,
     /// The installed extensions behind the Extensions screen and its badge
     /// (#312).
     extensions: Entity<ExtensionsStore>,
@@ -663,6 +665,7 @@ impl AppShell {
             badges,
             torrent_store: cx.new(|_| TorrentStore::inert()),
             extensions: cx.new(|_| ExtensionsStore::inert()),
+            playground: cx.new(|_| ui_state::PlaygroundStore::inert()),
             extension_details: HashSet::new(),
             incoming: cx.new(|_| ui_state::IncomingStore::inert()),
             incoming_task: None,
@@ -903,6 +906,10 @@ impl AppShell {
         };
         sync(&self.badges, &store, cx);
         crate::extensions::subscribe_toasts(&self.shell_handle, &store, cx);
+        // The Playground store shares the same engine services.
+        if let Some(services) = store.read(cx).services_handle() {
+            self.playground = cx.new(|_| ui_state::PlaygroundStore::new(services));
+        }
         cx.observe(&store, move |shell, store, cx| {
             sync(&shell.badges, &store, cx);
             let installed = store.read(cx);
@@ -1479,11 +1486,17 @@ impl AppShell {
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
             }
-            Route::Extensions { extension, .. } => {
+            Route::Extensions { tab, extension } => {
                 self.extensions.update(cx, ExtensionsStore::refresh);
                 if let Some(id) = extension {
                     self.extensions
                         .update(cx, |store, cx| store.load_settings(&id, cx));
+                    // Open in Playground loads a copy of the installed package (#318).
+                    if matches!(tab, Some(ui_state::ExtensionsTab::Playground)) {
+                        let id2 = id.clone();
+                        self.playground
+                            .update(cx, |store, cx| store.load_installed(&id2, cx));
+                    }
                 }
             }
             _ => {}
@@ -2002,7 +2015,7 @@ impl AppShell {
         clippy::too_many_lines,
         reason = "one renderer lists every route's view and its fallback"
     )]
-    fn render_route(&self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_route(&self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let route = self.route();
         let route_view = div()
@@ -2120,17 +2133,31 @@ impl AppShell {
                     ))
                     .into_any_element(),
             },
-            Route::Extensions { tab, .. } => route_view
-                .overflow_y_scroll()
-                .track_scroll(self.scroll.handle())
-                .child(crate::extensions::render(
-                    &self.extensions,
-                    &self.extension_details,
-                    *tab,
-                    &self.shell_handle,
-                    cx,
-                ))
-                .into_any_element(),
+            Route::Extensions { tab, .. } => {
+                let body = if matches!(tab, Some(ui_state::ExtensionsTab::Playground)) {
+                    crate::extensions::playground::render(
+                        &self.playground,
+                        &self.shell_handle,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    crate::extensions::render(
+                        &self.extensions,
+                        &self.extension_details,
+                        *tab,
+                        &self.shell_handle,
+                        cx,
+                    )
+                    .into_any_element()
+                };
+                route_view
+                    .overflow_y_scroll()
+                    .track_scroll(self.scroll.handle())
+                    .child(body)
+                    .into_any_element()
+            }
             route @ Route::Sync => route_view
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
