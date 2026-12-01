@@ -17,6 +17,7 @@ use extensions::{
     EntryProblem, EntryState, InstallOutcome, InstallSource, InstallSummary, MarketplaceEntry,
     RepositorySummary, SettingField, SettingKind,
 };
+use futures::channel::oneshot;
 use gpui_kit::{App, Context, EventEmitter, Task};
 
 use crate::{BadgeTone, entry_store::call};
@@ -155,9 +156,11 @@ pub struct ExtensionsStore {
     marketplace: Vec<MarketplaceItem>,
     marketplace_loading: bool,
     marketplace_error: Option<String>,
-    marketplace_load: Option<Task<()>>,
+    marketplace_requested: bool,
+    marketplace_refresh: Option<Task<()>>,
     load: Option<Task<()>>,
     commands: HashMap<ExtensionId, Task<()>>,
+    confirmed: HashMap<ExtensionId, Task<()>>,
     repo_commands: HashMap<String, Task<()>>,
     error: Option<String>,
     /// Health events received since the current refresh started.
@@ -183,7 +186,7 @@ pub struct RepositoryInfo {
     pub name: Option<String>,
     /// Whether its entries are hidden from the Marketplace and update checks.
     pub hidden: bool,
-    /// When it was last refreshed.
+    /// When the cached index was last successfully refreshed, if known.
     pub refreshed_at: Option<SystemTime>,
     /// Why the last refresh failed; cached entries are then stale.
     pub error: Option<String>,
@@ -298,8 +301,6 @@ pub struct MarketplaceItem {
     pub description: Option<String>,
     /// The entry's `runtime`, when readable.
     pub runtime: Option<String>,
-    /// The entry's `icon` URL, when readable.
-    pub icon: Option<String>,
     /// Whether it can be installed, updated, replaced or is unavailable.
     pub state: MarketplaceItemState,
     /// Why the repository's last refresh failed, when cached listings are stale.
@@ -324,7 +325,6 @@ impl MarketplaceItem {
             author: None,
             description: None,
             runtime: None,
-            icon: None,
             state,
             stale: None,
         }
@@ -399,7 +399,6 @@ impl MarketplaceItem {
             author: entry.author,
             description: entry.description,
             runtime: entry.runtime,
-            icon: entry.icon,
             state,
             stale: entry.stale,
         }
@@ -679,9 +678,11 @@ impl ExtensionsStore {
             marketplace: Vec::new(),
             marketplace_loading: false,
             marketplace_error: None,
-            marketplace_load: None,
+            marketplace_requested: false,
+            marketplace_refresh: None,
             load: None,
             commands: HashMap::new(),
+            confirmed: HashMap::new(),
             repo_commands: HashMap::new(),
             error: None,
             health_during_load: None,
@@ -798,14 +799,22 @@ impl ExtensionsStore {
         (count, tone)
     }
 
-    /// Loads the installed list and the update offers. A newer load cancels
-    /// an older one.
+    /// Reloads extension and repository state. A newer snapshot supersedes an older one.
     pub fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
+        let load_marketplace = self.marketplace_requested;
+        self.marketplace_loading = load_marketplace;
         self.health_during_load = Some(HashMap::new());
+        cx.notify();
+
         self.load = Some(cx.spawn(async move |store, cx| {
+            let marketplace = if load_marketplace {
+                Some(call(cx, services.marketplace()).await)
+            } else {
+                None
+            };
             let installed = call(cx, services.installed_extensions()).await;
             let offers = call(cx, services.extension_update_offers()).await;
             let repositories = call(cx, services.repositories()).await;
@@ -835,6 +844,19 @@ impl ExtensionsStore {
                         .map(RepositoryInfo::from_engine)
                         .collect();
                 }
+                if let Some(items) = marketplace {
+                    store.marketplace_loading = false;
+                    match items {
+                        Ok(items) => {
+                            store.marketplace = items
+                                .into_iter()
+                                .map(MarketplaceItem::from_engine)
+                                .collect();
+                            store.marketplace_error = None;
+                        }
+                        Err(message) => store.marketplace_error = Some(message),
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -849,7 +871,7 @@ impl ExtensionsStore {
     /// Whether a Marketplace load or refresh is currently running.
     #[must_use]
     pub fn marketplace_loading(&self) -> bool {
-        self.marketplace_loading
+        self.marketplace_refresh.is_some() || self.marketplace_loading
     }
 
     /// The error from the last Marketplace load, if any.
@@ -860,56 +882,35 @@ impl ExtensionsStore {
 
     /// Loads Marketplace entries from shown repositories using the 15-minute cache.
     pub fn load_marketplace(&mut self, cx: &mut Context<'_, Self>) {
-        self.fetch_marketplace(false, cx);
+        self.marketplace_requested = true;
+        self.refresh(cx);
     }
 
     /// Refreshes every shown repository index now and reloads Marketplace entries.
     pub fn refresh_marketplace(&mut self, cx: &mut Context<'_, Self>) {
-        self.fetch_marketplace(true, cx);
-    }
-
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "internal helper shared by load_marketplace and refresh_marketplace"
-    )]
-    fn fetch_marketplace(&mut self, force_refresh: bool, cx: &mut Context<'_, Self>) {
+        if self.marketplace_refresh.is_some() {
+            return;
+        }
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
-        self.marketplace_loading = true;
-        self.marketplace_error = None;
-        cx.notify();
-        self.marketplace_load = Some(cx.spawn(async move |store, cx| {
-            if force_refresh && let Ok(repos) = call(cx, services.repositories()).await {
-                for repo in repos.into_iter().filter(|repo| !repo.hidden) {
-                    let _ = call(cx, services.refresh_repository(repo.url)).await;
+        self.marketplace_requested = true;
+        self.marketplace_refresh = Some(cx.spawn(async move |store, cx| {
+            let result = call(cx, services.repositories()).await;
+            if let Ok(repositories) = &result {
+                for repo in repositories.iter().filter(|repo| !repo.hidden) {
+                    let _ = call(cx, services.refresh_repository(repo.url.clone())).await;
                 }
             }
-            let items = call(cx, services.marketplace()).await;
-            let repositories = call(cx, services.repositories()).await;
             let _ = store.update(cx, |store, cx| {
-                store.marketplace_loading = false;
-                match items {
-                    Ok(items) => {
-                        store.marketplace = items
-                            .into_iter()
-                            .map(MarketplaceItem::from_engine)
-                            .collect();
-                        store.marketplace_error = None;
-                    }
-                    Err(message) => {
-                        store.marketplace_error = Some(message);
-                    }
+                store.marketplace_refresh = None;
+                if let Err(message) = result {
+                    store.error = Some(message);
                 }
-                if let Ok(repositories) = repositories {
-                    store.repositories = repositories
-                        .into_iter()
-                        .map(RepositoryInfo::from_engine)
-                        .collect();
-                }
-                cx.notify();
+                store.refresh(cx);
             });
         }));
+        cx.notify();
     }
 
     /// Adds an HTTPS repository URL, fetches its index and reloads the
@@ -927,7 +928,6 @@ impl ExtensionsStore {
             let info = RepositoryInfo::from_engine(repo);
             let _ = store.update(cx, |store, cx| {
                 store.load_marketplace(cx);
-                store.refresh(cx);
             });
             Ok(info)
         })
@@ -939,12 +939,21 @@ impl ExtensionsStore {
     }
 
     /// Shows or hides a repository's listings in the Marketplace.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the Shown switch supplies its boolean value"
+    )]
     pub fn set_repository_visibility(
         &mut self,
         url: &str,
-        visibility: db::Visibility,
+        shown: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        let visibility = if shown {
+            db::Visibility::Shown
+        } else {
+            db::Visibility::Hidden
+        };
         self.run_repo_command(url, cx, move |services, url| {
             services.set_repository_visibility(url, visibility)
         });
@@ -1007,53 +1016,79 @@ impl ExtensionsStore {
         })
     }
 
-    /// Installs a confirmed package, reloads the store's installed list and
-    /// Marketplace state, and returns `(id, needs_configuration)`.
+    /// Starts a confirmed install and returns its result to the dialog.
+    /// The store owns the write, so closing the dialog leaves it running.
     pub fn install_package(
         &mut self,
         package: PreparedPackage,
         cx: &mut Context<'_, Self>,
     ) -> Task<Result<(ExtensionId, bool), String>> {
-        let Some(services) = self.services.as_ref().map(Arc::clone) else {
-            return Task::ready(Err("extension install service is unavailable".to_owned()));
-        };
         let id = package.preview.id.clone();
         let fallback_needs_config = package.preview.needs_configuration;
-        cx.spawn(async move |store, cx| {
-            call(cx, services.install_extension(package.inner)).await?;
-            let installed = call(cx, services.installed_extensions()).await;
-            let offers = call(cx, services.extension_update_offers()).await;
-            let repositories = call(cx, services.repositories()).await;
-            let marketplace = call(cx, services.marketplace()).await;
-            let mut needs_configuration = fallback_needs_config;
-            let _ = store.update(cx, |store, cx| {
-                if let Ok(installed) = installed {
-                    store.installed = installed
-                        .into_iter()
-                        .map(ExtensionSummary::from_engine)
-                        .collect();
-                    if let Some(row) = store.extension(&id) {
-                        needs_configuration = row.needs_configuration;
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension service is unavailable".to_owned()));
+        };
+        if self.confirmed.contains_key(&id) || self.commands.contains_key(&id) {
+            return Task::ready(Err(
+                "An action for this extension is already running.".to_owned()
+            ));
+        }
+        self.error = None;
+        let (result_tx, result_rx) = oneshot::channel();
+        let target = id.clone();
+        let map_id = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result: Result<(ExtensionId, bool), String> = async {
+                call(cx, services.install_extension(package.inner)).await?;
+                let installed = call(cx, services.installed_extensions()).await;
+                let offers = call(cx, services.extension_update_offers()).await;
+                let repositories = call(cx, services.repositories()).await;
+                let marketplace = call(cx, services.marketplace()).await;
+                let needs_configuration = installed
+                    .as_ref()
+                    .ok()
+                    .and_then(|rows| rows.iter().find(|row| row.id == id))
+                    .map_or(fallback_needs_config, |row| row.needs_configuration);
+                let _ = store.update(cx, |store, cx| {
+                    if let Ok(rows) = installed {
+                        store.installed = rows
+                            .into_iter()
+                            .map(ExtensionSummary::from_engine)
+                            .collect();
                     }
+                    if let Ok(rows) = offers {
+                        store.offers = rows.into_iter().collect();
+                    }
+                    if let Ok(rows) = repositories {
+                        store.repositories =
+                            rows.into_iter().map(RepositoryInfo::from_engine).collect();
+                    }
+                    if let Ok(items) = marketplace {
+                        store.marketplace = items
+                            .into_iter()
+                            .map(MarketplaceItem::from_engine)
+                            .collect();
+                    }
+                    store.refresh(cx);
+                    cx.notify();
+                });
+                Ok((id, needs_configuration))
+            }
+            .await;
+            let _ = store.update(cx, |store, cx| {
+                store.confirmed.remove(&target);
+                if let Err(message) = &result {
+                    store.error = Some(message.clone());
+                    cx.notify();
                 }
-                if let Ok(offers) = offers {
-                    store.offers = offers.into_iter().collect();
-                }
-                if let Ok(repositories) = repositories {
-                    store.repositories = repositories
-                        .into_iter()
-                        .map(RepositoryInfo::from_engine)
-                        .collect();
-                }
-                if let Ok(items) = marketplace {
-                    store.marketplace = items
-                        .into_iter()
-                        .map(MarketplaceItem::from_engine)
-                        .collect();
-                }
-                cx.notify();
             });
-            Ok((id, needs_configuration))
+            let _ = result_tx.send(result);
+        });
+        self.confirmed.insert(map_id, task);
+        cx.background_executor().spawn(async move {
+            result_rx
+                .await
+                .map_err(|_| "The install ended without a result.".to_owned())?
         })
     }
 
@@ -1075,7 +1110,6 @@ impl ExtensionsStore {
                 store.repo_commands.remove(&key);
                 match result {
                     Ok(()) => {
-                        store.refresh(cx);
                         store.load_marketplace(cx);
                     }
                     Err(message) => {
@@ -1122,6 +1156,9 @@ impl ExtensionsStore {
         command: impl FnOnce(&dyn EngineServices, ExtensionId) -> BoxFuture<Result<(), EngineError>>
         + 'static,
     ) {
+        if self.confirmed.contains_key(id) {
+            return;
+        }
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };

@@ -230,10 +230,11 @@ fn render_controls(
         .items_center()
         .gap_2()
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(search_input).aria_label("Search extensions")),
+            div().flex_1().min_w_0().child(
+                Input::new(search_input)
+                    .id("marketplace-search")
+                    .aria_label("Search extensions"),
+            ),
         )
         .child(
             Button::new("marketplace-filter-all")

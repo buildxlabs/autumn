@@ -75,6 +75,7 @@ impl ExtensionsUi {
         }
     }
 
+    /// Selects the repository whose Marketplace entries are shown.
     pub(crate) fn set_marketplace_filter(
         &mut self,
         repo: Option<String>,

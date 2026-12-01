@@ -909,6 +909,7 @@ pub struct ExtensionServices {
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     repo_calls: Arc<Mutex<Vec<RepositoryCommand>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    install_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     installed_fails: Arc<std::sync::atomic::AtomicBool>,
     release_lane_failure: Option<ExtensionId>,
     /// Settings forms served by `extension_settings`.
@@ -1154,11 +1155,25 @@ impl ExtensionServices {
         }
     }
 
-    #[cfg(test)]
     /// Holds the next installed snapshot until the sender releases it.
-    pub(crate) fn pause_next_installed(&self) -> flume::Sender<()> {
+    pub fn pause_next_installed(&self) -> flume::Sender<()> {
         let (release, gate) = flume::bounded(1);
         if let Ok(mut slot) = self.installed_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
+    }
+
+    /// Whether the paused installed snapshot has been taken.
+    #[must_use]
+    pub fn installed_snapshot_started(&self) -> bool {
+        self.installed_gate.lock().is_ok_and(|gate| gate.is_none())
+    }
+
+    /// Holds the next install after it starts, before its write.
+    pub fn pause_next_install(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.install_gate.lock() {
             *slot = Some(gate);
         }
         release
@@ -1849,7 +1864,6 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
                         item.author,
                         item.description,
                         item.runtime,
-                        item.icon,
                         state,
                         item.stale,
                     )
@@ -1949,38 +1963,49 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
     }
 
     fn install_extension(&self, prepared: PreparedInstall) -> BoxFuture<Result<(), EngineError>> {
-        let summary = prepared.summary;
-        self.record(ExtensionCommand::Install, &summary.id);
-        let missing: Vec<String> = summary
-            .settings
-            .iter()
-            .filter(|field| field.required)
-            .map(|field| field.label.clone())
-            .collect();
-        let mut row = crate::ExtensionSummary::new(
-            summary.id.clone(),
-            summary.name.clone(),
-            summary.version.clone(),
-            summary.runtime.clone(),
-        );
-        row.origin_url.clone_from(&summary.origin_url);
-        row.needs_configuration = !missing.is_empty();
-        row.missing_settings = missing;
-        if let Ok(mut installed) = self.installed.lock() {
-            installed.retain(|existing| existing.id != row.id);
-            installed.push(row);
-        }
-        if let Ok(mut items) = self.marketplace.lock() {
-            for item in items.iter_mut() {
-                if item.id.as_deref() == Some(summary.id.as_str())
-                    && item.repository == summary.origin_url
-                {
-                    item.state = MarketplaceItemState::Installed {
-                        version: summary.version.clone(),
-                    };
+        let gate = self
+            .install_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        let services = self.clone();
+        Box::pin(async move {
+            let summary = prepared.summary;
+            services.record(ExtensionCommand::Install, &summary.id);
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            let missing: Vec<String> = summary
+                .settings
+                .iter()
+                .filter(|field| field.required)
+                .map(|field| field.label.clone())
+                .collect();
+            let mut row = crate::ExtensionSummary::new(
+                summary.id.clone(),
+                summary.name.clone(),
+                summary.version.clone(),
+                summary.runtime.clone(),
+            );
+            row.origin_url.clone_from(&summary.origin_url);
+            row.needs_configuration = !missing.is_empty();
+            row.missing_settings = missing;
+            if let Ok(mut installed) = services.installed.lock() {
+                installed.retain(|existing| existing.id != row.id);
+                installed.push(row);
+            }
+            if let Ok(mut items) = services.marketplace.lock() {
+                for item in items.iter_mut() {
+                    if item.id.as_deref() == Some(summary.id.as_str())
+                        && item.repository == summary.origin_url
+                    {
+                        item.state = MarketplaceItemState::Installed {
+                            version: summary.version.clone(),
+                        };
+                    }
                 }
             }
-        }
-        Box::pin(async { Ok(()) })
+            Ok(())
+        })
     }
 }

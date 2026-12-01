@@ -224,8 +224,6 @@ pub struct MarketplaceEntry {
     pub description: Option<String>,
     /// The entry's `runtime`, when readable.
     pub runtime: Option<String>,
-    /// The entry's `icon` URL, when readable.
-    pub icon: Option<String>,
     /// Whether it can be installed.
     pub state: EntryState,
     /// Why the repository's last refresh failed, when the listing is stale.
@@ -337,7 +335,6 @@ impl MarketplaceEntry {
         author: Option<String>,
         description: Option<String>,
         runtime: Option<String>,
-        icon: Option<String>,
         state: EntryState,
         stale_reason: Option<String>,
     ) -> Self {
@@ -350,7 +347,6 @@ impl MarketplaceEntry {
             author,
             description,
             runtime,
-            icon,
             state,
             stale: stale_reason,
         }
@@ -994,7 +990,6 @@ fn entry(
         author: text("author"),
         description: text("description"),
         runtime: text("runtime"),
-        icon: text("icon"),
         state,
         stale: row.last_error.clone(),
     }

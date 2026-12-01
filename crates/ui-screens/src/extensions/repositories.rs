@@ -4,7 +4,6 @@
 //! counts, refresh age, `OK` / `Stale` status, `Shown` toggle, manual refresh,
 //! and removal confirmation, plus the Add repository… dialog.
 
-use db::Visibility;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Styled, Subscription, Task, TestSupportExt, Window,
@@ -438,13 +437,8 @@ fn render_row(
                 Switch::new(SharedString::from(format!("repository-shown-{idx}")))
                     .checked(!repo.hidden)
                     .on_change(move |shown, _, cx| {
-                        let visibility = if *shown {
-                            Visibility::Shown
-                        } else {
-                            Visibility::Hidden
-                        };
                         store_toggle.update(cx, |store, cx| {
-                            store.set_repository_visibility(&url_toggle, visibility, cx);
+                            store.set_repository_visibility(&url_toggle, *shown, cx);
                         });
                     }),
             ),

@@ -6100,6 +6100,79 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn marketplace_search_filters_rendered_listings(cx: &mut TestAppContext) {
+        use ui_state::{
+            MarketplaceItem, MarketplaceItemState, RepositoryInfo, test_support::ExtensionServices,
+        };
+
+        let url = "https://repo.test/index.json";
+        let services = ExtensionServices::new(Vec::new())
+            .with_repositories(vec![RepositoryInfo::new(url, None)])
+            .with_marketplace(
+                ["Neko", "Tokyo"]
+                    .into_iter()
+                    .map(|name| {
+                        MarketplaceItem::new(
+                            url,
+                            Some(name.to_lowercase()),
+                            Some(name.to_owned()),
+                            MarketplaceItemState::Installable,
+                        )
+                    })
+                    .collect(),
+            );
+        let (shell, _, _runtime) = open_extensions_tab(
+            cx,
+            &services,
+            Some(ui_state::ExtensionsTab::Marketplace),
+            |store| store.has_repositories() && store.marketplace().len() == 2,
+        );
+        assert!(shell.shows(cx, "marketplace-row-0"));
+        assert!(shell.shows(cx, "marketplace-row-1"));
+
+        shell.click(cx, "marketplace-search");
+        shell.input(cx, "tOkYo");
+        shell.act(cx, |_, _| {});
+        assert!(!shell.shows(cx, "marketplace-row-0"));
+        assert!(shell.shows(cx, "marketplace-row-1"));
+    }
+
+    #[gpui_kit::test]
+    fn marketplace_global_refresh_fetches_shown_repositories(cx: &mut TestAppContext) {
+        use ui_state::{
+            MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::{ExtensionServices, RepositoryCommand},
+        };
+
+        let shown = "https://shown.test/index.json";
+        let services = ExtensionServices::new(Vec::new()).with_repositories(vec![
+            RepositoryInfo::new(shown, None),
+            RepositoryInfo::new("https://hidden.test/index.json", None).hidden(),
+        ]);
+        let (shell, store, _runtime) = open_extensions_tab(
+            cx,
+            &services,
+            Some(ui_state::ExtensionsTab::Marketplace),
+            |store| store.repositories().len() == 2 && !store.marketplace_loading(),
+        );
+        services.set_marketplace(vec![MarketplaceItem::new(
+            shown,
+            Some("new-entry".to_owned()),
+            Some("New entry".to_owned()),
+            MarketplaceItemState::Installable,
+        )]);
+
+        shell.click(cx, "marketplace-refresh");
+        settle_extensions(cx, &store, |store| store.marketplace().len() == 1);
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "marketplace-install-0"));
+        assert_eq!(
+            services.repo_calls(),
+            [RepositoryCommand::Refresh(shown.to_owned())]
+        );
+    }
+
+    #[gpui_kit::test]
     fn marketplace_stale_banner_shows_reason_and_links_to_repositories(cx: &mut TestAppContext) {
         use ui_state::{
             MarketplaceItem, MarketplaceItemState, RepositoryInfo, test_support::ExtensionServices,
@@ -6289,6 +6362,19 @@ mod tests {
         // 3. Confirm install -> installs and opens detail sheet route when required settings missing.
         shell.click(cx, "install-confirm");
         settle_extensions(cx, &store, |store| store.extension(&neko_id).is_some());
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if matches!(
+                shell.route(cx),
+                Route::Extensions {
+                    extension: Some(_),
+                    ..
+                }
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         shell.act(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
         assert_eq!(
             services.calls(),
@@ -6320,17 +6406,15 @@ mod tests {
         );
         assert!(shell.shows(cx, "marketplace-empty-no-repos"));
 
-        // Seed the existing repository and click Add repository… from empty Marketplace.
+        shell.click(cx, "marketplace-empty-add-repository");
+        assert!(shell.shows(cx, "add-repository-dialog"));
+
+        // Simulate an equivalent repository being added while the dialog is open.
         services.set_repositories(vec![
             RepositoryInfo::new(existing, Some("Example Repo".to_owned())).with_entries(3),
         ]);
         cx.update(|cx| store.update(cx, ui_state::ExtensionsStore::refresh));
         settle_extensions(cx, &store, |store| store.repositories().len() == 1);
-
-        shell.click(cx, "extensions-tab-repositories");
-        assert!(shell.shows(cx, "repositories-table"));
-        shell.click(cx, "repositories-add-button");
-        assert!(shell.shows(cx, "add-repository-dialog"));
 
         // Type an equivalent URL differing in host case and trailing slash.
         shell.input(cx, "https://Example.ORG/index.json/");
@@ -6454,6 +6538,120 @@ mod tests {
         assert_eq!(services.calls(), [(ExtensionCommand::Install, ext_id)]);
     }
 
+    fn open_paused_install(
+        cx: &mut TestAppContext,
+        services: &ui_state::test_support::ExtensionServices,
+    ) -> (
+        Shell,
+        Entity<ui_state::ExtensionsStore>,
+        tokio::runtime::Runtime,
+        domain::ExtensionId,
+    ) {
+        use ui_state::{InstallOrigin, InstallPreview};
+
+        let url = "https://install.test/manifest.json";
+        let id = domain::ExtensionId::new("new-extension");
+        services.set_prepare_result(
+            &InstallOrigin::manifest_url(url),
+            Ok(InstallPreview::new(
+                id.clone(),
+                "New Extension",
+                "1.0.0",
+                "dev",
+                url,
+                None,
+                "torrent-provider",
+                "luau",
+                Vec::new(),
+                Vec::new(),
+            )),
+        );
+        let (shell, store, runtime) =
+            open_extensions_tab(cx, services, None, |store| !store.installed().is_empty());
+        shell.click(cx, "extensions-install-url");
+        shell.input(cx, url);
+        shell.click(cx, "install-fetch");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "install-summary-dialog") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "install-summary-dialog"));
+        (shell, store, runtime, id)
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_the_dialog_keeps_a_confirmed_install_running(cx: &mut TestAppContext) {
+        use ui_state::test_support::{ExtensionCommand, ExtensionServices};
+
+        let services = ExtensionServices::new(vec![extension_row("existing")]);
+        let (shell, store, _runtime, id) = open_paused_install(cx, &services);
+        let release = services.pause_next_install();
+        shell.click(cx, "install-confirm");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services
+                .calls()
+                .contains(&(ExtensionCommand::Install, id.clone()))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(services.calls(), [(ExtensionCommand::Install, id.clone())]);
+        shell.act(cx, WindowExt::close_dialog);
+        cx.run_until_parked();
+        assert!(!shell.palette_open(cx));
+        std::thread::sleep(Duration::from_millis(15));
+
+        release
+            .send(())
+            .expect("the confirmed install continues after dismissal");
+        settle_extensions(cx, &store, |store| store.extension(&id).is_some());
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "extension-row-new-extension"));
+    }
+
+    #[gpui_kit::test]
+    fn an_older_install_snapshot_cannot_overwrite_a_newer_refresh(cx: &mut TestAppContext) {
+        use ui_state::{ExtensionsStore, test_support::ExtensionServices};
+
+        let services = ExtensionServices::new(vec![extension_row("existing")]);
+        let (shell, store, _runtime, id) = open_paused_install(cx, &services);
+        let release = services.pause_next_installed();
+        shell.click(cx, "install-confirm");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services.installed_snapshot_started() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(services.installed_snapshot_started());
+        let mut updated = extension_row(id.as_str());
+        updated.version = "2.0.0".to_owned();
+        services.set_installed(vec![updated]);
+        store.update(cx, ExtensionsStore::refresh);
+        settle_extensions(cx, &store, |store| {
+            store
+                .extension(&id)
+                .is_some_and(|row| row.version == "2.0.0")
+        });
+        let _ = release.send(());
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.act(cx, |_, _| {});
+        assert!(!shell.palette_open(cx));
+        assert_eq!(
+            store.read_with(cx, |store, _| store.extension(&id).unwrap().version.clone()),
+            "2.0.0"
+        );
+    }
+
     #[gpui_kit::test]
     fn repositories_tab_toggles_visibility_refreshes_and_confirms_removal(cx: &mut TestAppContext) {
         use ui_state::{
@@ -6509,6 +6707,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+
+        assert!(
+            services
+                .repo_calls()
+                .contains(&RepositoryCommand::Refresh(url.to_owned()))
+        );
 
         shell.click(cx, "repository-remove-0");
         shell.act(cx, |window, cx| {
