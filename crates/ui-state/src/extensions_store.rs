@@ -334,6 +334,7 @@ impl ExtensionsStore {
                             })
                             .collect();
                         store.offers = offers.into_iter().collect();
+                        store.error = None;
                     }
                     Err(message) => store.error = Some(message),
                 }
@@ -868,6 +869,7 @@ impl ExtensionsStore {
         let task = cx.spawn(async move |store, cx| {
             let result = call(cx, services.remove_extension_lan_host(target.clone(), host)).await;
             let _ = store.update(cx, |store, cx| {
+                store.settings_commands.remove(&target);
                 match result {
                     Ok(()) => {
                         store.settings_error = None;

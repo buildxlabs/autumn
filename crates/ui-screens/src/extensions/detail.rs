@@ -466,7 +466,8 @@ fn secret_item(
             });
             let (store, id, key_sub) = (store.clone(), id.clone(), key_in);
             let subscription = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+                // Commit once on blur/Enter, not per keystroke (no partial secret).
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let value = input.read(cx).value().to_string();
                     if value.is_empty() {
                         return;

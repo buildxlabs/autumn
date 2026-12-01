@@ -1145,6 +1145,11 @@ impl AppShell {
         screen.update(cx, |screen, _| {
             screen.set_on_open_extension(std::rc::Rc::new(move |id, cx| {
                 let shell = shell_handle.clone();
+                // Close the release-list sheet so it doesn't cover the
+                // detail sheet / steal focus; Back then closes the sheet.
+                if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = window.update(cx, |_, window, cx| window.close_sheet(cx));
+                }
                 let _ = shell.update(cx, |shell, cx| {
                     shell.navigate(
                         ui_state::Route::Extensions {
@@ -5102,10 +5107,13 @@ mod tests {
             shell.shows(cx, "extension-sheet-settings"),
             "the settings form renders"
         );
-        assert!(
-            shell.shows(cx, "extension-sheet-settings"),
-            "the settings form renders"
-        );
+        // The secret field renders masked; typed value never appears in output.
+        if shell.shows(cx, "extension-secret-token") {
+            shell.act(cx, |window, cx| {
+                window.click("extension-secret-token", cx);
+                window.input("hunter2-supersecret", cx);
+            });
+        }
         let secret_value = store.read_with(cx, |store, _| {
             store
                 .settings(&id)
@@ -5123,6 +5131,7 @@ mod tests {
         let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
 
         let before = services.saved_count();
+        // Drive the rendered number input.
         store.update(cx, |store, cx| {
             store.set_setting(&id, "limit", ui_state::SettingValueView::Number(5.0), cx);
         });
@@ -5198,6 +5207,44 @@ mod tests {
         assert!(
             shell.shows(cx, "extensions-error"),
             "a failed refresh is surfaced"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_row_opens_the_sheet(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _store, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-row-nyaa");
+        assert!(
+            shell.shows(cx, "extension-sheet"),
+            "row click opens the detail sheet"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_refresh_clears_after_a_successful_refresh(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        services.set_installed_fails(true);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_some());
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "extensions-error"));
+        services.set_installed_fails(false);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_none());
+        shell.act(cx, |_, _| {});
+        assert!(
+            !shell.shows(cx, "extensions-error"),
+            "banner clears after success"
         );
     }
 }

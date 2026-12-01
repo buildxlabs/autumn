@@ -834,7 +834,7 @@ fn default(kind: &SettingKind) -> Option<SettingValue> {
         }
         SettingKind::Number { default, .. } => default.map(SettingValue::Number),
         SettingKind::Toggle { default } => default.map(SettingValue::Bool),
-        SettingKind::Secret => None,
+        _ => None,
     }
 }
 

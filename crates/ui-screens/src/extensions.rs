@@ -405,6 +405,7 @@ fn render_meta(
 }
 
 /// One extension row.
+#[expect(clippy::too_many_lines, reason = "one row render")]
 fn render_row(
     store: &Entity<ExtensionsStore>,
     summary: &ExtensionSummary,
@@ -434,6 +435,23 @@ fn render_row(
 
     let mut row = div()
         .id(SharedString::from(format!("extension-row-{}", id.as_str())))
+        .cursor_pointer()
+        .on_click({
+            let shell = shell.clone();
+            let id = id.clone();
+            move |_, _, cx| {
+                let id = id.clone();
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.navigate(
+                        Route::Extensions {
+                            tab: None,
+                            extension: Some(id),
+                        },
+                        cx,
+                    );
+                });
+            }
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -462,6 +480,7 @@ fn render_row(
             )))
             .label("Re-enable")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let id = id.clone();
                 store.update(cx, |store, cx| store.reenable(&id, cx));
             }),
@@ -476,6 +495,7 @@ fn render_row(
             )))
             .label("Configure…")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let _ = shell.update(cx, |shell, cx| {
                     shell.navigate(
                         Route::Extensions {
@@ -497,6 +517,7 @@ fn render_row(
             Switch::new(SharedString::from(format!("{TOGGLE_ID}-{}", id.as_str())))
                 .checked(checked)
                 .on_change(move |requested, _, cx| {
+                    cx.stop_propagation();
                     let id = id.clone();
                     let requested = *requested;
                     let auto_disabled = matches!(health, ExtensionHealth::AutoDisabled(_));
@@ -642,6 +663,7 @@ fn render_error_details(
     .label(if expanded { "Hide details" } else { "Details" })
     .ghost()
     .on_click(move |_, _, cx| {
+        cx.stop_propagation();
         let _ = details_shell.update(cx, |shell, cx| shell.toggle_extension_details(&id, cx));
     });
     Some(div().child(toggle).when(expanded, |details| {
@@ -714,6 +736,7 @@ fn render_inline_error(
                 Button::new(clear_label)
                     .label("Clear error")
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         store_clear.update(cx, |store, cx| store.clear_error(&id_clear, cx));
                     }),
             )
@@ -721,6 +744,7 @@ fn render_inline_error(
                 Button::new(pg_label)
                     .label("Open in Playground")
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         let _ = shell_pg.update(cx, |shell, cx| {
                             shell.navigate(
                                 Route::Extensions {
@@ -737,6 +761,7 @@ fn render_inline_error(
                     .label("Copy")
                     .ghost()
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                     }),
             )
