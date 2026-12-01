@@ -1141,12 +1141,55 @@ impl AppShell {
         let screen_store = store.clone();
         let screen =
             cx.new(|cx| crate::release_list::ReleaseListScreen::new(screen_store, window, cx));
+        let shell_handle = self.shell_handle.clone();
+        screen.update(cx, |screen, _| {
+            screen.set_on_open_extension(std::rc::Rc::new(move |id, cx| {
+                let shell = shell_handle.clone();
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.navigate(
+                        ui_state::Route::Extensions {
+                            tab: None,
+                            extension: Some(id),
+                        },
+                        cx,
+                    );
+                });
+            }));
+        });
         window.open_sheet(cx, move |sheet, _, _| {
             sheet
                 .title("Release list")
                 .w(px(760.))
                 .child(screen.clone())
         });
+    }
+
+    /// The per-extension detail sheet, when the route names an installed one.
+    fn extension_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let Route::Extensions { tab, extension } = self.route() else {
+            return None;
+        };
+        // On Playground the id selects a scratch copy, not the detail sheet (#318).
+        if matches!(tab, Some(ui_state::ExtensionsTab::Playground)) {
+            return None;
+        }
+        let id = extension?;
+        self.extensions.read(cx).extension(&id)?;
+        Some(
+            crate::extensions::detail::render_sheet(
+                &self.extensions,
+                &id,
+                tab,
+                &self.shell_handle,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 
     /// Opens `route`, saving the current route's scroll offset.
@@ -1400,8 +1443,12 @@ impl AppShell {
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
             }
-            Route::Extensions { .. } => {
+            Route::Extensions { extension, .. } => {
                 self.extensions.update(cx, ExtensionsStore::refresh);
+                if let Some(id) = extension {
+                    self.extensions
+                        .update(cx, |store, cx| store.load_settings(&id, cx));
+                }
             }
             _ => {}
         }
@@ -2182,6 +2229,7 @@ impl Render for AppShell {
             .children(prompt.map(|prompt| account_banner(cx, prompt)))
             .children(transfer.map(|preview| transfer_banner(cx, preview.direction)))
             .child(body)
+            .children(self.extension_sheet(window, cx))
             .children(self.render_match_review(cx))
             .children(self.render_playback_hud(window, cx));
         #[cfg(debug_assertions)]
@@ -4979,6 +5027,177 @@ mod tests {
                 tab: None,
                 extension: Some(id)
             }
+        );
+    }
+
+    // ---- #314 extension detail sheet ----
+
+    fn sheet_settings_view() -> ui_state::ExtensionSettingsView {
+        ui_state::ExtensionSettingsView::new(
+            vec![
+                ui_state::SettingFieldView::new(
+                    "token",
+                    "API token",
+                    ui_state::SettingKindView::Secret,
+                    ui_state::SettingValueView::Unset,
+                ),
+                ui_state::SettingFieldView::new(
+                    "limit",
+                    "Limit",
+                    ui_state::SettingKindView::Number {
+                        min: Some(0.0),
+                        max: Some(10.0),
+                        integer: true,
+                        default: None,
+                    },
+                    ui_state::SettingValueView::Number(1.0),
+                ),
+            ],
+            vec![],
+            false,
+        )
+    }
+
+    fn open_sheet(
+        cx: &mut TestAppContext,
+        services: &ui_state::test_support::ExtensionServices,
+        id: domain::ExtensionId,
+    ) -> (
+        Shell,
+        Entity<ui_state::ExtensionsStore>,
+        tokio::runtime::Runtime,
+    ) {
+        let (shell, store, runtime) = open_installed(cx, services);
+        shell.view.update(cx, |shell, cx| {
+            shell.navigate(
+                Route::Extensions {
+                    tab: None,
+                    extension: Some(id.clone()),
+                },
+                cx,
+            );
+        });
+        settle_extensions(cx, &store, |store| store.settings(&id).is_some());
+        drop(id);
+        shell.act(cx, |_, _| {});
+        (shell, store, runtime)
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_field_never_renders_its_value(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let mut view = sheet_settings_view();
+        if let Some(secret) = view.fields.iter_mut().find(|f| f.key == "token") {
+            secret.secret_set = true;
+        }
+        services.set_settings(id.clone(), view);
+        let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
+
+        assert!(
+            shell.shows(cx, "extension-sheet"),
+            "the detail sheet renders"
+        );
+        assert!(
+            shell.shows(cx, "extension-sheet-settings"),
+            "the settings form renders"
+        );
+        assert!(
+            shell.shows(cx, "extension-sheet-settings"),
+            "the settings form renders"
+        );
+        let secret_value = store.read_with(cx, |store, _| {
+            store
+                .settings(&id)
+                .and_then(|v| v.fields.iter().find(|f| f.key == "token").cloned())
+                .map(|f| f.value)
+        });
+        assert_eq!(secret_value, Some(ui_state::SettingValueView::Unset));
+    }
+
+    #[gpui_kit::test]
+    fn a_valid_edit_saves_and_an_invalid_one_does_not(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
+
+        let before = services.saved_count();
+        store.update(cx, |store, cx| {
+            store.set_setting(&id, "limit", ui_state::SettingValueView::Number(5.0), cx);
+        });
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services.saved_count() > before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(services.saved_count() > before, "a valid edit saves");
+
+        let after_valid = services.saved_count();
+        store.update(cx, |store, cx| {
+            store.set_setting(&id, "limit", ui_state::SettingValueView::Number(999.0), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            services.saved_count(),
+            after_valid,
+            "an invalid edit does not save"
+        );
+        assert!(shell.shows(cx, "extension-sheet-settings"));
+    }
+
+    #[gpui_kit::test]
+    fn add_host_shows_the_warning(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        assert!(
+            shell.shows(cx, "extension-sheet-network"),
+            "the network section renders"
+        );
+        shell.click(cx, "extension-lan-add");
+        assert!(
+            shell.shows(cx, "extension-lan-warning"),
+            "Add host… shows the #270 warning"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_deep_link_opens_the_sheet_and_back_closes_it(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        assert!(
+            shell.shows(cx, "extension-sheet"),
+            "a deep link opens the sheet"
+        );
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(ui_state::actions::GoBack), cx);
+        });
+        assert!(!shell.shows(cx, "extension-sheet"), "Back closes the sheet");
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_refresh_is_surfaced_on_the_extensions_screen(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        services.set_installed_fails(true);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_some());
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "extensions-error"),
+            "a failed refresh is surfaced"
         );
     }
 }

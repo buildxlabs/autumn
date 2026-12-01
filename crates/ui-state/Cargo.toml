@@ -16,6 +16,7 @@ test-util = [  ]
 db.workspace             = true
 domain.workspace         = true
 engine.workspace         = true
+extensions.workspace     = true
 flume.workspace          = true
 futures.workspace        = true
 gpui-kit.workspace       = true

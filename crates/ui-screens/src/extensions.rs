@@ -6,6 +6,8 @@
 //! Marketplace, Repositories and Playground are placeholders until their
 //! tickets land.
 
+pub(crate) mod detail;
+
 use std::{
     collections::HashSet,
     time::{Duration, SystemTime},
@@ -79,6 +81,8 @@ pub(crate) fn render(
         }
     };
 
+    let danger = colors.danger;
+    let error = store.read(cx).error().map(str::to_owned);
     let tabs = tab_bar(tab, store, shell, cx);
 
     div()
@@ -108,7 +112,24 @@ pub(crate) fn render(
                 ),
         )
         .child(tabs)
+        .children(error.map(|message| error_banner(message, danger)))
         .child(body)
+        .test_support()
+}
+
+/// Surfaces a failed refresh or command from the store (#341 follow-up).
+fn error_banner(message: String, danger: Hsla) -> impl IntoElement {
+    div()
+        .id("extensions-error")
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(danger)
+        .child(
+            Label::new(SharedString::from(message))
+                .text_color(danger)
+                .text_sm(),
+        )
         .test_support()
 }
 
@@ -864,7 +885,10 @@ pub(crate) fn subscribe_toasts(
             }
             _ => return,
         };
-        if let Some(window) = cx.active_window() {
+        // The toast must not be lost when no window is focused; fall back
+        // to the first open window (#341 follow-up).
+        let window = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = window {
             let _ = window.update(cx, |_, window, cx| {
                 window.push_notification(note, cx);
             });

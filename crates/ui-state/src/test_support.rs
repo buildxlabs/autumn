@@ -882,6 +882,9 @@ impl EngineServices for EntryLibraryServices {
     }
 }
 
+/// Recorded `save_extension_settings` calls.
+pub type SavedSettings = Vec<(ExtensionId, Vec<(String, extensions::SettingChange)>)>;
+
 /// An engine fake that serves a canned installed-extension list and update
 /// offers (#312); the other calls stay pending. Clones share the canned
 /// state, so a test can change it after the store is built.
@@ -892,6 +895,13 @@ pub struct ExtensionServices {
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    installed_fails: Arc<std::sync::atomic::AtomicBool>,
+    /// Settings forms served by `extension_settings`.
+    settings: Arc<Mutex<std::collections::HashMap<ExtensionId, crate::ExtensionSettingsView>>>,
+    /// Recorded `(id, changes)` `save_extension_settings` calls.
+    saved: Arc<Mutex<SavedSettings>>,
+    /// Recorded `(id, host, added)` LAN host calls.
+    lan: Arc<Mutex<Vec<(ExtensionId, String, bool)>>>,
 }
 
 /// An extension lifecycle command a test can assert was called.
@@ -911,6 +921,32 @@ pub enum ExtensionCommand {
 }
 
 impl ExtensionServices {
+    /// Makes `installed_extensions` return an error when `fails`.
+    #[expect(clippy::fn_params_excessive_bools, reason = "a single failure toggle")]
+    pub fn set_installed_fails(&self, fails: bool) {
+        self.installed_fails
+            .store(fails, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many `save_extension_settings` calls were made.
+    #[must_use]
+    pub fn saved_count(&self) -> usize {
+        self.saved.lock().map_or(0, |saved| saved.len())
+    }
+
+    /// How many LAN host `add`/`remove` calls were made.
+    #[must_use]
+    pub fn lan_count(&self) -> usize {
+        self.lan.lock().map_or(0, |lan| lan.len())
+    }
+
+    /// Serves `view` from `extension_settings` for `id`.
+    pub fn set_settings(&self, id: ExtensionId, view: crate::ExtensionSettingsView) {
+        if let Ok(mut settings) = self.settings.lock() {
+            settings.insert(id, view);
+        }
+    }
+
     /// Serves `installed` with no update offers.
     #[must_use]
     pub fn new(installed: Vec<crate::ExtensionSummary>) -> Self {
@@ -1022,9 +1058,15 @@ impl EngineServices for ExtensionServices {
             .lock()
             .ok()
             .and_then(|mut gate| gate.take());
+        let fails = self
+            .installed_fails
+            .load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             if let Some(gate) = gate {
                 let _ = gate.recv_async().await;
+            }
+            if fails {
+                return Err(EngineError::ActivePlatform("installed failed".to_owned()));
             }
             Ok(installed
                 .into_iter()
@@ -1038,6 +1080,10 @@ impl EngineServices for ExtensionServices {
                     summary.removed_origin = row.removed_origin;
                     summary.origin_url = row.origin_url;
                     summary.missing_settings = row.missing_settings;
+                    summary.author = row.author;
+                    summary.license = row.license;
+                    summary.extension_type = row.extension_type;
+                    summary.declared_hosts = row.declared_hosts;
                     summary
                 })
                 .collect())
@@ -1107,5 +1153,59 @@ impl EngineServices for ExtensionServices {
             installed.retain(|row| row.id != id);
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn extension_settings(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<extensions::SettingsView>, EngineError>> {
+        let settings = self
+            .settings
+            .lock()
+            .ok()
+            .and_then(|settings| settings.get(&id).cloned());
+        Box::pin(async move { Ok(settings.map(crate::extensions_store::to_engine_settings)) })
+    }
+
+    fn save_extension_settings(
+        &self,
+        id: ExtensionId,
+        changes: Vec<(String, extensions::SettingChange)>,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            if let Ok(mut saved) = services.saved.lock() {
+                saved.push((id, changes));
+            }
+            Ok(())
+        })
+    }
+
+    fn add_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            if let Ok(mut lan) = services.lan.lock() {
+                lan.push((id, host, true));
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            if let Ok(mut lan) = services.lan.lock() {
+                lan.push((id, host, false));
+            }
+            Ok(())
+        })
     }
 }

@@ -70,6 +70,14 @@ pub struct ExtensionSummary {
     /// Labels of `required` settings with no value (never values); the
     /// `Needs configuration · …` message. Empty when fully configured.
     pub missing_settings: Vec<String>,
+    /// The manifest's `author`, for the detail sheet header.
+    pub author: String,
+    /// The manifest's `license`, when it names one.
+    pub license: Option<String>,
+    /// The manifest `type` spelling; Phase 4 is always `torrent-provider`.
+    pub extension_type: String,
+    /// Hosts the extension may contact, from `permissions.hosts`.
+    pub declared_hosts: Vec<String>,
 }
 
 impl ExtensionSummary {
@@ -95,6 +103,10 @@ impl ExtensionSummary {
             removed_origin: None,
             origin_url: String::new(),
             missing_settings: Vec::new(),
+            author: String::new(),
+            license: None,
+            extension_type: "torrent-provider".to_owned(),
+            declared_hosts: Vec::new(),
         }
     }
 }
@@ -478,6 +490,15 @@ impl ExtensionLanes {
                 enabled: package.enabled,
                 origin_url: package.origin_url,
                 missing_settings,
+                author: package.manifest.author,
+                license: package.manifest.license,
+                extension_type: package.manifest.kind.as_str().to_owned(),
+                declared_hosts: package
+                    .manifest
+                    .hosts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
             });
         }
         Ok(listed)
@@ -969,6 +990,10 @@ pub(super) mod tests {
                 removed_origin: None,
                 origin_url: ORIGIN.to_owned(),
                 missing_settings: Vec::new(),
+                author: "someone".to_owned(),
+                license: None,
+                extension_type: "torrent-provider".to_owned(),
+                declared_hosts: vec!["example.org".to_owned()],
             }]
         );
     }
