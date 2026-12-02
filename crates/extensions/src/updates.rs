@@ -31,8 +31,10 @@ use std::{
 
 use db::{Db, NewExtension, Rollback};
 use domain::ExtensionId;
+use net::DeclaredHost;
 use semver::Version;
 use serde_json::Value;
+use similar::{Algorithm, ChangeTag, TextDiff};
 
 use crate::{
     manifest::{Manifest, ManifestError, Payload, SettingField, SettingKind},
@@ -41,7 +43,7 @@ use crate::{
         EntryProblem, MAX_MANIFEST_BYTES, PreparedInstall, Repositories, RepositoryError,
         check_entry, parse_index,
     },
-    settings::{ExtensionSettings, SettingsError},
+    settings::{ExtensionSettings, SettingsError, needs_input},
 };
 
 /// How long after start the first update check runs.
@@ -59,6 +61,10 @@ pub enum UpdateError {
     /// No earlier version is kept for this extension.
     #[error("{0} has no earlier version to roll back to")]
     NoRollback(ExtensionId),
+    /// The reviewed candidate no longer matches the current offer, or its
+    /// repository is no longer eligible; the user must review it again.
+    #[error("the offer changed for {0}; review it again")]
+    OfferChanged(ExtensionId),
     /// Fetching or validating the candidate failed.
     #[error(transparent)]
     Repository(#[from] RepositoryError),
@@ -116,6 +122,8 @@ pub enum UpdateState {
     },
     /// Its repository was removed, so it isn't checked.
     OriginRemoved,
+    /// Its repository is hidden, so it isn't checked (#266's Shown policy).
+    OriginHidden,
     /// The check failed, for example `could not fetch <url>: HTTP 404`.
     Failed(String),
 }
@@ -161,7 +169,7 @@ pub struct HostDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct SettingsDiff {
-    /// New `required` keys the user must fill in.
+    /// New `required` keys with no default that the user must fill in.
     pub added_required: Vec<String>,
     /// Keys that go away, with their values.
     pub removed: Vec<String>,
@@ -169,6 +177,34 @@ pub struct SettingsDiff {
     pub retyped: Vec<String>,
     /// Secrets that will be deleted from the keychain.
     pub secrets_cleared: Vec<String>,
+}
+
+/// The opaque handle a review sheet passes back when the user confirms.
+/// Applying or skipping checks it against the live offer, so a background
+/// check that replaced the reviewed candidate cannot be applied by accident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedCandidate {
+    /// The extension the candidate is for.
+    pub id: ExtensionId,
+    /// The reviewed version.
+    pub version: String,
+    /// The reviewed origin URL.
+    pub origin: String,
+    /// The reviewed manifest `sha256`, when the manifest supplied one.
+    pub digest: Option<String>,
+}
+
+/// A bounded payload diff, computed off the UI thread with the review.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PayloadDiff {
+    /// A unified patch, empty when the payload was too large to diff.
+    pub patch: String,
+    /// Lines added by the candidate.
+    pub additions: usize,
+    /// Lines removed by the installed version.
+    pub deletions: usize,
+    /// Whether the payload exceeded the diff budget and the patch was skipped.
+    pub too_large: bool,
 }
 
 /// What the user reviews before an update or replace applies.
@@ -204,6 +240,10 @@ pub struct UpdateReview {
     pub old_payload: String,
     /// The new payload, in the same form.
     pub new_payload: String,
+    /// The handle apply and skip must present at commit time.
+    pub candidate: ReviewedCandidate,
+    /// The bounded diff of the two payloads.
+    pub diff: PayloadDiff,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -211,16 +251,17 @@ impl UpdateReview {
     /// Builds an [`UpdateReview`] with sensible defaults for tests.
     #[must_use]
     pub fn for_test(
-        id: ExtensionId,
+        id: &ExtensionId,
         name: impl Into<String>,
         from_version: impl Into<String>,
         to_version: impl Into<String>,
     ) -> Self {
+        let to_version = to_version.into();
         Self {
-            id,
+            id: id.clone(),
             name: name.into(),
             from_version: from_version.into(),
-            to_version: to_version.into(),
+            to_version: to_version.clone(),
             api_version: 1,
             runtime: "luau".to_owned(),
             origin_url: String::new(),
@@ -231,6 +272,13 @@ impl UpdateReview {
             settings: SettingsDiff::default(),
             old_payload: String::new(),
             new_payload: String::new(),
+            candidate: ReviewedCandidate {
+                id: id.clone(),
+                version: to_version,
+                origin: String::new(),
+                digest: None,
+            },
+            diff: PayloadDiff::default(),
         }
     }
 }
@@ -253,6 +301,9 @@ pub struct Updates {
     repositories: Repositories,
     settings: ExtensionSettings,
     offers: Arc<Mutex<BTreeMap<ExtensionId, Offer>>>,
+    // Cross-origin replacements are staged outside the ordinary offer queue:
+    // a cancelled review must not leave a pending update behind.
+    replacements: Arc<Mutex<BTreeMap<ExtensionId, Offer>>>,
 }
 
 impl Updates {
@@ -264,6 +315,7 @@ impl Updates {
             repositories,
             settings,
             offers: Arc::default(),
+            replacements: Arc::default(),
         }
     }
 
@@ -275,13 +327,16 @@ impl Updates {
     /// [`UpdateError::Package`] when the database fails; a failed fetch is
     /// that extension's [`UpdateState::Failed`].
     pub async fn check(&self, now: SystemTime) -> Result<Vec<UpdateCheck>, UpdateError> {
-        let repositories: HashSet<String> = self
-            .db
-            .repositories()
-            .list()
-            .await?
-            .into_iter()
-            .map(|row| row.url)
+        let rows = self.db.repositories().list().await?;
+        let shown: HashSet<&str> = rows
+            .iter()
+            .filter(|row| !row.hidden)
+            .map(|row| row.url.as_str())
+            .collect();
+        let hidden: HashSet<&str> = rows
+            .iter()
+            .filter(|row| row.hidden)
+            .map(|row| row.url.as_str())
             .collect();
         let installs = self.db.repositories().installs().await?;
         let mut checks = Vec::new();
@@ -289,9 +344,11 @@ impl Updates {
             let id = package.manifest.id.clone();
             let installed = package.manifest.version.clone();
             let origin = package.origin_url.clone();
-            let state = if repositories.contains(&origin) {
+            let state = if shown.contains(origin.as_str()) {
                 self.check_one(&package.manifest, &origin, Some(&origin), now)
                     .await
+            } else if hidden.contains(origin.as_str()) {
+                UpdateState::OriginHidden
             } else if installs.get(&id) == Some(&origin) {
                 UpdateState::OriginRemoved
             } else {
@@ -322,7 +379,7 @@ impl Updates {
             .collect()
     }
 
-    /// The review of `id`'s pending update or replace.
+    /// The review of `id`'s pending update or staged replacement.
     ///
     /// # Errors
     ///
@@ -333,8 +390,8 @@ impl Updates {
         Ok(review(&installed, &origin, &offer))
     }
 
-    /// Opens a review for the "needs replace" outcome of an install: the same
-    /// id from another origin. [`Self::apply`] then replaces it.
+    /// Stages a cross-origin replacement for review. It stays out of the
+    /// ordinary offer queue until the user confirms it.
     ///
     /// # Errors
     ///
@@ -345,7 +402,7 @@ impl Updates {
     ) -> Result<UpdateReview, UpdateError> {
         let manifest = Manifest::parse(&prepared.manifest_json)?;
         let id = manifest.id.clone();
-        self.lock().insert(
+        self.replace_lock().insert(
             id.clone(),
             Offer {
                 manifest,
@@ -357,20 +414,63 @@ impl Updates {
         self.review(&id).await
     }
 
-    /// Applies `id`'s pending offer: snapshots the old package for one
-    /// rollback, writes the new one and its migrated settings in one
-    /// transaction, then deletes cleared secrets. On failure nothing changes
-    /// and the offer stays pending.
+    /// Drops a staged replacement when the user cancels, leaving the ordinary
+    /// offer queue untouched.
+    pub fn cancel_replace(&self, id: &ExtensionId) {
+        self.replace_lock().remove(id);
+    }
+
+    /// Invalidates offers from a repository that was removed or hidden.
+    pub fn invalidate_repository(&self, url: &str) {
+        let keep = |offer: &Offer| offer.repository.as_deref() != Some(url) && offer.origin != url;
+        self.lock().retain(|_, offer| keep(offer));
+        self.replace_lock().retain(|_, offer| keep(offer));
+    }
+
+    /// Whether an offer's repository is still shown.
+    async fn eligible(&self, offer: &Offer) -> Result<bool, UpdateError> {
+        let Some(url) = offer.repository.as_deref() else {
+            return Ok(true);
+        };
+        let Some(row) = self.db.repositories().get(url).await? else {
+            return Ok(false);
+        };
+        Ok(!row.hidden)
+    }
+
+    fn candidate_matches(offer: &Offer, candidate: &ReviewedCandidate) -> bool {
+        candidate.id == offer.manifest.id
+            && candidate.version == offer.manifest.version.to_string()
+            && candidate.origin == offer.origin
+            && candidate.digest == offer.manifest.sha256
+    }
+
+    /// Applies the reviewed offer: snapshots the old package for one rollback,
+    /// writes the new one and its migrated settings in one transaction, then
+    /// deletes cleared secrets. On failure nothing changes and the offer stays.
     ///
     /// The caller stops the actor first, then purges the search cache, forgets
     /// health and restarts it.
     ///
     /// # Errors
     ///
-    /// [`UpdateError::NoOffer`], or the error that stopped the apply.
-    pub async fn apply(&self, id: &ExtensionId, now: SystemTime) -> Result<(), UpdateError> {
+    /// [`UpdateError::NoOffer`], [`UpdateError::OfferChanged`] when the live
+    /// offer differs from `candidate` or its repository is gone, or the error
+    /// that stopped the apply.
+    pub async fn apply(
+        &self,
+        id: &ExtensionId,
+        candidate: &ReviewedCandidate,
+        now: SystemTime,
+    ) -> Result<(), UpdateError> {
         let offer = self.offer(id)?;
-        let (installed, _) = self.installed(id).await?;
+        let (installed, installed_origin) = self.installed(id).await?;
+        if !Self::candidate_matches(&offer, candidate)
+            || (!offer.replace && installed_origin != offer.origin)
+            || !self.eligible(&offer).await?
+        {
+            return Err(UpdateError::OfferChanged(id.clone()));
+        }
         self.write(
             &installed.settings,
             &offer.manifest,
@@ -386,16 +486,29 @@ impl Updates {
             None => {}
         }
         self.lock().remove(id);
+        self.replace_lock().remove(id);
         Ok(())
     }
 
-    /// Skips `id`'s offered version until a newer one appears.
+    /// Skips `id`'s reviewed version until a newer one appears.
     ///
     /// # Errors
     ///
-    /// [`UpdateError::NoOffer`], or a database error.
-    pub async fn skip(&self, id: &ExtensionId) -> Result<(), UpdateError> {
-        let offer = self.offer(id)?;
+    /// [`UpdateError::NoOffer`], [`UpdateError::OfferChanged`] when the live
+    /// offer differs from `candidate`, or a database error.
+    pub async fn skip(
+        &self,
+        id: &ExtensionId,
+        candidate: &ReviewedCandidate,
+    ) -> Result<(), UpdateError> {
+        let offer = self
+            .lock()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| UpdateError::NoOffer(id.clone()))?;
+        if !Self::candidate_matches(&offer, candidate) || !self.eligible(&offer).await? {
+            return Err(UpdateError::OfferChanged(id.clone()));
+        }
         self.db
             .extension_updates()
             .skip(id, &offer.manifest.version.to_string())
@@ -405,8 +518,8 @@ impl Updates {
     }
 
     /// Restores the package the last update replaced, with no review, and
-    /// migrates settings back. A secret the update deleted stays unset, so
-    /// a required one leaves the extension in needs configuration.
+    /// migrates settings back. The repository-install marker is restored with
+    /// the snapshot so a cross-origin rollback is still checked from there.
     ///
     /// # Errors
     ///
@@ -428,7 +541,19 @@ impl Updates {
             now,
         )
         .await?;
+        let repositories = self.db.repositories();
+        let shown = repositories
+            .list()
+            .await?
+            .into_iter()
+            .any(|row| !row.hidden && row.url == slot.origin_url);
+        if shown {
+            repositories.record_install(id, &slot.origin_url).await?;
+        } else {
+            repositories.forget_install(id).await?;
+        }
         self.lock().remove(id);
+        self.replace_lock().remove(id);
         Ok(())
     }
 
@@ -574,14 +699,23 @@ impl Updates {
     }
 
     fn offer(&self, id: &ExtensionId) -> Result<Offer, UpdateError> {
-        self.lock()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| UpdateError::NoOffer(id.clone()))
+        if let Some(offer) = self.lock().get(id) {
+            return Ok(offer.clone());
+        }
+        if let Some(offer) = self.replace_lock().get(id) {
+            return Ok(offer.clone());
+        }
+        Err(UpdateError::NoOffer(id.clone()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<ExtensionId, Offer>> {
         self.offers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<ExtensionId, Offer>> {
+        self.replacements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -613,19 +747,77 @@ fn review(installed: &Manifest, origin: &str, offer: &Offer) -> UpdateReview {
         settings: settings_diff(&installed.settings, &next.settings),
         old_payload: payload_text(&installed.payload),
         new_payload: payload_text(&next.payload),
+        candidate: ReviewedCandidate {
+            id: next.id.clone(),
+            version: next.version.to_string(),
+            origin: offer.origin.clone(),
+            digest: next.sha256.clone(),
+        },
+        diff: payload_diff(
+            &payload_text(&installed.payload),
+            &payload_text(&next.payload),
+        ),
+    }
+}
+
+/// Payload lines beyond this budget get a count-only fallback instead of a
+/// diff: even a linear pass over a 512 KiB payload stays bounded.
+const MAX_DIFF_LINES: usize = 8_000;
+/// Wall-clock budget for the similarity pass.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Builds a bounded unified patch. The caller runs this off the UI thread as
+/// part of the review; a payload over the line budget reports the changed-line
+/// count without allocating a diff matrix.
+#[must_use]
+pub fn payload_diff(old_text: &str, new_text: &str) -> PayloadDiff {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    if old_lines.len().saturating_add(new_lines.len()) > MAX_DIFF_LINES {
+        let changed = old_lines
+            .iter()
+            .zip(new_lines.iter())
+            .filter(|(old, new)| old != new)
+            .count()
+            .saturating_add(old_lines.len().abs_diff(new_lines.len()));
+        return PayloadDiff {
+            patch: String::new(),
+            additions: changed,
+            deletions: 0,
+            too_large: true,
+        };
+    }
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old_text, new_text);
+    let mut additions = 0_usize;
+    let mut deletions = 0_usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => additions += 1,
+            ChangeTag::Delete => deletions += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    let _ = diff
+        .unified_diff()
+        .header("a/provider", "b/provider")
+        .to_writer(&mut bytes);
+    let patch = String::from_utf8_lossy(&bytes).into_owned();
+    PayloadDiff {
+        patch,
+        additions,
+        deletions,
+        too_large: false,
     }
 }
 
 /// Whether host pattern `pattern` covers `host` (an exact host or another
 /// pattern).
 fn covers(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            let host = host.strip_prefix("*.").unwrap_or(host);
-            host == suffix || host.ends_with(&format!(".{suffix}"))
-        }
-        None => pattern == host,
-    }
+    DeclaredHost::parse(pattern).is_ok_and(|declared| declared.covers(host))
 }
 
 /// Compares declared hosts: a new wildcard that covers an old host is a
@@ -657,7 +849,7 @@ pub fn settings_diff(old: &[SettingField], new: &[SettingField]) -> SettingsDiff
     let mut diff = SettingsDiff::default();
     for field in new {
         match old.iter().find(|old| old.key == field.key) {
-            None if field.required => diff.added_required.push(field.key.clone()),
+            None if needs_input(field) => diff.added_required.push(field.key.clone()),
             Some(old) if mem::discriminant(&old.kind) != mem::discriminant(&field.kind) => {
                 diff.retyped.push(field.key.clone());
             }
