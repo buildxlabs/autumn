@@ -23,6 +23,7 @@ gpui-kit.workspace       = true
 metadata.workspace       = true
 release-parser.workspace = true
 search.workspace         = true
+serde_json.workspace     = true
 settings.workspace       = true
 thiserror.workspace      = true
 tokio                    = { features = [ "rt" ], workspace = true }

@@ -490,8 +490,11 @@ pub trait EngineServices: Send + Sync + 'static {
         extensions::AUTUMN_D_LUAU
     }
 
-    /// An installed package re-emitted as inline manifest JSON (a scratch
-    /// copy source for the Playground, #318). `None` when not installed.
+    /// Returns an inline scratch copy of an installed package, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or manifest error when the package cannot be read.
     fn extension_package_json(
         &self,
         _id: ExtensionId,
@@ -1239,12 +1242,13 @@ impl EngineServices for Engine {
     ) -> BoxFuture<Result<Option<String>, EngineError>> {
         let db = self.db.clone();
         Box::pin(async move {
-            let row = db.extensions().get(&id).await?;
-            Ok(row.and_then(|row| {
+            let Some(row) = db.extensions().get(&id).await? else {
+                return Ok(None);
+            };
+            let manifest =
                 extensions::Manifest::from_stored(&row.package.manifest_json, &row.package.payload)
-                    .ok()
-                    .map(|manifest| manifest.inline_json())
-            }))
+                    .map_err(extensions::PackageError::from)?;
+            Ok(Some(manifest.inline_json()))
         })
     }
     fn detail(&self, anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {

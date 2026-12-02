@@ -7,7 +7,7 @@
 //! tickets land.
 
 pub(crate) mod detail;
-pub(crate) mod playground;
+mod playground;
 
 use std::{
     collections::HashSet,
@@ -50,6 +50,8 @@ pub(crate) fn render(
     expanded: &HashSet<ExtensionId>,
     tab: Option<ExtensionsTab>,
     shell: &WeakEntity<AppShell>,
+    playground: &Entity<ui_state::PlaygroundStore>,
+    window: &mut gpui_kit::Window,
     cx: &mut Context<'_, AppShell>,
 ) -> impl IntoElement {
     let tab = ExtensionsTab::resolve(tab);
@@ -66,11 +68,7 @@ pub(crate) fn render(
             "Manage extension repositories; coming soon.",
         )
         .into_any_element(),
-        ExtensionsTab::Playground => placeholder(
-            "Playground",
-            "A scratch bench for one extension; coming soon.",
-        )
-        .into_any_element(),
+        ExtensionsTab::Playground => playground::render(playground, window, cx).into_any_element(),
     };
 
     let header_meta = {
@@ -90,7 +88,7 @@ pub(crate) fn render(
         .id("extensions-screen")
         .flex()
         .flex_col()
-        .size_full()
+        .w_full()
         .p_4()
         .gap_3()
         .text_color(colors.foreground)
@@ -199,7 +197,7 @@ fn tab_bar(
                 ),
             );
         }
-        bar = bar.child(label.on_click(move |_, _, cx| {
+        bar = bar.child(label.test_support().on_click(move |_, _, cx| {
             let _ = shell.update(cx, |shell, cx| {
                 shell.navigate(
                     Route::Extensions {
