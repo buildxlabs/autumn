@@ -156,9 +156,11 @@ pub struct ExtensionsStore {
     marketplace: Vec<MarketplaceItem>,
     marketplace_loading: bool,
     marketplace_error: Option<String>,
+    marketplace_refresh_error: Option<String>,
     marketplace_requested: bool,
     marketplace_refresh: Option<Task<()>>,
     load: Option<Task<()>>,
+    snapshot_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     commands: HashMap<ExtensionId, Task<()>>,
     confirmed: HashMap<ExtensionId, Task<()>>,
     repo_commands: HashMap<String, Task<()>>,
@@ -678,9 +680,11 @@ impl ExtensionsStore {
             marketplace: Vec::new(),
             marketplace_loading: false,
             marketplace_error: None,
+            marketplace_refresh_error: None,
             marketplace_requested: false,
             marketplace_refresh: None,
             load: None,
+            snapshot_waiters: Vec::new(),
             commands: HashMap::new(),
             confirmed: HashMap::new(),
             repo_commands: HashMap::new(),
@@ -820,7 +824,9 @@ impl ExtensionsStore {
             let repositories = call(cx, services.repositories()).await;
             let _ = store.update(cx, |store, cx| {
                 let mut health = store.health_during_load.take().unwrap_or_default();
-                match installed.and_then(|installed| Ok((installed, offers?))) {
+                let snapshot = installed.and_then(|installed| Ok((installed, offers?)));
+                let outcome = snapshot.as_ref().map(|_| ()).map_err(Clone::clone);
+                match snapshot {
                     Ok((installed, offers)) => {
                         store.installed = installed
                             .into_iter()
@@ -857,9 +863,24 @@ impl ExtensionsStore {
                         Err(message) => store.marketplace_error = Some(message),
                     }
                 }
+                for waiter in store.snapshot_waiters.drain(..) {
+                    let _ = waiter.send(outcome.clone());
+                }
                 cx.notify();
             });
         }));
+    }
+
+    // A superseding refresh inherits these waiters. Its snapshot is at
+    // least as recent as the refresh requested after the mutation.
+    fn refresh_after_mutation(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (send, receive) = oneshot::channel();
+        self.snapshot_waiters.push(send);
+        self.refresh(cx);
+        receive
     }
 
     /// Cached or refreshed Marketplace listings from all shown repositories.
@@ -877,7 +898,9 @@ impl ExtensionsStore {
     /// The error from the last Marketplace load, if any.
     #[must_use]
     pub fn marketplace_error(&self) -> Option<&str> {
-        self.marketplace_error.as_deref()
+        self.marketplace_refresh_error
+            .as_deref()
+            .or(self.marketplace_error.as_deref())
     }
 
     /// Loads Marketplace entries from shown repositories using the 15-minute cache.
@@ -896,17 +919,22 @@ impl ExtensionsStore {
         };
         self.marketplace_requested = true;
         self.marketplace_refresh = Some(cx.spawn(async move |store, cx| {
-            let result = call(cx, services.repositories()).await;
-            if let Ok(repositories) = &result {
-                for repo in repositories.iter().filter(|repo| !repo.hidden) {
-                    let _ = call(cx, services.refresh_repository(repo.url.clone())).await;
+            let mut failures = Vec::new();
+            match call(cx, services.repositories()).await {
+                Ok(repositories) => {
+                    for repo in repositories.into_iter().filter(|repo| !repo.hidden) {
+                        if let Err(message) = call(cx, services.refresh_repository(repo.url)).await
+                        {
+                            failures.push(message);
+                        }
+                    }
                 }
+                Err(message) => failures.push(message),
             }
             let _ = store.update(cx, |store, cx| {
                 store.marketplace_refresh = None;
-                if let Err(message) = result {
-                    store.error = Some(message);
-                }
+                store.marketplace_refresh_error =
+                    (!failures.is_empty()).then(|| failures.join("\n"));
                 store.refresh(cx);
             });
         }));
@@ -1040,38 +1068,17 @@ impl ExtensionsStore {
         let task = cx.spawn(async move |store, cx| {
             let result: Result<(ExtensionId, bool), String> = async {
                 call(cx, services.install_extension(package.inner)).await?;
-                let installed = call(cx, services.installed_extensions()).await;
-                let offers = call(cx, services.extension_update_offers()).await;
-                let repositories = call(cx, services.repositories()).await;
-                let marketplace = call(cx, services.marketplace()).await;
-                let needs_configuration = installed
-                    .as_ref()
-                    .ok()
-                    .and_then(|rows| rows.iter().find(|row| row.id == id))
-                    .map_or(fallback_needs_config, |row| row.needs_configuration);
-                let _ = store.update(cx, |store, cx| {
-                    if let Ok(rows) = installed {
-                        store.installed = rows
-                            .into_iter()
-                            .map(ExtensionSummary::from_engine)
-                            .collect();
-                    }
-                    if let Ok(rows) = offers {
-                        store.offers = rows.into_iter().collect();
-                    }
-                    if let Ok(rows) = repositories {
-                        store.repositories =
-                            rows.into_iter().map(RepositoryInfo::from_engine).collect();
-                    }
-                    if let Ok(items) = marketplace {
-                        store.marketplace = items
-                            .into_iter()
-                            .map(MarketplaceItem::from_engine)
-                            .collect();
-                    }
-                    store.refresh(cx);
-                    cx.notify();
-                });
+                let pending = store
+                    .update(cx, Self::refresh_after_mutation)
+                    .map_err(|error| error.to_string())?;
+                let _ = pending.await;
+                let needs_configuration = store
+                    .update(cx, |store, _| {
+                        store
+                            .extension(&id)
+                            .map_or(fallback_needs_config, |row| row.needs_configuration)
+                    })
+                    .unwrap_or(fallback_needs_config);
                 Ok((id, needs_configuration))
             }
             .await;

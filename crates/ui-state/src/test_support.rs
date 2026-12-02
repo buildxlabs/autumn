@@ -908,6 +908,7 @@ pub struct ExtensionServices {
     prepare_results: Arc<Mutex<HashMap<String, Result<FakePrepareOutcome, String>>>>,
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     repo_calls: Arc<Mutex<Vec<RepositoryCommand>>>,
+    repository_refresh_errors: Arc<Mutex<HashMap<String, String>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     install_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     installed_fails: Arc<std::sync::atomic::AtomicBool>,
@@ -1152,6 +1153,13 @@ impl ExtensionServices {
     fn record_repo(&self, command: RepositoryCommand) {
         if let Ok(mut calls) = self.repo_calls.lock() {
             calls.push(command);
+        }
+    }
+
+    /// Makes a repository refresh fail at the service boundary.
+    pub fn fail_repository_refresh(&self, url: &str, reason: &str) {
+        if let Ok(mut errors) = self.repository_refresh_errors.lock() {
+            errors.insert(url.to_owned(), reason.to_owned());
         }
     }
 
@@ -1791,6 +1799,14 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
 
     fn refresh_repository(&self, url: String) -> BoxFuture<Result<RepositorySummary, EngineError>> {
         self.record_repo(RepositoryCommand::Refresh(url.clone()));
+        let error = self
+            .repository_refresh_errors
+            .lock()
+            .ok()
+            .and_then(|errors| errors.get(&url).cloned());
+        if let Some(reason) = error {
+            return Box::pin(async move { Err(RepositoryError::Fetch { url, reason }.into()) });
+        }
         let found = self.repositories.lock().ok().and_then(|mut repos| {
             let repo = repos.iter_mut().find(|repo| repo.url == url)?;
             if repo.error.is_none() {

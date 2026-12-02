@@ -6173,6 +6173,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn marketplace_global_refresh_displays_all_failures_and_keeps_refreshing(
+        cx: &mut TestAppContext,
+    ) {
+        use ui_state::{
+            MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::{ExtensionServices, RepositoryCommand},
+        };
+
+        let first = "https://broken.test/index.json";
+        let second = "https://down.test/index.json";
+        let working = "https://working.test/index.json";
+        let services = ExtensionServices::new(Vec::new()).with_repositories(
+            [first, second, working]
+                .map(|url| RepositoryInfo::new(url, None))
+                .into(),
+        );
+        services.fail_repository_refresh(first, "connection refused");
+        services.fail_repository_refresh(second, "gateway unavailable");
+        let (shell, store, _runtime) = open_extensions_tab(
+            cx,
+            &services,
+            Some(ui_state::ExtensionsTab::Marketplace),
+            |store| store.repositories().len() == 3 && !store.marketplace_loading(),
+        );
+        services.set_marketplace(vec![MarketplaceItem::new(
+            working,
+            Some("new-entry".to_owned()),
+            Some("New entry".to_owned()),
+            MarketplaceItemState::Installable,
+        )]);
+
+        shell.click(cx, "marketplace-refresh");
+        settle_extensions(cx, &store, |store| {
+            !store.marketplace_loading() && store.marketplace().len() == 1
+        });
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "marketplace-load-error"));
+        assert!(shell.shows(cx, "marketplace-install-0"));
+        shell.act(cx, |window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            for reason in ["connection refused", "gateway unavailable"] {
+                assert!(texts.iter().any(|text| text.text().contains(reason)));
+            }
+        });
+        assert_eq!(
+            services.repo_calls(),
+            [first, second, working].map(|url| RepositoryCommand::Refresh(url.to_owned())),
+        );
+    }
+
+    #[gpui_kit::test]
     fn marketplace_stale_banner_shows_reason_and_links_to_repositories(cx: &mut TestAppContext) {
         use ui_state::{
             MarketplaceItem, MarketplaceItemState, RepositoryInfo, test_support::ExtensionServices,
@@ -6603,8 +6654,7 @@ mod tests {
         assert_eq!(services.calls(), [(ExtensionCommand::Install, id.clone())]);
         shell.act(cx, WindowExt::close_dialog);
         cx.run_until_parked();
-        assert!(!shell.palette_open(cx));
-        std::thread::sleep(Duration::from_millis(15));
+        shell.act(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
 
         release
             .send(())
@@ -6639,17 +6689,30 @@ mod tests {
                 .extension(&id)
                 .is_some_and(|row| row.version == "2.0.0")
         });
+        // Observe every publication from the instant the newer snapshot lands.
+        let observed_id = id.clone();
+        let _subscription = cx.update(|cx| {
+            cx.observe(&store, move |store, cx| {
+                assert_eq!(
+                    store
+                        .read(cx)
+                        .extension(&observed_id)
+                        .map(|row| row.version.as_str()),
+                    Some("2.0.0"),
+                );
+            })
+        });
         let _ = release.send(());
-        for _ in 0..20 {
+        for _ in 0..100 {
             cx.run_until_parked();
+            let mut open = false;
+            shell.act(cx, |window, cx| open = window.has_active_dialog(cx));
+            if !open {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
-        shell.act(cx, |_, _| {});
-        assert!(!shell.palette_open(cx));
-        assert_eq!(
-            store.read_with(cx, |store, _| store.extension(&id).unwrap().version.clone()),
-            "2.0.0"
-        );
+        shell.act(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
     }
 
     #[gpui_kit::test]
