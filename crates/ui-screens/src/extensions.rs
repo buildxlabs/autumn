@@ -531,7 +531,13 @@ fn render_row(
     }
 
     // `⋯` menu: Settings… · Open in Playground · Remove….
-    row.child(more_menu(store, summary, shell)).test_support()
+    row.child(
+        div()
+            .id("extension-row-menu")
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(more_menu(store, summary, shell)),
+    )
+    .test_support()
 }
 
 /// The `⋯` dropdown.

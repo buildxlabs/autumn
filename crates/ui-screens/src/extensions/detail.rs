@@ -20,12 +20,13 @@ use gpui_kit::component::{
     dialog::Dialog,
     input::{Input, InputEvent, InputState},
     label::Label,
-    setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+    setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     switch::Switch,
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, TestSupportExt, WeakEntity, Window, assets::IconName, div,
+    App, AppContext, Context, Display, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StyleRefinement, Styled, TestSupportExt, WeakEntity, Window,
+    assets::IconName, div, px,
 };
 use ui_state::{
     ExtensionSettingsView, ExtensionSummary, ExtensionsStore, ExtensionsTab, Route,
@@ -251,11 +252,26 @@ fn settings_section(
     for field in &view.fields {
         group = group.item(setting_item(store, &id, field));
     }
-    let out = div().id("extension-sheet-settings").test_support().child(
-        Settings::new("extension-sheet-settings-form")
-            .page(SettingPage::new("Settings").default_open(true).group(group)),
-    );
-    out.into_any_element()
+    let hidden = StyleRefinement {
+        display: Some(Display::None),
+        ..StyleRefinement::default()
+    };
+    div()
+        .id("extension-sheet-settings")
+        .test_support()
+        .h(px(if view.fields.is_empty() { 92. } else { 248. }))
+        .child(
+            Settings::new("extension-sheet-settings-form")
+                .sidebar_width(px(0.))
+                .sidebar_size_range(px(0.)..px(0.))
+                .sidebar_style(&hidden)
+                .page(
+                    SettingPage::new("Settings")
+                        .header_style(&hidden)
+                        .group(group),
+                ),
+        )
+        .into_any_element()
 }
 
 /// One field as a `SettingItem`.
@@ -277,7 +293,12 @@ fn setting_item(
         SettingKindView::Select { options, .. } => {
             SettingItem::new(label, select_field(store, id, field, options))
         }
-        SettingKindView::Number { .. } => SettingItem::new(label, number_field(store, id, field)),
+        SettingKindView::Number {
+            min, max, integer, ..
+        } => {
+            return number_item(store, id, field, (min, max, *integer))
+                .description(description(field));
+        }
         SettingKindView::Text { .. } => SettingItem::new(label, text_field(store, id, field)),
         _ => SettingItem::new(label, text_field(store, id, field)),
     };
@@ -328,40 +349,97 @@ fn read_text(store: &Entity<ExtensionsStore>, id: &ExtensionId, key: &str, cx: &
         })
 }
 
-/// A `number` field saving on valid input.
-fn number_field(
+/// A numeric setting that retains rejected text so the user can correct it.
+fn number_item(
     store: &Entity<ExtensionsStore>,
     id: &ExtensionId,
     field: &SettingFieldView,
-) -> SettingField<f64> {
-    let key = field.key.clone();
+    (min, max, integer): (&Option<f64>, &Option<f64>, bool),
+) -> SettingItem {
+    let requirement = if integer {
+        "Enter a whole number"
+    } else {
+        "Enter a number"
+    };
+    let requirement = match (min, max) {
+        (Some(min), Some(max)) => format!("{requirement} from {min} to {max}."),
+        (Some(min), None) => format!("{requirement} of at least {min}."),
+        (None, Some(max)) => format!("{requirement} of at most {max}."),
+        (None, None) => format!("{requirement}."),
+    };
     let store = store.clone();
     let id = id.clone();
-    let store_get = store.clone();
-    let id_get = id.clone();
-    let key_get = key.clone();
-    SettingField::number_input(
-        NumberFieldOptions::default(),
-        move |cx| read_number(&store_get, &id_get, &key_get, cx),
-        move |value: f64, cx| {
-            let (key, id, store) = (key.clone(), id.clone(), store.clone());
-            store.update(cx, |store, cx| {
-                store.set_setting(&id, &key, SettingValueView::Number(value), cx);
-            });
-        },
-    )
+    let field = field.clone();
+    SettingItem::render(move |_, window, cx| {
+        let key = SharedString::from(format!("extension-number-{}", field.key));
+        let state = window.use_keyed_state(
+            SharedString::from(format!("number-{}-{}", id.as_str(), field.key)),
+            cx,
+            |window, cx| {
+                let value = match field.effective_value() {
+                    SettingValueView::Number(number) => number.to_string(),
+                    _ => String::new(),
+                };
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+                let (store, id, field) = (store.clone(), id.clone(), field.clone());
+                let subscription =
+                    cx.subscribe(&input, move |state: &mut NumberState, input, event, cx| {
+                        match event {
+                            InputEvent::Change => {
+                                let value = input
+                                    .read(cx)
+                                    .value()
+                                    .parse()
+                                    .ok()
+                                    .map(SettingValueView::Number);
+                                state.pending = value.filter(|value| field.accepts(value));
+                                state.rejected = state.pending.is_none();
+                                cx.notify();
+                            }
+                            InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                                if let Some(value) = state.pending.take() {
+                                    store.update(cx, |store, cx| {
+                                        store.set_setting(&id, &field.key, value, cx);
+                                    });
+                                }
+                            }
+                            InputEvent::Focus => {}
+                        }
+                    });
+                NumberState {
+                    input,
+                    pending: None,
+                    rejected: false,
+                    _subscription: subscription,
+                }
+            },
+        );
+        let state = state.read(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new(field.label.clone()).font_weight(FontWeight::MEDIUM))
+            .child(
+                div()
+                    .id(key)
+                    .test_support()
+                    .child(Input::new(&state.input).aria_label(field.label.clone())),
+            )
+            .children(state.rejected.then(|| {
+                Label::new(requirement.clone())
+                    .text_xs()
+                    .text_color(cx.theme().colors.danger)
+            }))
+            .into_any_element()
+    })
 }
 
-fn read_number(store: &Entity<ExtensionsStore>, id: &ExtensionId, key: &str, cx: &App) -> f64 {
-    store
-        .read(cx)
-        .settings(id)
-        .and_then(|view| view.fields.iter().find(|f| f.key == key))
-        .and_then(|f| match f.effective_value() {
-            SettingValueView::Number(n) => Some(n),
-            _ => None,
-        })
-        .unwrap_or(0.0)
+struct NumberState {
+    input: Entity<InputState>,
+    pending: Option<SettingValueView>,
+    rejected: bool,
+    _subscription: gpui_kit::Subscription,
 }
 
 /// A `toggle` field.
@@ -465,19 +543,24 @@ fn secret_item(
                 input.toggle_masked(window, cx);
             });
             let (store, id, key_sub) = (store.clone(), id.clone(), key_in);
-            let subscription = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
-                // Commit once on blur/Enter, not per keystroke (no partial secret).
-                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    let value = input.read(cx).value().to_string();
-                    if value.is_empty() {
-                        return;
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                move |_, input, event: &InputEvent, window, cx| {
+                    // Commit once on blur/Enter, not per keystroke (no partial secret).
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        let value = input.read(cx).value().to_string();
+                        if value.is_empty() {
+                            return;
+                        }
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        let (store, id, key) = (store.clone(), id.clone(), key_sub.clone());
+                        store.update(cx, |store, cx| {
+                            store.set_setting(&id, &key, SettingValueView::Text(value), cx);
+                        });
                     }
-                    let (store, id, key) = (store.clone(), id.clone(), key_sub.clone());
-                    store.update(cx, |store, cx| {
-                        store.set_setting(&id, &key, SettingValueView::Text(value), cx);
-                    });
-                }
-            });
+                },
+            );
             SecretState {
                 input,
                 _subscription: subscription,
@@ -485,19 +568,21 @@ fn secret_item(
         });
         let muted = cx.theme().colors.muted_foreground;
         div()
-            .id(SharedString::from(format!("extension-secret-{key}")))
-            .test_support()
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(label).font_weight(FontWeight::MEDIUM))
-            .child(Input::new(&state.read(cx).input))
+            .child(Label::new(label.clone()).font_weight(FontWeight::MEDIUM))
+            .child(
+                div()
+                    .id(SharedString::from(format!("extension-secret-{key}")))
+                    .test_support()
+                    .child(Input::new(&state.read(cx).input).aria_label(label)),
+            )
             .child(
                 Label::new("Stored in the system keychain")
                     .text_xs()
                     .text_color(muted),
             )
-            .test_support()
             .into_any_element()
     })
 }

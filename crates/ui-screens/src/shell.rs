@@ -1136,6 +1136,15 @@ impl AppShell {
         else {
             return;
         };
+        self.open_release_list_for_context(context, window, cx);
+    }
+
+    fn open_release_list_for_context(
+        &self,
+        context: ui_state::release_list::ReleaseListContext,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
         let store = self.release_list.clone();
         store.update(cx, |store, cx| store.open(context, cx));
         let screen_store = store.clone();
@@ -1143,14 +1152,9 @@ impl AppShell {
             cx.new(|cx| crate::release_list::ReleaseListScreen::new(screen_store, window, cx));
         let shell_handle = self.shell_handle.clone();
         screen.update(cx, |screen, _| {
-            screen.set_on_open_extension(std::rc::Rc::new(move |id, cx| {
-                let shell = shell_handle.clone();
-                // Close the release-list sheet so it doesn't cover the
-                // detail sheet / steal focus; Back then closes the sheet.
-                if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-                    let _ = window.update(cx, |_, window, cx| window.close_sheet(cx));
-                }
-                let _ = shell.update(cx, |shell, cx| {
+            screen.set_on_open_extension(std::rc::Rc::new(move |id, window, cx| {
+                window.close_sheet(cx);
+                let _ = shell_handle.update(cx, |shell, cx| {
                     shell.navigate(
                         ui_state::Route::Extensions {
                             tab: None,
@@ -4918,12 +4922,14 @@ mod tests {
         let id = ExtensionId::new("nyaa");
 
         shell.click(cx, "extension-toggle-nyaa");
+        assert!(!shell.shows(cx, "extension-sheet"));
         settle_extensions(cx, &store, |store| {
             store.extension(&id).is_some_and(|row| row.enabled)
         });
         assert_eq!(services.calls(), [(ExtensionCommand::Enable, id.clone())]);
 
         shell.click(cx, "extension-more-nyaa");
+        assert!(!shell.shows(cx, "extension-sheet"));
         shell.pick(cx, 2);
         shell.act(cx, |window, cx| assert!(window.has_active_dialog(cx)));
         assert_eq!(
@@ -5088,73 +5094,87 @@ mod tests {
         (shell, store, runtime)
     }
 
+    fn rendered_text(shell: &Shell, cx: &mut TestAppContext) -> String {
+        let mut text = String::new();
+        shell.act(cx, |window, _| {
+            text = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(gpui_kit::base::test_support::TextSnapshot::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        });
+        text
+    }
+
     #[gpui_kit::test]
     fn a_secret_field_never_renders_its_value(cx: &mut TestAppContext) {
+        const SECRET: &str = "distinctive-token-4826";
         let id = domain::ExtensionId::new("nyaa");
         let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
-        let mut view = sheet_settings_view();
-        if let Some(secret) = view.fields.iter_mut().find(|f| f.key == "token") {
-            secret.secret_set = true;
-        }
-        services.set_settings(id.clone(), view);
-        let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
 
-        assert!(
-            shell.shows(cx, "extension-sheet"),
-            "the detail sheet renders"
+        shell.act(cx, |window, _| window.activate_window());
+
+        shell.click(cx, "extension-secret-token");
+        shell.input(cx, SECRET);
+        assert_eq!(
+            services.saved_count(),
+            0,
+            "typing does not write to the keychain"
         );
-        assert!(
-            shell.shows(cx, "extension-sheet-settings"),
-            "the settings form renders"
+        let text = rendered_text(&shell, cx);
+        assert!(text.contains("Stored in the system keychain"));
+        assert!(!text.contains(SECRET));
+
+        shell.press(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(services.saved_count(), 1, "Enter commits one secret");
+        shell.click(cx, "extension-number-limit");
+        cx.run_until_parked();
+        assert_eq!(
+            services.saved_count(),
+            1,
+            "blur does not repeat the Enter save"
         );
-        // The secret field renders masked; typed value never appears in output.
-        if shell.shows(cx, "extension-secret-token") {
-            shell.act(cx, |window, cx| {
-                window.click("extension-secret-token", cx);
-                window.input("hunter2-supersecret", cx);
-            });
-        }
-        let secret_value = store.read_with(cx, |store, _| {
-            store
-                .settings(&id)
-                .and_then(|v| v.fields.iter().find(|f| f.key == "token").cloned())
-                .map(|f| f.value)
-        });
-        assert_eq!(secret_value, Some(ui_state::SettingValueView::Unset));
+
+        shell.click(cx, "extension-secret-token");
+        shell.input(cx, SECRET);
+        assert_eq!(services.saved_count(), 1);
+        assert!(!rendered_text(&shell, cx).contains(SECRET));
+        shell.click(cx, "extension-number-limit");
+        cx.run_until_parked();
+        assert_eq!(services.saved_count(), 2, "blur commits one secret");
+        assert!(!rendered_text(&shell, cx).contains(SECRET));
     }
 
     #[gpui_kit::test]
     fn a_valid_edit_saves_and_an_invalid_one_does_not(cx: &mut TestAppContext) {
+        use gpui_kit::component::input::SelectAll;
+
         let id = domain::ExtensionId::new("nyaa");
         let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
         services.set_settings(id.clone(), sheet_settings_view());
-        let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
 
-        let before = services.saved_count();
-        // Drive the rendered number input.
-        store.update(cx, |store, cx| {
-            store.set_setting(&id, "limit", ui_state::SettingValueView::Number(5.0), cx);
+        shell.click(cx, "extension-number-limit");
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
         });
-        for _ in 0..50 {
-            cx.run_until_parked();
-            if services.saved_count() > before {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(services.saved_count() > before, "a valid edit saves");
-
-        let after_valid = services.saved_count();
-        store.update(cx, |store, cx| {
-            store.set_setting(&id, "limit", ui_state::SettingValueView::Number(999.0), cx);
-        });
+        shell.input(cx, "5");
+        shell.press(cx, "enter");
         cx.run_until_parked();
-        assert_eq!(
-            services.saved_count(),
-            after_valid,
-            "an invalid edit does not save"
-        );
-        assert!(shell.shows(cx, "extension-sheet-settings"));
+        assert_eq!(services.saved_count(), 1, "a valid edit saves");
+        assert!(!rendered_text(&shell, cx).contains("Enter a whole number from 0 to 10."));
+
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+        });
+        shell.input(cx, "999");
+        shell.press(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(services.saved_count(), 1, "an invalid edit does not save");
+        assert!(rendered_text(&shell, cx).contains("Enter a whole number from 0 to 10."));
     }
 
     #[gpui_kit::test]
@@ -5176,20 +5196,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_deep_link_opens_the_sheet_and_back_closes_it(cx: &mut TestAppContext) {
-        let id = domain::ExtensionId::new("nyaa");
-        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
-        services.set_settings(id.clone(), sheet_settings_view());
-        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+    fn a_release_lane_notice_opens_the_detail_sheet_and_back_closes_it(cx: &mut TestAppContext) {
+        use ui_state::test_support::{ExtensionServices, release_list_context};
 
-        assert!(
-            shell.shows(cx, "extension-sheet"),
-            "a deep link opens the sheet"
-        );
+        let services = ExtensionServices::new(vec![extension_row("nyaa")])
+            .with_release_lane_failure(domain::ExtensionId::new("nyaa"));
+        let (shell, _store, _runtime) = open_installed(cx, &services);
+        let release_list = shell.view.update(cx, |shell, cx| {
+            let playback = shell.playback_store.clone();
+            shell.release_list = cx
+                .new(|_| ui_state::ReleaseListStore::new(std::sync::Arc::new(services), playback));
+            shell.release_list.clone()
+        });
+        shell.act(cx, |window, cx| {
+            shell.view.update(cx, |shell, cx| {
+                shell.open_release_list_for_context(release_list_context(), window, cx);
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while release_list.read_with(cx, |store, _| store.searching()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "release search did not finish"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert!(rendered_text(&shell, cx).contains("provider did not reply"));
+        assert!(shell.shows(cx, "release-list"));
+        shell.click(cx, "release-lane-nyaa");
+        assert!(shell.shows(cx, "extension-sheet"));
+        assert!(!shell.shows(cx, "release-list"));
         shell.act(cx, |window, cx| {
             window.dispatch_action(Box::new(ui_state::actions::GoBack), cx);
         });
-        assert!(!shell.shows(cx, "extension-sheet"), "Back closes the sheet");
+        assert!(!shell.shows(cx, "extension-sheet"));
+        assert!(!shell.shows(cx, "release-list"));
     }
 
     #[gpui_kit::test]

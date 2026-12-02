@@ -8,11 +8,12 @@
 
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window,
     component::{
         ActiveTheme, Disableable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        label::Label,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div,
@@ -27,10 +28,11 @@ use ui_state::release_list::{
 
 use crate::entry_torrent::availability_pill;
 
-/// The release-list sheet body.
 /// Callback invoked when an extension-lane notice is opened (#314).
-pub(crate) type OnOpenExtension = std::rc::Rc<dyn Fn(domain::ExtensionId, &mut App) + 'static>;
+pub(crate) type OnOpenExtension =
+    std::rc::Rc<dyn Fn(domain::ExtensionId, &mut Window, &mut App) + 'static>;
 
+/// The release-list sheet body.
 pub(crate) struct ReleaseListScreen {
     store: Entity<ReleaseListStore>,
     input: Entity<InputState>,
@@ -177,6 +179,7 @@ impl Render for ReleaseListScreen {
 
         div()
             .id("release-list")
+            .test_support()
             .flex()
             .flex_col()
             .gap_3()
@@ -199,18 +202,19 @@ impl Render for ReleaseListScreen {
                             .cursor_pointer()
                             .text_sm()
                             .text_color(amber)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 if let Some(on_open) = &on_open {
-                                    on_open(extension.clone(), cx);
+                                    on_open(extension.clone(), window, cx);
                                 }
                             })
-                            .child(body)
+                            .test_support()
+                            .child(Label::new(body))
                             .into_any_element()
                     }
                     None => div()
                         .text_sm()
                         .text_color(amber)
-                        .child(body)
+                        .child(Label::new(body))
                         .into_any_element(),
                 }
             }))

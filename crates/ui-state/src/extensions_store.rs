@@ -846,6 +846,7 @@ impl ExtensionsStore {
             )
             .await;
             let _ = store.update(cx, |store, cx| {
+                store.settings_commands.remove(&target);
                 match result {
                     Ok(()) => {
                         store.settings_error = None;
@@ -886,6 +887,7 @@ impl ExtensionsStore {
 
 /// Converts a ui-state settings view back to `extensions::SettingsView`
 /// (used by test fakes; screens never construct engine types).
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn to_engine_settings(view: ExtensionSettingsView) -> extensions::SettingsView {
     let fields = view
         .fields

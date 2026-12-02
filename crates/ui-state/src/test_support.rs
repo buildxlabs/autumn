@@ -883,7 +883,7 @@ impl EngineServices for EntryLibraryServices {
 }
 
 /// Recorded `save_extension_settings` calls.
-pub type SavedSettings = Vec<(ExtensionId, Vec<(String, extensions::SettingChange)>)>;
+type SavedSettings = Vec<(ExtensionId, Vec<(String, extensions::SettingChange)>)>;
 
 /// An engine fake that serves a canned installed-extension list and update
 /// offers (#312); the other calls stay pending. Clones share the canned
@@ -896,6 +896,7 @@ pub struct ExtensionServices {
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     installed_fails: Arc<std::sync::atomic::AtomicBool>,
+    release_lane_failure: Option<ExtensionId>,
     /// Settings forms served by `extension_settings`.
     settings: Arc<Mutex<std::collections::HashMap<ExtensionId, crate::ExtensionSettingsView>>>,
     /// Recorded `(id, changes)` `save_extension_settings` calls.
@@ -921,6 +922,13 @@ pub enum ExtensionCommand {
 }
 
 impl ExtensionServices {
+    /// Makes a release-list search report a failed extension lane.
+    #[must_use]
+    pub fn with_release_lane_failure(mut self, id: ExtensionId) -> Self {
+        self.release_lane_failure = Some(id);
+        self
+    }
+
     /// Makes `installed_extensions` return an error when `fails`.
     #[expect(clippy::fn_params_excessive_bools, reason = "a single failure toggle")]
     pub fn set_installed_fails(&self, fails: bool) {
@@ -1005,6 +1013,32 @@ impl ExtensionServices {
 }
 
 impl EngineServices for ExtensionServices {
+    fn search_releases(
+        &self,
+        _keyword: String,
+        _refresh: bool,
+    ) -> BoxFuture<Result<search::SearchOutcome, search::Error>> {
+        let failures = self
+            .release_lane_failure
+            .clone()
+            .map(|id| search::LaneFailure {
+                indexer: search::Indexer::Extension {
+                    id: id.clone(),
+                    name: Arc::from("Test provider"),
+                },
+                error: search::Error::Provider {
+                    id,
+                    message: "provider did not reply".to_owned(),
+                },
+            });
+        Box::pin(async move {
+            Ok(search::SearchOutcome {
+                torrents: Vec::new(),
+                failures: failures.into_iter().collect(),
+            })
+        })
+    }
+
     fn detail(&self, _anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
         Box::pin(std::future::pending())
     }
@@ -1172,13 +1206,10 @@ impl EngineServices for ExtensionServices {
         id: ExtensionId,
         changes: Vec<(String, extensions::SettingChange)>,
     ) -> BoxFuture<Result<(), EngineError>> {
-        let services = self.clone();
-        Box::pin(async move {
-            if let Ok(mut saved) = services.saved.lock() {
-                saved.push((id, changes));
-            }
-            Ok(())
-        })
+        if let Ok(mut saved) = self.saved.lock() {
+            saved.push((id, changes));
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn add_extension_lan_host(
@@ -1207,5 +1238,27 @@ impl EngineServices for ExtensionServices {
             }
             Ok(())
         })
+    }
+}
+
+/// A release-list fixture for episode 1 of a catalog entry.
+#[must_use]
+pub fn release_list_context() -> crate::release_list::ReleaseListContext {
+    crate::release_list::ReleaseListContext {
+        media: MediaId::new(1),
+        anilist_id: 1,
+        episode: 1,
+        episode_title: None,
+        season: 1,
+        absolute_episode: None,
+        search: search::SearchRequest::new(vec!["Frieren".to_owned()], 1, 1),
+        target: search::EpisodeTarget::new(1, 1),
+        availability: search::Availability::default(),
+        media_title: "Frieren".to_owned(),
+        poster: None,
+        profile: settings::AutoSelectProfile::default(),
+        profiles: Vec::new(),
+        prefill_query: "Frieren".to_owned(),
+        failure_reason: None,
     }
 }
