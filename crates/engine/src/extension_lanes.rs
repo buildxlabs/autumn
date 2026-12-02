@@ -389,15 +389,22 @@ impl ExtensionLanes {
         &self.repositories
     }
 
-    /// Drops a staged replacement review (#316).
-    pub(crate) fn cancel_replace(&self, id: &ExtensionId) {
-        self.updates.cancel_replace(id);
-    }
-
     /// Removes a repository and invalidates offers that came from it (#316).
     pub(crate) async fn remove_repository(&self, url: &str) -> Result<(), RepositoryError> {
-        self.repositories.remove(url).await?;
-        self.updates.invalidate_repository(url);
+        self.updates.remove_repository(url).await?;
+        self.publish_pending().await;
+        Ok(())
+    }
+
+    /// Changes repository visibility and publishes any resulting offer changes.
+    pub(crate) async fn set_repository_visibility(
+        &self,
+        url: &str,
+        visibility: db::Visibility,
+    ) -> Result<(), RepositoryError> {
+        self.updates
+            .set_repository_visibility(url, visibility)
+            .await?;
         self.publish_pending().await;
         Ok(())
     }
@@ -708,11 +715,11 @@ async fn needs_configuration(settings: &ExtensionSettings, id: &ExtensionId) -> 
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{future::Future, sync::Arc};
+    use std::{future::Future, sync::Arc, time::SystemTime};
 
     use db::Db;
     use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
-    use extensions::Packages;
+    use extensions::{Packages, UpdateError, UpdateState};
     use search::{Indexer, Query, SearchOutcome, Searcher, Torrent, Transport};
     use settings::AppPaths;
     use tempfile::TempDir;
@@ -1443,6 +1450,187 @@ pub(super) mod tests {
         assert_eq!(extension_rows(&fixture.search()).len(), 1, "it still runs");
     }
 
+    fn prepare_fixture_entry(fixture: &Fixture, url: &str) -> extensions::InstallOutcome {
+        fixture
+            .runtime
+            .block_on(
+                fixture
+                    .engine
+                    .prepare_extension_install(extensions::InstallSource::Entry {
+                        repository: url.to_owned(),
+                        id: "up-ext".to_owned(),
+                    }),
+            )
+            .expect("prepared")
+    }
+
+    fn install_fixture_origin(fixture: &Fixture, url: &str) {
+        let rt = &fixture.runtime;
+        rt.block_on(fixture.engine.add_repository(url.to_owned()))
+            .expect("added");
+        let prepared = match prepare_fixture_entry(fixture, url) {
+            extensions::InstallOutcome::Ready(prepared) => Some(prepared),
+            _ => None,
+        }
+        .expect("expected a fresh install");
+        rt.block_on(fixture.engine.install_extension(prepared))
+            .expect("installed");
+    }
+
+    #[test]
+    fn replace_reviews_and_applies_its_own_candidate_beside_an_ordinary_offer() {
+        let fixture = Fixture::start(&[]);
+        let rt = &fixture.runtime;
+        let id = ExtensionId::new("up-ext");
+        let (original, index) = serve_changing_index(rt, &[versioned("[Original] v1", "1.0.0")]);
+        install_fixture_origin(&fixture, &original);
+        *index.lock().expect("index") = repository_index(&[versioned("[Original] v2", "2.0.0")]);
+        rt.block_on(fixture.engine.check_extension_updates())
+            .expect("checked");
+
+        let other = serve_index(rt, &versioned("[Replacement] v2", "2.0.0"));
+        rt.block_on(fixture.engine.add_repository(other.clone()))
+            .expect("added");
+        let prepared = match prepare_fixture_entry(&fixture, &other) {
+            extensions::InstallOutcome::NeedsReplace { prepared, .. } => Some(prepared),
+            _ => None,
+        }
+        .expect("expected a cross-origin replacement");
+        let cancelled = rt
+            .block_on(fixture.engine.replace_extension(prepared.clone()))
+            .expect("replacement to cancel");
+        assert!(cancelled.new_payload.contains("[Replacement] v2"));
+        drop(cancelled);
+        let ordinary = rt
+            .block_on(fixture.engine.review_extension_update(id.clone()))
+            .expect("ordinary review survives replacement cancellation");
+        assert!(ordinary.new_payload.contains("[Original] v2"));
+
+        let replacement = rt
+            .block_on(fixture.engine.replace_extension(prepared.clone()))
+            .expect("replacement review");
+        assert_eq!(replacement.origin_change, Some((original, other.clone())));
+        assert!(replacement.new_payload.contains("[Replacement] v2"));
+        let other_review = rt
+            .block_on(fixture.engine.replace_extension(prepared))
+            .expect("another open review of the same replacement");
+        rt.block_on(
+            fixture
+                .engine
+                .apply_extension_update(id.clone(), replacement.candidate.into()),
+        )
+        .expect("replaced");
+        assert_eq!(summary(&fixture.installed(), "up-ext").origin_url, other);
+        assert!(matches!(
+            rt.block_on(
+                fixture
+                    .engine
+                    .apply_extension_update(id.clone(), other_review.candidate.into())
+            ),
+            Err(crate::EngineError::Update(UpdateError::OfferChanged(_)))
+        ));
+        assert!(matches!(
+            rt.block_on(
+                fixture
+                    .engine
+                    .apply_extension_update(id, ordinary.candidate.into())
+            ),
+            Err(crate::EngineError::Update(UpdateError::OfferChanged(_)))
+        ));
+    }
+
+    #[test]
+    fn a_prepared_check_cannot_republish_an_offer_after_skip_or_repository_removal() {
+        #[derive(Clone, Copy)]
+        enum Mutation {
+            Skip,
+            Remove,
+            RemoveAndReadd,
+        }
+        for mutation in [Mutation::Skip, Mutation::Remove, Mutation::RemoveAndReadd] {
+            let fixture = Fixture::start(&[]);
+            let rt = &fixture.runtime;
+            let id = ExtensionId::new("up-ext");
+            let (url, index) = serve_changing_index(rt, &[versioned("[Up] v1", "1.0.0")]);
+            install_fixture_origin(&fixture, &url);
+            *index.lock().expect("index") = repository_index(&[versioned("[Up] v2", "2.0.0")]);
+            rt.block_on(fixture.engine.check_extension_updates())
+                .expect("checked");
+            let review = rt
+                .block_on(fixture.engine.review_extension_update(id.clone()))
+                .expect("initial offer");
+
+            let (ready, release) = fixture.engine.extensions.updates.pause_next_publication();
+            let check = rt.spawn(fixture.engine.check_extension_updates());
+            rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), ready)
+                    .await
+                    .expect("the check reached publication")
+                    .expect("candidate prepared");
+                match mutation {
+                    Mutation::Skip => {
+                        fixture
+                            .engine
+                            .skip_extension_update(id.clone(), review.candidate.clone().into())
+                            .await
+                            .expect("skipped");
+                    }
+                    Mutation::Remove | Mutation::RemoveAndReadd => {
+                        fixture
+                            .engine
+                            .remove_repository(format!("{url}/"))
+                            .await
+                            .expect("removed");
+                        if matches!(mutation, Mutation::RemoveAndReadd) {
+                            fixture
+                                .engine
+                                .add_repository(url.clone())
+                                .await
+                                .expect("re-added");
+                        }
+                    }
+                }
+                assert_eq!(
+                    fixture
+                        .engine
+                        .extension_update_offers()
+                        .await
+                        .expect("offers"),
+                    [],
+                );
+                release.send(()).expect("resume the check");
+                let checks = check.await.expect("check joined").expect("check complete");
+                let expected = match mutation {
+                    Mutation::Skip => UpdateState::Skipped {
+                        version: "2.0.0".to_owned(),
+                    },
+                    Mutation::Remove => UpdateState::OriginRemoved,
+                    Mutation::RemoveAndReadd => UpdateState::UpToDate,
+                };
+                assert!(
+                    checks
+                        .iter()
+                        .any(|check| check.id == id && check.state == expected)
+                );
+                assert_eq!(
+                    fixture
+                        .engine
+                        .extension_update_offers()
+                        .await
+                        .expect("offers"),
+                    [],
+                );
+                assert!(matches!(
+                    fixture
+                        .engine
+                        .apply_extension_update(id, review.candidate.into())
+                        .await,
+                    Err(crate::EngineError::Update(UpdateError::OfferChanged(_)))
+                ));
+            });
+        }
+    }
+
     #[test]
     fn update_events_follow_offer_ids_and_versions_at_the_same_count() {
         let fixture = Fixture::start(&[]);
@@ -1483,9 +1671,18 @@ pub(super) mod tests {
             ("beta", "3.0.0", &[1][..]),
             ("beta", "3.0.0", &[][..]),
         ] {
-            *index.lock().expect("the index lock") = repository_index(&[entry(id, version)]);
+            let incompatible_id = if id == "alpha" { "beta" } else { "alpha" };
+            let mut incompatible = entry(incompatible_id, "9.0.0");
+            incompatible
+                .as_object_mut()
+                .expect("manifest object")
+                .insert("api_version".to_owned(), 99.into());
+            *index.lock().expect("the index lock") =
+                repository_index(&[entry(id, version), incompatible]);
+            let started = SystemTime::now();
             rt.block_on(fixture.engine.check_extension_updates())
                 .expect("checked");
+            let finished = SystemTime::now();
             assert_eq!(
                 rt.block_on(fixture.engine.extension_update_offers())
                     .expect("offers"),
@@ -1500,11 +1697,24 @@ pub(super) mod tests {
                 })
                 .collect();
             assert_eq!(published, counts, "offer {id} {version}");
-            assert!(
-                events
-                    .iter()
-                    .any(|event| matches!(event, AppEvent::ExtensionUpdateChecks { .. })),
-                "every check publishes its time and incompatible results"
+            let check_events: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AppEvent::ExtensionUpdateChecks { at, incompatible } => {
+                        Some((*at, incompatible.as_slice()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(check_events.len(), 1, "{events:?}");
+            let (at, incompatible) = check_events.first().expect("the check event");
+            assert!((started..=finished).contains(at), "{at:?}");
+            assert_eq!(
+                *incompatible,
+                [(
+                    ExtensionId::new(incompatible_id),
+                    "9.0.0 needs a newer Autumn".to_owned()
+                )]
             );
         }
     }
@@ -1581,7 +1791,7 @@ pub(super) mod tests {
         rt.block_on(
             fixture
                 .engine
-                .apply_extension_update(id.clone(), review.candidate),
+                .apply_extension_update(id.clone(), review.candidate.into()),
         )
         .expect("applied");
         assert_eq!(

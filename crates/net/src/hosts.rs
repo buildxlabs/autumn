@@ -124,11 +124,10 @@ impl DeclaredHost {
         };
         match (&self.0, &other.0) {
             (Pattern::Exact(a), Pattern::Exact(b)) => a == b,
-            (Pattern::Subdomains(a), Pattern::Subdomains(b)) => a == b,
-            (Pattern::Subdomains(suffix), Pattern::Exact(NormalizedHost::Domain(name))) => name
-                .strip_suffix(suffix.as_str())
-                .and_then(|label| label.strip_suffix('.'))
-                .is_some_and(|label| !label.is_empty()),
+            (Pattern::Subdomains(a), Pattern::Subdomains(b)) => a == b || is_subdomain(b, a),
+            (Pattern::Subdomains(suffix), Pattern::Exact(NormalizedHost::Domain(name))) => {
+                is_subdomain(name, suffix)
+            }
             _ => false,
         }
     }
@@ -136,13 +135,18 @@ impl DeclaredHost {
     pub(crate) fn matches(&self, host: &NormalizedHost) -> bool {
         match (&self.0, host) {
             (Pattern::Exact(exact), host) => exact == host,
-            (Pattern::Subdomains(suffix), NormalizedHost::Domain(name)) => name
-                .strip_suffix(suffix.as_str())
-                .and_then(|label| label.strip_suffix('.'))
-                .is_some_and(|label| !label.is_empty()),
+            (Pattern::Subdomains(suffix), NormalizedHost::Domain(name)) => {
+                is_subdomain(name, suffix)
+            }
             (Pattern::Subdomains(_), NormalizedHost::Ip(_)) => false,
         }
     }
+}
+
+fn is_subdomain(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .and_then(|label| label.strip_suffix('.'))
+        .is_some_and(|label| !label.is_empty())
 }
 
 impl FromStr for DeclaredHost {

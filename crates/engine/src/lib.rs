@@ -167,6 +167,36 @@ pub enum EngineError {
     Update(#[from] extensions::UpdateError),
 }
 
+/// The candidate an extension review authorized for a later mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedCandidate(extensions::ReviewedCandidate);
+
+impl From<extensions::ReviewedCandidate> for ReviewedCandidate {
+    fn from(candidate: extensions::ReviewedCandidate) -> Self {
+        Self(candidate)
+    }
+}
+
+impl ReviewedCandidate {
+    /// Identifies the extension to mutate.
+    #[must_use]
+    pub fn id(&self) -> &ExtensionId {
+        self.0.id()
+    }
+
+    /// The candidate's version shown to the user.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        self.0.version()
+    }
+
+    /// Whether the candidate is a staged cross-origin replacement.
+    #[must_use]
+    pub fn is_replacement(&self) -> bool {
+        self.0.is_replacement()
+    }
+}
+
 /// The engine's services: what the Anime Entry and Home screens call through
 /// [`bridge::run`]. Boxed futures make the trait object-safe: stores hold
 /// `Arc<dyn EngineServices>`, and tests fake it.
@@ -681,7 +711,7 @@ pub trait EngineServices: Send + Sync + 'static {
     fn apply_extension_update(
         &self,
         _id: ExtensionId,
-        _candidate: extensions::ReviewedCandidate,
+        _candidate: ReviewedCandidate,
     ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
@@ -691,7 +721,7 @@ pub trait EngineServices: Send + Sync + 'static {
     fn skip_extension_update(
         &self,
         _id: ExtensionId,
-        _candidate: extensions::ReviewedCandidate,
+        _candidate: ReviewedCandidate,
     ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
@@ -710,11 +740,6 @@ pub trait EngineServices: Send + Sync + 'static {
         prepared: extensions::PreparedInstall,
     ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
         Box::pin(async move { Err(extensions::UpdateError::NoOffer(prepared.summary.id).into()) })
-    }
-
-    /// Drops a staged replacement review. The default is a no-op for fakes.
-    fn cancel_replace_extension(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        Box::pin(async { Ok(()) })
     }
 
     /// A torrent's file list, on demand for batch file pick (#221 Q7). The
@@ -1842,8 +1867,7 @@ impl EngineServices for Engine {
         let extensions = Arc::clone(&self.extensions);
         Box::pin(async move {
             Ok(extensions
-                .repositories()
-                .set_visibility(&url, visibility)
+                .set_repository_visibility(&url, visibility)
                 .await?)
         })
     }
@@ -1917,18 +1941,18 @@ impl EngineServices for Engine {
     fn apply_extension_update(
         &self,
         id: ExtensionId,
-        candidate: extensions::ReviewedCandidate,
+        candidate: ReviewedCandidate,
     ) -> BoxFuture<Result<(), EngineError>> {
-        self.run_update(id, UpdateStep::Apply(candidate))
+        self.run_update(id, UpdateStep::Apply(candidate.0))
     }
 
     fn skip_extension_update(
         &self,
         id: ExtensionId,
-        candidate: extensions::ReviewedCandidate,
+        candidate: ReviewedCandidate,
     ) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move { Ok(extensions.skip_update(&id, &candidate).await?) })
+        Box::pin(async move { Ok(extensions.skip_update(&id, &candidate.0).await?) })
     }
 
     fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
@@ -1941,14 +1965,6 @@ impl EngineServices for Engine {
     ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
         let extensions = Arc::clone(&self.extensions);
         Box::pin(async move { Ok(extensions.offer_replace(&prepared).await?) })
-    }
-
-    fn cancel_replace_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move {
-            extensions.cancel_replace(&id);
-            Ok(())
-        })
     }
 
     fn torrent_files(

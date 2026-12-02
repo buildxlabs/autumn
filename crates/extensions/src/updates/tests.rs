@@ -444,6 +444,7 @@ async fn a_replace_from_another_origin_updates_origin_url() {
         },
         manifest_json: with(v1(), "version", "3.0.0".into()).to_string(),
         repository: None,
+        fetched_payload_digest: None,
     };
     let review = fixture
         .updates
@@ -476,6 +477,21 @@ async fn a_replace_from_another_origin_updates_origin_url() {
         !origins.contains_key(&id()),
         "no longer tied to the repository"
     );
+}
+
+#[test]
+fn nested_wildcards_show_widening_and_narrowing() {
+    let broad = ["*.example.org".to_owned()];
+    let narrow = ["*.api.example.org".to_owned()];
+    let widened = host_diff(&narrow, &broad);
+    assert_eq!(widened.widened, [(narrow[0].clone(), broad[0].clone())]);
+    assert_eq!(widened.added, Vec::<String>::new());
+    assert_eq!(widened.removed, Vec::<String>::new());
+
+    let narrowed = host_diff(&broad, &narrow);
+    assert_eq!(narrowed.added, Vec::<String>::new());
+    assert_eq!(narrowed.widened, Vec::<(String, String)>::new());
+    assert_eq!(narrowed.removed, broad);
 }
 
 #[test]
@@ -544,6 +560,75 @@ async fn a_candidate_replaced_by_a_background_check_is_refused() {
 }
 
 #[tokio::test]
+async fn apply_and_skip_reject_changes_at_the_same_version() {
+    let fixture = fixture().await;
+    let hashed = with(
+        v2(),
+        "sha256",
+        format!(
+            "{:x}",
+            sha2::Sha256::digest(
+                v2().get("payload")
+                    .and_then(Value::as_str)
+                    .expect("the source")
+            )
+        )
+        .into(),
+    );
+    let cases = [
+        (
+            v2(),
+            with(
+                v2(),
+                "payload",
+                v2().get("payload")
+                    .and_then(Value::as_str)
+                    .expect("the source")
+                    .replace("two", "changed")
+                    .into(),
+            ),
+        ),
+        (
+            hashed.clone(),
+            with(
+                hashed.clone(),
+                "permissions",
+                json!({"hosts": ["other.example.org"]}),
+            ),
+        ),
+        (
+            hashed.clone(),
+            with(
+                hashed,
+                "settings",
+                json!([{"key": "other", "label": "Other", "type": "text"}]),
+            ),
+        ),
+    ];
+    for (original, changed) in cases {
+        fixture.serve(&[original]);
+        fixture.state().await;
+        let reviewed = fixture.updates.review(&id()).await.expect("reviewed");
+        fixture.serve(&[changed]);
+        fixture.state().await;
+
+        assert!(matches!(
+            fixture
+                .updates
+                .apply(&id(), &reviewed.candidate, at(20))
+                .await,
+            Err(UpdateError::OfferChanged(_))
+        ));
+        assert!(matches!(
+            fixture.updates.skip(&id(), &reviewed.candidate).await,
+            Err(UpdateError::OfferChanged(_))
+        ));
+        assert_eq!(fixture.version().await, "1.0.0");
+        assert_eq!(fixture.updates.pending(), [(id(), "2.0.0".to_owned())]);
+    }
+}
+
+#[tokio::test]
 async fn a_hidden_repository_is_not_checked_and_has_no_offer() {
     let fixture = fixture().await;
     fixture
@@ -568,47 +653,78 @@ async fn removing_a_repository_invalidates_its_pending_offer() {
     fixture.serve(&[v2()]);
     fixture.state().await;
     assert_eq!(fixture.updates.pending(), [(id(), "2.0.0".to_owned())]);
-    fixture.updates.invalidate_repository(&fixture.url.clone());
+    fixture
+        .updates
+        .remove_repository(&format!("{}/", fixture.url))
+        .await
+        .expect("removed");
     assert_eq!(fixture.updates.pending(), Vec::new());
 }
 
 #[tokio::test]
 async fn rollback_after_a_cross_origin_replace_restores_the_install_marker() {
-    let fixture = fixture().await;
-    let prepared = crate::repository::PreparedInstall {
-        summary: crate::InstallSummary {
-            id: id(),
-            name: "Updatable".to_owned(),
-            version: "3.0.0".to_owned(),
-            author: "other".to_owned(),
-            origin_url: "https://other.example/up.json".to_owned(),
-            kind: "torrent-provider".to_owned(),
-            runtime: "luau".to_owned(),
-            hosts: vec!["api.example.org".to_owned()],
-            settings: Vec::new(),
-        },
-        manifest_json: with(v1(), "version", "3.0.0".into()).to_string(),
-        repository: None,
-    };
-    let review = fixture
-        .updates
-        .offer_replace(&prepared)
-        .await
-        .expect("the replacement review");
-    assert!(
-        fixture.updates.pending().is_empty(),
-        "staged out of the queue"
-    );
-    fixture
-        .updates
-        .apply(&id(), &review.candidate, at(20))
-        .await
-        .expect("replaced");
-    fixture
-        .updates
-        .rollback(&id(), at(30))
-        .await
-        .expect("rolled back");
-    let origins = fixture.repositories.origins().await.expect("origins");
-    assert_eq!(origins.get(&id()), Some(&crate::Origin::Current));
+    for change in [
+        Some(db::Visibility::Shown),
+        Some(db::Visibility::Hidden),
+        None,
+    ] {
+        let fixture = fixture().await;
+        let prepared = crate::repository::PreparedInstall {
+            summary: crate::InstallSummary {
+                id: id(),
+                name: "Updatable".to_owned(),
+                version: "3.0.0".to_owned(),
+                author: "other".to_owned(),
+                origin_url: "https://other.example/up.json".to_owned(),
+                kind: "torrent-provider".to_owned(),
+                runtime: "luau".to_owned(),
+                hosts: vec!["api.example.org".to_owned()],
+                settings: Vec::new(),
+            },
+            manifest_json: with(v1(), "version", "3.0.0".into()).to_string(),
+            repository: None,
+            fetched_payload_digest: None,
+        };
+        let review = fixture
+            .updates
+            .offer_replace(&prepared)
+            .await
+            .expect("the replacement review");
+        assert!(
+            fixture.updates.pending().is_empty(),
+            "staged out of the queue"
+        );
+        fixture
+            .updates
+            .apply(&id(), &review.candidate, at(20))
+            .await
+            .expect("replaced");
+        let state = match change {
+            Some(db::Visibility::Hidden) => {
+                fixture
+                    .updates
+                    .set_repository_visibility(&fixture.url, db::Visibility::Hidden)
+                    .await
+                    .expect("hidden");
+                UpdateState::OriginHidden
+            }
+            None => {
+                fixture
+                    .updates
+                    .remove_repository(&fixture.url)
+                    .await
+                    .expect("removed");
+                UpdateState::OriginRemoved
+            }
+            _ => UpdateState::UpToDate,
+        };
+        fixture
+            .updates
+            .rollback(&id(), at(30))
+            .await
+            .expect("rolled back");
+        let installs = fixture.db.repositories().installs().await.expect("markers");
+        assert_eq!(installs.get(&id()), Some(&fixture.url));
+        assert_eq!(fixture.state().await, state);
+    }
 }

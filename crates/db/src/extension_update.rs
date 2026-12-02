@@ -14,9 +14,12 @@ use crate::{DbError, NewExtension};
 /// What an update does with the package it replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Rollback {
+pub enum Rollback<'a> {
     /// Keep it as the rollback snapshot (an update or replace).
-    Snapshot,
+    Snapshot {
+        /// Provenance of the incoming package, or none for a manifest URL.
+        repository: Option<&'a str>,
+    },
     /// Drop the snapshot (a rollback, which consumes it).
     Clear,
 }
@@ -33,7 +36,7 @@ impl<'a> ExtensionUpdateRepo<'a> {
     }
 
     /// Replaces `package.id`'s package and its non-secret settings in one
-    /// transaction. Clears `auto_disabled`, `last_error` and
+    /// transaction with the repository-install marker. Clears `auto_disabled`, `last_error` and
     /// `skipped_version`; keeps `enabled`. Nothing changes on failure.
     ///
     /// # Errors
@@ -44,16 +47,33 @@ impl<'a> ExtensionUpdateRepo<'a> {
         &self,
         package: &NewExtension,
         settings: &BTreeMap<String, String>,
-        rollback: Rollback,
+        rollback: Rollback<'_>,
         now: SystemTime,
     ) -> Result<(), DbError> {
         let id = package.id.as_str();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // SQLite evaluates every right-hand side against the old row, so the
         // snapshot copies the package being replaced.
+        let restored_repository: Option<String> = match rollback {
+            Rollback::Snapshot { .. } => None,
+            Rollback::Clear => {
+                sqlx::query_scalar("SELECT rollback_repository_url FROM extensions WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten()
+            }
+        };
+        let repository = match rollback {
+            Rollback::Snapshot { repository } => repository,
+            Rollback::Clear => restored_repository.as_deref(),
+        };
         let update = match rollback {
-            Rollback::Snapshot => sqlx::query(
+            Rollback::Snapshot { .. } => sqlx::query(
                 "UPDATE extensions SET
+                 rollback_repository_url = (
+                    SELECT repository_url FROM repository_installs WHERE extension_id = extensions.id
+                 ),
                  rollback_origin_url = origin_url, rollback_version = version,
                  rollback_type = type, rollback_runtime = runtime,
                  rollback_manifest_json = manifest_json, rollback_payload = payload,
@@ -64,6 +84,7 @@ impl<'a> ExtensionUpdateRepo<'a> {
             ),
             Rollback::Clear => sqlx::query(
                 "UPDATE extensions SET
+                 rollback_repository_url = NULL,
                  rollback_origin_url = NULL, rollback_version = NULL, rollback_type = NULL,
                  rollback_runtime = NULL, rollback_manifest_json = NULL, rollback_payload = NULL,
                  origin_url = ?, version = ?, type = ?, runtime = ?, manifest_json = ?,
@@ -100,6 +121,21 @@ impl<'a> ExtensionUpdateRepo<'a> {
             .bind(value)
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some(repository) = repository {
+            sqlx::query(
+                "INSERT INTO repository_installs (extension_id, repository_url) VALUES (?, ?)
+                 ON CONFLICT(extension_id) DO UPDATE SET repository_url = excluded.repository_url",
+            )
+            .bind(id)
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM repository_installs WHERE extension_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -233,7 +269,12 @@ mod tests {
 
         let settings = BTreeMap::from([("mode".to_owned(), "\"b\"".to_owned())]);
         updates
-            .apply(&package("2.0.0"), &settings, Rollback::Snapshot, at(3))
+            .apply(
+                &package("2.0.0"),
+                &settings,
+                Rollback::Snapshot { repository: None },
+                at(3),
+            )
             .await
             .unwrap();
         let row = db.extensions().get(&id).await.unwrap().unwrap();
@@ -258,5 +299,49 @@ mod tests {
             package("1.0.0")
         );
         assert_eq!(updates.rollback_slot(&id).await.unwrap(), None);
+    }
+    #[tokio::test]
+    async fn a_failed_marker_restore_keeps_the_package_settings_and_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("autumn.db")).await.unwrap();
+        let previous = package("1.0.0");
+        let replacement = package("2.0.0");
+        let id = &previous.id;
+        db.extensions().install(&previous, at(1)).await.unwrap();
+        db.repositories()
+            .record_install(id, &previous.origin_url)
+            .await
+            .unwrap();
+        let settings = BTreeMap::from([("mode".to_owned(), "\"new\"".to_owned())]);
+        let updates = db.extension_updates();
+        updates
+            .apply(
+                &replacement,
+                &settings,
+                Rollback::Snapshot { repository: None },
+                at(2),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_marker BEFORE INSERT ON repository_installs
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(updates.pool)
+        .await
+        .unwrap();
+
+        assert!(
+            updates
+                .apply(&previous, &BTreeMap::new(), Rollback::Clear, at(3))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.extensions().get(id).await.unwrap().unwrap().package,
+            replacement
+        );
+        assert_eq!(db.extension_settings().values(id).await.unwrap(), settings);
+        assert_eq!(updates.rollback_slot(id).await.unwrap(), Some(previous));
     }
 }
