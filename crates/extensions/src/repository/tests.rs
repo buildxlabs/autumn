@@ -1,4 +1,5 @@
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::UNIX_EPOCH,
@@ -113,6 +114,7 @@ struct Served {
     index: Arc<Mutex<(StatusCode, String)>>,
     payload: Arc<Mutex<String>>,
     manifest: Arc<Mutex<String>>,
+    provider_requests: Arc<Mutex<usize>>,
 }
 
 impl Served {
@@ -137,6 +139,13 @@ async fn serve(served: Served) -> String {
             "/p.luau",
             get(|State(served): State<Served>| async move {
                 served.payload.lock().expect("lock").clone()
+            }),
+        )
+        .route(
+            "/provider",
+            get(|State(served): State<Served>| async move {
+                *served.provider_requests.lock().expect("lock") += 1;
+                "provider response"
             }),
         )
         .route(
@@ -316,11 +325,12 @@ async fn a_failed_refresh_keeps_the_cached_entries_marked_stale() {
         .await
         .expect("refreshed");
     assert_eq!(refreshed.entries, 1, "the cached index is kept");
+    assert_eq!(refreshed.refreshed_at, Some(at(100)));
     let reason = refreshed.error.expect("the failure is recorded");
     assert!(reason.ends_with("HTTP 500"), "{reason}");
     let entries = fixture
         .repositories
-        .marketplace(at(201))
+        .marketplace(at(200) + INDEX_TTL - Duration::from_secs(1))
         .await
         .expect("listed");
     assert!(
@@ -413,6 +423,11 @@ async fn bad_packages_are_refused_and_leave_no_row() {
         index(&[
             with(fetched, "sha256", "0".repeat(64).into()),
             with(
+                manifest("inline-ext", "1.0.0"),
+                "sha256",
+                "0".repeat(64).into(),
+            ),
+            with(
                 manifest("broken-ext", "1.0.0"),
                 "payload",
                 "return {}".into(),
@@ -435,14 +450,13 @@ async fn bad_packages_are_refused_and_leave_no_row() {
     );
     fixture.add().await;
 
-    let error = fixture
-        .install_entry("hash-ext")
-        .await
-        .expect_err("mismatch");
-    assert!(
-        matches!(error, RepositoryError::Sha256Mismatch { .. }),
-        "{error}"
-    );
+    for id in ["hash-ext", "inline-ext"] {
+        let error = fixture.install_entry(id).await.expect_err("mismatch");
+        assert!(
+            matches!(error, RepositoryError::Sha256Mismatch { .. }),
+            "{error}"
+        );
+    }
     let error = fixture
         .install_entry("broken-ext")
         .await
@@ -553,4 +567,82 @@ async fn removing_a_repository_orphans_its_installs() {
         Some(&Origin::Current),
         "re-adding the URL restores it"
     );
+}
+
+#[tokio::test]
+async fn preparing_an_install_does_not_contact_the_providers_hosts() {
+    let fixture = fixture().await;
+    let entry = with(
+        with(
+            manifest("network-ext", "1.0.0"),
+            "permissions",
+            json!({"hosts": ["repo.test"]}),
+        ),
+        "payload",
+        format!(
+            r#"
+            pcall(function() autumn.http.fetch({{url = "{}/provider"}}) end)
+            {GOOD_LUAU}
+            "#,
+            fixture.base,
+        )
+        .into(),
+    );
+    fixture.served.index(StatusCode::OK, index(&[entry]));
+    fixture.add().await;
+
+    let prepared = ready(fixture.install_entry("network-ext").await);
+    assert_eq!(prepared.summary.hosts, ["repo.test"]);
+    assert_eq!(*fixture.served.provider_requests.lock().unwrap(), 0);
+}
+
+#[derive(Clone, Default)]
+struct LogOutput(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn repository_logs_keep_remote_hosts_urls_and_errors_private() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let fixture = fixture().await;
+    fixture.served.index(
+        StatusCode::OK,
+        json!({"schema_version": "private-schema-value"}).to_string(),
+    );
+    let output = LogOutput::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("extensions::repository=debug,net::guarded=debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let refresh = fixture
+        .repositories
+        .add(
+            &format!("{}/index.json?token=private-query-value", fixture.base),
+            at(100),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .expect("failed refresh is recorded");
+
+    assert!(refresh.error.unwrap().contains("private-schema-value"));
+    let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("extension request") && log.contains("the repository refresh failed"),
+        "{log}"
+    );
+    for private in ["repo.test", "private-query-value", "private-schema-value"] {
+        assert!(!log.contains(private), "{log}");
+    }
 }

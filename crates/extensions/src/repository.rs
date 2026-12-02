@@ -33,7 +33,9 @@
 //! Every index, manifest and payload URL must be HTTPS.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::RandomState},
+    hash::BuildHasher,
+    sync::LazyLock,
     time::{Duration, SystemTime},
 };
 
@@ -61,6 +63,9 @@ pub const MAX_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 /// How long a fetched index is used before the Marketplace fetches it again.
 pub const INDEX_TTL: Duration = Duration::from_mins(15);
+
+// Preserve per-host throttling with opaque, process-local identities.
+static REPOSITORY_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// Why a repository or install request failed. Each message names the URL,
 /// field or cause.
@@ -110,12 +115,12 @@ pub enum RepositoryError {
     /// The manifest breaks a rule.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
-    /// The fetched payload doesn't match the manifest's `sha256`.
+    /// The payload doesn't match the manifest's `sha256`.
     #[error("payload: sha256 is {found}, but the manifest says {expected}")]
     Sha256Mismatch {
         /// The manifest's `sha256`.
         expected: String,
-        /// The fetched payload's SHA-256.
+        /// The actual payload's SHA-256.
         found: String,
     },
     /// The fetched payload is not UTF-8 Luau source or a JSON object.
@@ -155,7 +160,7 @@ pub struct RepositorySummary {
     pub name: Option<String>,
     /// Whether its entries are hidden from the Marketplace.
     pub hidden: bool,
-    /// When it was last refreshed.
+    /// When its most recent successful refresh completed, if known.
     pub refreshed_at: Option<SystemTime>,
     /// Why the last refresh failed; the cached entries are then stale.
     pub error: Option<String>,
@@ -375,7 +380,12 @@ impl Repositories {
                     .await?;
             }
             Err(error) => {
-                tracing::warn!(repository = %url, %error, "the repository refresh failed");
+                let category = match error {
+                    RepositoryError::BadIndex(_) => "invalid_index",
+                    RepositoryError::UnsupportedSchema(_) => "unsupported_schema",
+                    _ => "fetch",
+                };
+                tracing::warn!(category, "the repository refresh failed");
                 repositories
                     .store_error(url.as_str(), &error.to_string(), now)
                     .await?;
@@ -462,7 +472,7 @@ impl Repositories {
                 continue;
             }
             let expired = row
-                .refreshed_at
+                .last_attempted_at
                 .is_none_or(|at| now.duration_since(at).unwrap_or_default() >= INDEX_TTL);
             let row = if expired {
                 self.refresh(&row.url, now).await?;
@@ -486,7 +496,7 @@ impl Repositories {
 
     /// Fetches and checks a package without installing it: inlines a
     /// `payload_url`, checks `sha256`, validates the manifest and loads a
-    /// Luau chunk once.
+    /// Luau chunk once with provider networking disabled.
     ///
     /// # Errors
     ///
@@ -654,8 +664,20 @@ impl Repositories {
         &self,
         mut object: Map<String, Value>,
     ) -> Result<Map<String, Value>, RepositoryError> {
-        if object.contains_key("payload") || object.contains_key("declarative") {
+        if let Some(Value::String(source)) = object.get("payload") {
+            verify_digest(&object, source.as_bytes())?;
             return Ok(object);
+        }
+        if let Some(definition) = object.get("declarative") {
+            if object.contains_key("sha256") {
+                let mut definition = definition.clone();
+                definition.sort_all_objects();
+                verify_digest(&object, definition.to_string().as_bytes())?;
+            }
+            return Ok(object);
+        }
+        if object.contains_key("payload") {
+            return Ok(object); // The manifest parser reports the invalid type.
         }
         let Some(url) = object.get("payload_url").and_then(Value::as_str) else {
             return Ok(object);
@@ -663,15 +685,7 @@ impl Repositories {
         let url = self.normalize(url)?;
         let max = u64::try_from(MAX_PAYLOAD_BYTES).unwrap_or(u64::MAX);
         let body = self.fetch(&url, max).await?;
-        if let Some(expected) = object.get("sha256").and_then(Value::as_str) {
-            let found = hex(&Sha256::digest(&body));
-            if !found.eq_ignore_ascii_case(expected) {
-                return Err(RepositoryError::Sha256Mismatch {
-                    expected: expected.to_owned(),
-                    found,
-                });
-            }
-        }
+        verify_digest(&object, &body)?;
         let declarative = object.get("runtime").and_then(Value::as_str) == Some("declarative");
         let (key, payload) = if declarative {
             let definition: Value = serde_json::from_slice(&body)
@@ -720,7 +734,8 @@ impl Repositories {
             .host_str()
             .ok_or_else(|| fail("the URL has no host".to_owned()))?;
         let declared = DeclaredHost::parse(host).map_err(|error| fail(error.to_string()))?;
-        let hosts = ExtensionHosts::new(format!("repository:{host}"), vec![declared]);
+        let identity = REPOSITORY_IDENTITIES.hash_one(host);
+        let hosts = ExtensionHosts::new(format!("repository:{identity:016x}"), vec![declared]);
         let request = Request::new(Method::Get, url.as_str()).max_response_bytes(max_bytes);
         let response = self
             .http
@@ -735,6 +750,23 @@ impl Repositories {
             .await
             .map_err(|error| fail(error.to_string()))
     }
+}
+
+/// Checks a digest against the bytes used by the package. Inline Luau uses the
+/// decoded string's UTF-8 bytes. Inline declarative definitions use compact
+/// UTF-8 JSON with object keys sorted by name and `serde_json` number encoding.
+/// External payloads use the response body bytes before decoding.
+fn verify_digest(object: &Map<String, Value>, bytes: &[u8]) -> Result<(), RepositoryError> {
+    if let Some(expected) = object.get("sha256").and_then(Value::as_str) {
+        let found = hex(&Sha256::digest(bytes));
+        if !found.eq_ignore_ascii_case(expected) {
+            return Err(RepositoryError::Sha256Mismatch {
+                expected: expected.to_owned(),
+                found,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a repository, manifest or payload URL.

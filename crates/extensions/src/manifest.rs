@@ -66,7 +66,10 @@ pub struct Manifest {
     pub notes: Option<String>,
     /// The oldest Autumn version the extension runs on.
     pub min_app_version: Option<Version>,
-    /// The payload's SHA-256, as 64 lowercase hex characters.
+    /// The payload's SHA-256, as 64 lowercase hex characters. Repository
+    /// installs and updates hash the fetched body, the decoded UTF-8 inline
+    /// Luau string, or the compact JSON encoding of the inline declarative
+    /// object with sorted object keys and `serde_json` number formatting.
     pub sha256: Option<String>,
     /// The extension's settings schema, in order.
     pub settings: Vec<SettingField>,
