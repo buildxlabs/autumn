@@ -6964,6 +6964,19 @@ mod tests {
         shell.click(cx, "update-review-diff-split");
     }
 
+    fn wait_for_update_review_to_close(cx: &mut TestAppContext, shell: &Shell) {
+        for _ in 0..100 {
+            cx.run_until_parked();
+            let mut open = false;
+            shell.act(cx, |window, cx| open = window.has_active_sheet(cx));
+            if !open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+    }
+
     #[gpui_kit::test]
     fn update_review_queue_walks_one_by_one_and_skip_clears_offer(cx: &mut TestAppContext) {
         use domain::ExtensionId;
@@ -7017,22 +7030,38 @@ mod tests {
             assert!(!texts.iter().any(|t| t == "Update all"));
         });
 
-        // Skipping alpha clears its offer and advances directly to beta (Update 2 of 2).
+        // Hold the post-Skip snapshot so the sheet must wait before it advances.
+        let release = services.pause_next_installed();
         shell.click(cx, "update-review-skip");
-        for _ in 0..50 {
+        for _ in 0..100 {
             cx.run_until_parked();
-            let mut on_beta = false;
+            if services.installed_snapshot_started() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(services.installed_snapshot_started());
+        let on_beta = |cx: &mut TestAppContext| {
+            let mut ready = false;
             shell.act(cx, |window, _| {
-                on_beta = gpui_kit::base::test_support::texts(window)
+                ready = gpui_kit::base::test_support::texts(window)
                     .into_iter()
                     .any(|t| t.text() == "beta name · 1.0.0 → 2.0.0");
             });
-            if on_beta {
+            ready
+        };
+        assert!(!on_beta(cx));
+        assert!(store.read_with(cx, |store, _| store.offer(&alpha).is_some()));
+        let _ = release.send(());
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| store.offer(&alpha).is_none()) && on_beta(cx) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(store.read_with(cx, |store, _| store.offer(&alpha).is_none()));
+        assert!(on_beta(cx));
         shell.act(cx, |window, _| {
             let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
                 .into_iter()
@@ -7048,7 +7077,7 @@ mod tests {
                 row.version == "2.0.0" && row.rollback_version.as_deref() == Some("1.0.0")
             })
         });
-        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+        wait_for_update_review_to_close(cx, &shell);
         assert!(!shell.shows(cx, "extensions-updates-banner"));
         assert_eq!(
             services.calls(),
@@ -7071,7 +7100,33 @@ mod tests {
         let (shell, store, _runtime) = open_installed(cx, &services);
         assert!(shell.shows(cx, "extensions-updates-toolbar"));
 
+        let release = services.pause_next_installed();
         shell.click(cx, "extensions-check-updates");
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if services.installed_snapshot_started() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(services.installed_snapshot_started());
+        let mut newer = extension_row("nyaa");
+        newer.version = "1.1.0".to_owned();
+        services.set_installed(vec![newer]);
+        store.update(cx, ui_state::ExtensionsStore::refresh);
+        let newer_visible = |store: &ui_state::ExtensionsStore| {
+            store
+                .installed()
+                .first()
+                .is_some_and(|row| row.version == "1.1.0")
+        };
+        settle_extensions(cx, &store, newer_visible);
+        let _subscription = cx.update(|cx| {
+            cx.observe(&store, move |store, cx| {
+                assert!(newer_visible(store.read(cx)));
+            })
+        });
+        let _ = release.send(());
         settle_extensions(cx, &store, |store| {
             !store.checking_updates() && store.last_update_check().is_some()
         });
@@ -7509,30 +7564,27 @@ mod tests {
                 )
                 .with_version(Some("1.1.0".to_owned())),
             ]);
-        services.set_offers(vec![(id.clone(), "1.1.0".to_owned())]);
+        services.set_offers(vec![(id, "1.1.0".to_owned())]);
         let (shell, store, _runtime) =
             open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
                 !store.marketplace().is_empty()
                     && store.offer(&domain::ExtensionId::new("skipped")) == Some("1.1.0")
             });
         assert!(shell.shows(cx, "marketplace-review-update-0"));
-        std::mem::drop(cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.skip_update(
-                    ui_state::ReviewedUpdateCandidate {
-                        id,
-                        version: "1.1.0".to_owned(),
-                        origin: String::new(),
-                        digest: None,
-                    },
-                    cx,
-                )
-            })
-        }));
+        shell.click(cx, "marketplace-review-update-0");
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-skip") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "update-review-skip"));
+        shell.click(cx, "update-review-skip");
         settle_extensions(cx, &store, |store| {
             store.offer(&domain::ExtensionId::new("skipped")).is_none()
         });
-        shell.act(cx, |_, _| {});
+        wait_for_update_review_to_close(cx, &shell);
         assert!(!shell.shows(cx, "marketplace-review-update-0"));
     }
 
@@ -7569,24 +7621,31 @@ mod tests {
             open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
                 !store.marketplace().is_empty() && !store.repositories().is_empty()
             });
-        shell.click(cx, "marketplace-replace-0");
-        for _ in 0..50 {
-            cx.run_until_parked();
-            if shell.shows(cx, "update-review-cancel") {
-                break;
+        for close in ["Cancel", "Escape", "programmatic"] {
+            shell.click(cx, "marketplace-replace-0");
+            for _ in 0..100 {
+                cx.run_until_parked();
+                if shell.shows(cx, "update-review-cancel") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(services.has_pending_replace(&id));
-        shell.click(cx, "update-review-cancel");
-        for _ in 0..50 {
-            cx.run_until_parked();
-            if !services.has_pending_replace(&id) {
-                break;
+            assert!(services.has_pending_replace(&id));
+            match close {
+                "Cancel" => shell.click(cx, "update-review-cancel"),
+                "Escape" => shell.press(cx, "escape"),
+                _ => shell.act(cx, WindowExt::close_sheet),
             }
-            std::thread::sleep(Duration::from_millis(5));
+            for _ in 0..100 {
+                cx.run_until_parked();
+                shell.act(cx, |_, _| {});
+                if !services.has_pending_replace(&id) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!services.has_pending_replace(&id), "{close}");
         }
-        assert!(!services.has_pending_replace(&id));
         assert_eq!(services.calls(), Vec::new(), "no queued update was applied");
     }
 

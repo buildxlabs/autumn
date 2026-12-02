@@ -276,6 +276,7 @@ pub struct PreparedInstall {
     pub summary: InstallSummary,
     pub(crate) manifest_json: String,
     pub(crate) repository: Option<String>,
+    pub(crate) fetched_payload_digest: Option<[u8; 32]>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -291,6 +292,7 @@ impl PreparedInstall {
             summary,
             manifest_json,
             repository,
+            fetched_payload_digest: None,
         }
     }
 }
@@ -672,7 +674,7 @@ impl Repositories {
         let Value::Object(object) = raw else {
             return Err(ManifestError::Json("expected an object".to_owned()).into());
         };
-        let object = self.inline_payload(object).await?;
+        let (object, fetched_payload_digest) = self.inline_payload(object).await?;
         let manifest_json = Value::Object(object).to_string();
         let manifest = Manifest::parse(&manifest_json)?;
         let code = match &manifest.payload {
@@ -710,6 +712,7 @@ impl Repositories {
             },
             manifest_json,
             repository,
+            fetched_payload_digest,
         };
         match self.db.extensions().get(&manifest.id).await? {
             None => Ok(InstallOutcome::Ready(prepared)),
@@ -784,14 +787,14 @@ impl Repositories {
     }
 
     /// Fills in `payload` or `declarative` from `payload_url`, checking
-    /// `sha256` when present.
+    /// `sha256` when present and returning the digest of the fetched bytes.
     pub(crate) async fn inline_payload(
         &self,
         mut object: Map<String, Value>,
-    ) -> Result<Map<String, Value>, RepositoryError> {
+    ) -> Result<(Map<String, Value>, Option<[u8; 32]>), RepositoryError> {
         if let Some(Value::String(source)) = object.get("payload") {
             verify_digest(&object, source.as_bytes())?;
-            return Ok(object);
+            return Ok((object, None));
         }
         if let Some(definition) = object.get("declarative") {
             if object.contains_key("sha256") {
@@ -799,18 +802,19 @@ impl Repositories {
                 definition.sort_all_objects();
                 verify_digest(&object, definition.to_string().as_bytes())?;
             }
-            return Ok(object);
+            return Ok((object, None));
         }
         if object.contains_key("payload") {
-            return Ok(object); // The manifest parser reports the invalid type.
+            return Ok((object, None)); // The manifest parser reports the invalid type.
         }
         let Some(url) = object.get("payload_url").and_then(Value::as_str) else {
-            return Ok(object);
+            return Ok((object, None));
         };
         let url = self.normalize(url)?;
         let max = u64::try_from(MAX_PAYLOAD_BYTES).unwrap_or(u64::MAX);
         let body = self.fetch(&url, max).await?;
         verify_digest(&object, &body)?;
+        let digest = Sha256::digest(&body);
         let declarative = object.get("runtime").and_then(Value::as_str) == Some("declarative");
         let (key, payload) = if declarative {
             let definition: Value = serde_json::from_slice(&body)
@@ -827,7 +831,7 @@ impl Repositories {
             // is http, and it has done its job once inlined.
             object.remove("payload_url");
         }
-        Ok(object)
+        Ok((object, Some(digest.into())))
     }
 
     /// Normalizes `url`: lowercase scheme and host, no default port, no

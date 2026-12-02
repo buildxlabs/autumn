@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::SystemTime,
@@ -17,13 +17,12 @@ use db::{Continuity, LocalFile, ResumePoint, ScanSummary, Visibility};
 use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
 use engine::{
     BoxFuture, EngineError, EngineServices, ExtensionSummary as EngineExtensionSummary,
-    LibraryMediaInfo, ListedEntry, PlayRequest,
+    LibraryMediaInfo, ListedEntry, PlayRequest, ReviewedCandidate,
 };
 use extensions::{
     EntryProblem, EntryState, InstallOutcome, InstallSource, InstallSummary, MarketplaceEntry,
-    PayloadDiff, PreparedInstall, RepositoryError, RepositorySummary, ReviewedCandidate,
-    SettingField, SettingKind, UpdateCheck, UpdateError, UpdateReview, UpdateState,
-    normalize_https_url,
+    PayloadDiff, PreparedInstall, RepositoryError, RepositorySummary, SettingField, SettingKind,
+    UpdateCheck, UpdateError, UpdateReview, UpdateState, normalize_https_url,
 };
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
 
@@ -909,7 +908,7 @@ pub struct ExtensionServices {
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
     update_checks: Arc<Mutex<Vec<(ExtensionId, String, FakeUpdateState)>>>,
     reviews: Arc<Mutex<HashMap<ExtensionId, Result<UpdateReviewView, String>>>>,
-    pending_replaces: Arc<Mutex<HashMap<ExtensionId, UpdateReviewView>>>,
+    pending_replaces: Arc<Mutex<HashMap<ExtensionId, FakeReplacement>>>,
     repositories: Arc<Mutex<Vec<RepositoryInfo>>>,
     marketplace: Arc<Mutex<Vec<MarketplaceItem>>>,
     prepare_results: Arc<Mutex<HashMap<String, Result<FakePrepareOutcome, String>>>>,
@@ -939,6 +938,12 @@ pub struct ExtensionServices {
 enum FakeUpdateState {
     Offered(String),
     Incompatible { version: String, reason: String },
+}
+
+#[derive(Debug)]
+struct FakeReplacement {
+    review: UpdateReviewView,
+    lease: Weak<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -1327,9 +1332,11 @@ impl ExtensionServices {
     /// Whether a replacement is staged for `id`.
     #[must_use]
     pub fn has_pending_replace(&self, id: &ExtensionId) -> bool {
-        self.pending_replaces
-            .lock()
-            .is_ok_and(|pending| pending.contains_key(id))
+        self.pending_replaces.lock().is_ok_and(|pending| {
+            pending
+                .get(id)
+                .is_some_and(|stage| stage.lease.strong_count() > 0)
+        })
     }
 
     /// Sets a `NeedsReplace` outcome for `source`.
@@ -2202,83 +2209,82 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
         id: ExtensionId,
         candidate: ReviewedCandidate,
     ) -> BoxFuture<Result<(), EngineError>> {
-        let current = self
-            .offers
-            .lock()
-            .ok()
-            .and_then(|offers| {
-                offers
-                    .iter()
-                    .find(|(existing, _)| *existing == id)
-                    .map(|(_, v)| v.clone())
-            })
-            .or_else(|| {
-                self.pending_replaces
-                    .lock()
-                    .ok()
-                    .and_then(|pending| pending.get(&id).map(|view| view.to_version.clone()))
-            });
-        if current.is_some_and(|version| version != candidate.version) {
-            return Box::pin(async move { Err(UpdateError::OfferChanged(id).into()) });
-        }
-        let gate = self.apply_gate.lock().ok().and_then(|mut gate| gate.take());
-        self.record(ExtensionCommand::ApplyUpdate, &id);
-        let review =
-            self.pending_replaces
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.remove(&id))
-                .or_else(|| {
-                    self.reviews.lock().ok().and_then(|reviews| {
+        let services = self.clone();
+        Box::pin(async move {
+            let review =
+                if candidate.is_replacement() {
+                    services.pending_replaces.lock().ok().and_then(|pending| {
+                        let stage = pending.get(&id)?;
+                        (stage.lease.strong_count() > 0).then(|| stage.review.clone())
+                    })
+                } else {
+                    services.reviews.lock().ok().and_then(|reviews| {
                         reviews.get(&id).and_then(|res| res.as_ref().ok()).cloned()
                     })
-                });
-        let offered_version = self.offers.lock().ok().and_then(|mut offers| {
-            let found = offers
-                .iter()
-                .find(|(existing, _)| existing == &id)
-                .map(|(_, v)| v.clone());
-            offers.retain(|(existing, _)| existing != &id);
-            found
-        });
-        let next_version = review
-            .as_ref()
-            .map(|r| r.to_version.clone())
-            .or(offered_version);
-        if let Some(next_version) = &next_version {
-            if let Ok(mut installed) = self.installed.lock()
-                && let Some(row) = installed.iter_mut().find(|row| row.id == id)
-            {
-                row.rollback_version = Some(row.version.clone());
-                row.version.clone_from(next_version);
-                if let Some(rev) = &review {
-                    if !rev.origin_url.is_empty() {
-                        row.origin_url.clone_from(&rev.origin_url);
-                        row.removed_origin = None;
-                    }
-                    if !rev.settings.added_required.is_empty() {
-                        row.needs_configuration = true;
-                        for key in &rev.settings.added_required {
-                            if !row.missing_settings.contains(key) {
-                                row.missing_settings.push(key.clone());
+                };
+            let offered_version = services.offers.lock().ok().and_then(|offers| {
+                offers
+                    .iter()
+                    .find(|(existing, _)| existing == &id)
+                    .map(|(_, v)| v.clone())
+            });
+            let current = if candidate.is_replacement() {
+                review.as_ref().map(|review| review.to_version.as_str())
+            } else {
+                offered_version.as_deref()
+            };
+            if current != Some(candidate.version()) {
+                return Err(UpdateError::OfferChanged(id).into());
+            }
+            let gate = services
+                .apply_gate
+                .lock()
+                .ok()
+                .and_then(|mut gate| gate.take());
+            services.record(ExtensionCommand::ApplyUpdate, &id);
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            if let Ok(mut offers) = services.offers.lock() {
+                offers.retain(|(existing, _)| existing != &id);
+            }
+            if let Ok(mut pending) = services.pending_replaces.lock() {
+                pending.remove(&id);
+            }
+            let next_version = review
+                .as_ref()
+                .map(|r| r.to_version.clone())
+                .or(offered_version);
+            if let Some(next_version) = &next_version {
+                if let Ok(mut installed) = services.installed.lock()
+                    && let Some(row) = installed.iter_mut().find(|row| row.id == id)
+                {
+                    row.rollback_version = Some(row.version.clone());
+                    row.version.clone_from(next_version);
+                    if let Some(rev) = &review {
+                        if !rev.origin_url.is_empty() {
+                            row.origin_url.clone_from(&rev.origin_url);
+                            row.removed_origin = None;
+                        }
+                        if !rev.settings.added_required.is_empty() {
+                            row.needs_configuration = true;
+                            for key in &rev.settings.added_required {
+                                if !row.missing_settings.contains(key) {
+                                    row.missing_settings.push(key.clone());
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Ok(mut items) = self.marketplace.lock() {
-                for item in items.iter_mut() {
-                    if item.id.as_deref() == Some(id.as_str()) {
-                        item.state = MarketplaceItemState::Installed {
-                            version: next_version.clone(),
-                        };
+                if let Ok(mut items) = services.marketplace.lock() {
+                    for item in items.iter_mut() {
+                        if item.id.as_deref() == Some(id.as_str()) {
+                            item.state = MarketplaceItemState::Installed {
+                                version: next_version.clone(),
+                            };
+                        }
                     }
                 }
-            }
-        }
-        Box::pin(async move {
-            if let Some(gate) = gate {
-                let _ = gate.recv_async().await;
             }
             Ok(())
         })
@@ -2295,7 +2301,7 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
                 .find(|(existing, _)| *existing == id)
                 .map(|(_, v)| v.clone())
         });
-        if current.is_some_and(|version| version != candidate.version) {
+        if current.as_deref() != Some(candidate.version()) || candidate.is_replacement() {
             return Box::pin(async move { Err(UpdateError::OfferChanged(id).into()) });
         }
         self.record(ExtensionCommand::SkipUpdate, &id);
@@ -2347,18 +2353,18 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
                 .with_runtime(summary.runtime)
                 .with_origin_change(Some((old_origin, summary.origin_url)))
         });
+        let mut engine_review = review_to_engine(&view);
+        let lease = engine_review.candidate.stage_for_test();
         if let Ok(mut pending) = self.pending_replaces.lock() {
-            pending.insert(id, view.clone());
+            pending.insert(
+                id,
+                FakeReplacement {
+                    review: view,
+                    lease,
+                },
+            );
         }
-        let engine_review = review_to_engine(&view);
         Box::pin(async move { Ok(engine_review) })
-    }
-
-    fn cancel_replace_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        if let Ok(mut pending) = self.pending_replaces.lock() {
-            pending.remove(&id);
-        }
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -2390,12 +2396,6 @@ fn review_to_engine(view: &UpdateReviewView) -> UpdateReview {
         .clone_from(&view.settings.secrets_cleared);
     review.old_payload.clone_from(&view.old_payload);
     review.new_payload.clone_from(&view.new_payload);
-    review.candidate = ReviewedCandidate {
-        id: view.candidate.id.clone(),
-        version: view.candidate.version.clone(),
-        origin: view.candidate.origin.clone(),
-        digest: view.candidate.digest.clone(),
-    };
     review.diff = PayloadDiff {
         patch: view.diff.patch.clone(),
         additions: view.diff.additions,

@@ -337,18 +337,6 @@ impl UpdateReviewSheet {
         }
     }
 
-    /// Closes a review, dropping a staged replacement so it never reaches the
-    /// ordinary update queue (#316).
-    fn cancel_review(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.kind == ReviewKind::Replace
-            && let Some(id) = self.queue.get(self.queue_index).cloned()
-        {
-            self.store
-                .update(cx, |store, cx| store.cancel_replace(&id, cx));
-        }
-        window.close_sheet(cx);
-    }
-
     fn apply_current(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.busy {
             return;
@@ -621,16 +609,13 @@ impl UpdateReviewSheet {
             );
 
         if replace_mode {
-            let view_cancel = view.clone();
             actions = actions
                 .child(
                     Button::new("update-review-cancel")
                         .label("Cancel")
                         .ghost()
                         .disabled(self.busy)
-                        .on_click(move |_, window, cx| {
-                            view_cancel.update(cx, |sheet, cx| sheet.cancel_review(window, cx));
-                        }),
+                        .on_click(|_, window, cx| window.close_sheet(cx)),
                 )
                 .child(
                     Button::new("update-review-replace")

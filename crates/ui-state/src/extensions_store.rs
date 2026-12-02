@@ -648,36 +648,7 @@ pub enum InstallPreparation {
 /// The opaque handle a review sheet passes back to apply or skip a candidate.
 /// It carries the version, origin and digest the user actually reviewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewedUpdateCandidate {
-    /// The reviewed extension's id.
-    pub id: ExtensionId,
-    /// The reviewed version.
-    pub version: String,
-    /// The reviewed origin URL.
-    pub origin: String,
-    /// The reviewed manifest digest, when it had one.
-    pub digest: Option<String>,
-}
-
-impl ReviewedUpdateCandidate {
-    fn from_engine(candidate: extensions::ReviewedCandidate) -> Self {
-        Self {
-            id: candidate.id,
-            version: candidate.version,
-            origin: candidate.origin,
-            digest: candidate.digest,
-        }
-    }
-
-    fn into_engine(self) -> extensions::ReviewedCandidate {
-        extensions::ReviewedCandidate {
-            id: self.id,
-            version: self.version,
-            origin: self.origin,
-            digest: self.digest,
-        }
-    }
-}
+pub struct ReviewedUpdateCandidate(engine::ReviewedCandidate);
 
 /// A bounded payload diff prepared with the review, off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -839,6 +810,7 @@ pub struct UpdateReviewView {
 impl UpdateReviewView {
     /// Builds a clean review model for tests, defaulting unchanged fields.
     #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new(
         id: ExtensionId,
         name: impl Into<String>,
@@ -846,11 +818,16 @@ impl UpdateReviewView {
         to_version: impl Into<String>,
     ) -> Self {
         let to_version = to_version.into();
+        let candidate = ReviewedUpdateCandidate(
+            UpdateReview::for_test(&id, "", "", to_version.clone())
+                .candidate
+                .into(),
+        );
         Self {
-            id: id.clone(),
+            id,
             name: name.into(),
             from_version: from_version.into(),
-            to_version: to_version.clone(),
+            to_version,
             api_version: 1,
             runtime: "luau".to_owned(),
             origin_url: String::new(),
@@ -861,12 +838,7 @@ impl UpdateReviewView {
             settings: SettingsChanges::default(),
             old_payload: String::new(),
             new_payload: String::new(),
-            candidate: ReviewedUpdateCandidate {
-                id,
-                version: to_version,
-                origin: String::new(),
-                digest: None,
-            },
+            candidate,
             diff: PayloadDiffView::default(),
         }
     }
@@ -967,7 +939,7 @@ impl UpdateReviewView {
             settings: SettingsChanges::from_engine(review.settings),
             old_payload: review.old_payload,
             new_payload: review.new_payload,
-            candidate: ReviewedUpdateCandidate::from_engine(review.candidate),
+            candidate: ReviewedUpdateCandidate(review.candidate.into()),
             diff: PayloadDiffView {
                 patch: review.diff.patch,
                 additions: review.diff.additions,
@@ -1559,35 +1531,21 @@ impl ExtensionsStore {
         cx.notify();
         self.update_check_task = Some(cx.spawn(async move |store, cx| {
             let checks = call(cx, services.check_extension_updates()).await;
-            let installed = call(cx, services.installed_extensions()).await;
-            let offers = call(cx, services.extension_update_offers()).await;
-            let repositories = call(cx, services.repositories()).await;
-            let _ = store.update(cx, |store, cx| {
-                store.checking_updates = false;
+            let refresh = store.update(cx, |store, cx| {
                 match checks {
                     Ok(checks) => {
                         store.last_update_check = Some(SystemTime::now());
                         store.apply_update_checks(&checks);
                     }
-                    Err(message) => {
-                        store.error = Some(message);
-                    }
+                    Err(message) => store.error = Some(message),
                 }
-                if let Ok(installed) = installed {
-                    store.installed = installed
-                        .into_iter()
-                        .map(ExtensionSummary::from_engine)
-                        .collect();
-                }
-                if let Ok(offers) = offers {
-                    store.offers = offers.into_iter().collect();
-                }
-                if let Ok(repositories) = repositories {
-                    store.repositories = repositories
-                        .into_iter()
-                        .map(RepositoryInfo::from_engine)
-                        .collect();
-                }
+                store.refresh_after_mutation(cx)
+            });
+            if let Ok(refresh) = refresh {
+                let _ = refresh.await;
+            }
+            let _ = store.update(cx, |store, cx| {
+                store.checking_updates = false;
                 cx.notify();
             });
         }));
@@ -1642,10 +1600,10 @@ impl ExtensionsStore {
         candidate: ReviewedUpdateCandidate,
         cx: &mut Context<'_, Self>,
     ) -> Task<Result<(), String>> {
-        let engine = candidate.into_engine();
-        let id = engine.id.clone();
+        let engine = candidate.0;
+        let id = engine.id().clone();
         self.run_confirmed(id, cx, move |services| {
-            services.apply_extension_update(engine.id.clone(), engine)
+            services.apply_extension_update(engine.id().clone(), engine)
         })
     }
 
@@ -1655,23 +1613,11 @@ impl ExtensionsStore {
         candidate: ReviewedUpdateCandidate,
         cx: &mut Context<'_, Self>,
     ) -> Task<Result<(), String>> {
-        let engine = candidate.into_engine();
-        let id = engine.id.clone();
+        let engine = candidate.0;
+        let id = engine.id().clone();
         self.run_confirmed(id, cx, move |services| {
-            services.skip_extension_update(engine.id.clone(), engine)
+            services.skip_extension_update(engine.id().clone(), engine)
         })
-    }
-
-    /// Drops a staged replacement when its review is cancelled (#316).
-    pub fn cancel_replace(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
-        let Some(services) = self.services.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let target = id.clone();
-        cx.spawn(async move |_, cx| {
-            let _ = call(cx, services.cancel_replace_extension(target)).await;
-        })
-        .detach();
     }
 
     /// Keeps a confirmed mutation alive independently of its result listener.
@@ -1693,13 +1639,22 @@ impl ExtensionsStore {
         let (result_tx, result_rx) = oneshot::channel();
         let target = id.clone();
         let task = cx.spawn(async move |store, cx| {
-            let result = call(cx, command(Arc::clone(&services))).await;
+            let result = async {
+                call(cx, command(services)).await?;
+                let refresh = store
+                    .update(cx, Self::refresh_after_mutation)
+                    .map_err(|error| error.to_string())?;
+                refresh
+                    .await
+                    .map_err(|_| "The extension refresh ended without a result.".to_owned())?
+            }
+            .await;
             let _ = store.update(cx, |store, cx| {
                 store.confirmed.remove(&target);
                 if let Err(message) = &result {
                     store.error = Some(message.clone());
+                    store.refresh(cx);
                 }
-                store.refresh(cx);
                 cx.notify();
             });
             let _ = result_tx.send(result);
