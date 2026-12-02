@@ -42,9 +42,11 @@ pub use scratch::{HttpTrace, LogLevel, LogLine, ScratchRedactor, ScratchRun};
 pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,
-    SettingsSnapshot, SettingsSource, SettingsView, keychain_account, plan_migration, validate,
+    SettingsSnapshot, SettingsSource, SettingsView, keychain_account, needs_input, plan_migration,
+    validate,
 };
 pub use updates::{
-    CHECK_INTERVAL, FIRST_CHECK_DELAY, HostDiff, SettingsDiff, UpdateCheck, UpdateError,
-    UpdateReview, UpdateState, Updates, host_diff, is_newer, settings_diff,
+    CHECK_INTERVAL, FIRST_CHECK_DELAY, HostDiff, PayloadDiff, ReviewedCandidate, SettingsDiff,
+    UpdateCheck, UpdateError, UpdateReview, UpdateState, Updates, host_diff, is_newer,
+    payload_diff, settings_diff,
 };

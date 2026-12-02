@@ -900,7 +900,7 @@ fn open_rollback_dialog(
                             .danger()
                             .on_click(move |_, window, cx| {
                                 let id = id.clone();
-                                store.update(cx, |store, cx| store.rollback(&id, cx));
+                                std::mem::drop(store.update(cx, |store, cx| store.rollback(&id, cx)));
                                 window.close_dialog(cx);
                             }),
                     ),

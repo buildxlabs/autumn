@@ -6056,6 +6056,10 @@ mod tests {
                     },
                 ),
             ]);
+        services.set_offers(vec![(
+            domain::ExtensionId::new("tokyo"),
+            "0.9.2".to_owned(),
+        )]);
 
         let (shell, _, _runtime) = open_extensions_tab(
             cx,
@@ -6811,7 +6815,8 @@ mod tests {
     ) {
         use domain::ExtensionId;
         use ui_state::{
-            HostChanges, SettingsChanges, UpdateReviewView, test_support::ExtensionServices,
+            HostChanges, PayloadDiffView, SettingsChanges, UpdateReviewView,
+            test_support::ExtensionServices,
         };
 
         let clean_id = ExtensionId::new("clean");
@@ -6845,7 +6850,14 @@ mod tests {
                     .with_retyped(vec!["limit".to_owned()])
                     .with_secrets_cleared(vec!["token".to_owned()]),
             )
-            .with_payloads("local a = 1\nreturn a\n", "local a = 2\nreturn a\n");
+            .with_payloads("local a = 1\nreturn a\n", "local a = 2\nreturn a\n")
+            .with_diff(PayloadDiffView {
+                patch: "--- a/provider.luau\n+++ b/provider.luau\n@@ -1 +1,2 @@\n-local a = 1\n+local a = 2\n return a\n"
+                    .to_owned(),
+                additions: 1,
+                deletions: 1,
+                too_large: false,
+            });
 
         let services = ExtensionServices::new(vec![clean_row, dirty_row])
             .with_review(clean_review)
@@ -7163,7 +7175,6 @@ mod tests {
         use domain::ExtensionId;
         use ui_state::test_support::{ExtensionCommand, ExtensionServices};
 
-        let _no_snap = ExtensionId::new("no-snap");
         let has_snap = ExtensionId::new("has-snap");
         let row_without = extension_row("no-snap");
         let mut row_with = extension_row("has-snap");
@@ -7171,7 +7182,7 @@ mod tests {
         row_with.rollback_version = Some("1.0.0".to_owned());
 
         let services = ExtensionServices::new(vec![row_without, row_with]);
-        let (shell, store, _runtime) = open_installed(cx, &services);
+        let (shell, _store, _runtime) = open_installed(cx, &services);
 
         // Extension without rollback snapshot omits "Roll back to ..." from `⋯`.
         shell.click(cx, "extension-more-no-snap");
@@ -7212,7 +7223,6 @@ mod tests {
                 .extension(&has_snap)
                 .is_some_and(|row| row.version == "1.0.0" && row.rollback_version.is_none())
         });
-        let _ = store;
         assert_eq!(services.calls(), [(ExtensionCommand::Rollback, has_snap)]);
     }
 
@@ -7220,8 +7230,8 @@ mod tests {
     fn marketplace_review_update_opens_update_review_sheet(cx: &mut TestAppContext) {
         use domain::ExtensionId;
         use ui_state::{
-            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo, UpdateReviewView,
-            test_support::ExtensionServices,
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, PayloadDiffView, RepositoryInfo,
+            UpdateReviewView, test_support::ExtensionServices,
         };
 
         let repo = "https://community.test/index.json";
@@ -7246,13 +7256,21 @@ mod tests {
             .with_review(
                 UpdateReviewView::new(id, "nyaa", "1.0.0", "1.2.0")
                     .with_origin(repo, Some("Community Repo".to_owned()))
-                    .with_payloads("old()\n", "new()\n"),
+                    .with_payloads("old()\n", "new()\n")
+                    .with_diff(PayloadDiffView {
+                        patch: "--- a/provider.luau\n+++ b/provider.luau\n@@ -1 +1 @@\n-old()\n+new()\n"
+                            .to_owned(),
+                        additions: 1,
+                        deletions: 1,
+                        too_large: false,
+                    }),
             );
         services.set_offers(vec![(ExtensionId::new("nyaa"), "1.2.0".to_owned())]);
 
         let (shell, _store, _runtime) =
             open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
                 !store.marketplace().is_empty()
+                    && store.offer(&domain::ExtensionId::new("nyaa")) == Some("1.2.0")
             });
         shell.click(cx, "marketplace-review-update-0");
         for _ in 0..50 {
@@ -7264,5 +7282,359 @@ mod tests {
         }
         assert!(shell.shows(cx, "update-review-sheet"));
         assert!(shell.shows(cx, "update-review-code"));
+    }
+
+    #[gpui_kit::test]
+    fn later_closes_the_review_without_calling_the_engine(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{UpdateReviewView, test_support::ExtensionServices};
+
+        let id = ExtensionId::new("later-ext");
+        let services = ExtensionServices::new(vec![extension_row("later-ext")]).with_review(
+            UpdateReviewView::new(id.clone(), "Later", "1.0.0", "1.1.0")
+                .with_payloads("a\n", "b\n"),
+        );
+        services.set_offers(vec![(id, "1.1.0".to_owned())]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-review-update-later-ext");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-later") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.click(cx, "update-review-later");
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+        assert_eq!(services.calls(), Vec::new());
+    }
+
+    #[gpui_kit::test]
+    fn an_offer_changed_while_the_sheet_is_open_is_refused(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{ExtensionsStore, UpdateReviewView, test_support::ExtensionServices};
+
+        let id = ExtensionId::new("changed-ext");
+        let services = ExtensionServices::new(vec![extension_row("changed-ext")]).with_review(
+            UpdateReviewView::new(id.clone(), "Changed", "1.0.0", "1.1.0")
+                .with_payloads("a\n", "b\n"),
+        );
+        services.set_offers(vec![(id.clone(), "1.1.0".to_owned())]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-review-update-changed-ext");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // A background check replaces the offer while the sheet is open.
+        services.set_offers(vec![(id.clone(), "1.2.0".to_owned())]);
+        cx.update(|cx| store.update(cx, ExtensionsStore::refresh));
+        settle_extensions(cx, &store, |store| store.offer(&id) == Some("1.2.0"));
+        shell.click(cx, "update-review-apply");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            let mut shown = false;
+            shell.act(cx, |window, _| {
+                shown = gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .any(|t| t.text().contains("offer changed"));
+            });
+            if shown {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("offer changed")),
+                "the refusal is visible: {texts:?}"
+            );
+        });
+        assert_eq!(services.calls(), Vec::new(), "nothing was applied");
+    }
+
+    #[gpui_kit::test]
+    fn a_large_review_payload_shows_the_count_only_fallback(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{PayloadDiffView, UpdateReviewView, test_support::ExtensionServices};
+
+        let id = ExtensionId::new("large-ext");
+        let review = UpdateReviewView::new(id.clone(), "Large", "1.0.0", "1.1.0")
+            .with_payloads("old()\n", "new()\n")
+            .with_diff(PayloadDiffView {
+                patch: String::new(),
+                additions: 9_000,
+                deletions: 0,
+                too_large: true,
+            });
+        let services = ExtensionServices::new(vec![extension_row("large-ext")]).with_review(review);
+        services.set_offers(vec![(id, "1.1.0".to_owned())]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-review-update-large-ext");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shell.shows(cx, "update-review-diff-too-large"));
+        shell.act(cx, |window, _| {
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_string())
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| { t == "Diff too large to show; 9000 lines changed" }),
+                "{texts:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn split_changes_the_rendered_diff_layout(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{PayloadDiffView, UpdateReviewView, test_support::ExtensionServices};
+
+        let id = ExtensionId::new("split-ext");
+        let patch = "--- a/provider.luau\n+++ b/provider.luau\n@@ -1 +1 @@\n-old()\n+new()\n";
+        let review = UpdateReviewView::new(id.clone(), "Split", "1.0.0", "1.1.0")
+            .with_payloads("old()\n", "new()\n")
+            .with_diff(PayloadDiffView {
+                patch: patch.to_owned(),
+                additions: 1,
+                deletions: 1,
+                too_large: false,
+            });
+        let services = ExtensionServices::new(vec![extension_row("split-ext")]).with_review(review);
+        services.set_offers(vec![(id, "1.1.0".to_owned())]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-review-update-split-ext");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-diff-split") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let modified_x = |shell: &Shell, cx: &mut TestAppContext| {
+            let mut x = None;
+            shell.act(cx, |window, _| {
+                x = gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|snap| snap.label() == Some("new()"))
+                    .map(|snap| snap.bounds().origin.x);
+            });
+            x
+        };
+        let before = modified_x(&shell, cx);
+        shell.click(cx, "update-review-diff-split");
+        shell.act(cx, |_, _| {});
+        let after = modified_x(&shell, cx);
+        assert_ne!(
+            before, after,
+            "Split moved the modified line into its own lane"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn marketplace_review_action_needs_a_matching_offer(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::ExtensionServices,
+        };
+
+        let repo = "https://offers.test/index.json";
+        let id = ExtensionId::new("offered");
+        let services = ExtensionServices::new(vec![extension_row("offered")])
+            .with_repositories(vec![RepositoryInfo::new(repo, None)])
+            .with_marketplace(vec![
+                MarketplaceItem::new(
+                    repo,
+                    Some("offered".to_owned()),
+                    Some("Offered".to_owned()),
+                    MarketplaceItemState::UpdateAvailable {
+                        installed: "1.0.0".to_owned(),
+                    },
+                )
+                .with_version(Some("1.1.0".to_owned())),
+            ]);
+        let (shell, store, _runtime) =
+            open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
+                !store.marketplace().is_empty() && !store.marketplace_loading()
+            });
+        assert!(!shell.shows(cx, "marketplace-review-update-0"));
+        shell.act(cx, |window, cx| assert!(!window.has_active_sheet(cx)));
+
+        services.set_offers(vec![(id, "1.1.0".to_owned())]);
+        cx.update(|cx| store.update(cx, ui_state::ExtensionsStore::refresh));
+        settle_extensions(cx, &store, |store| {
+            store.offer(&domain::ExtensionId::new("offered")) == Some("1.1.0")
+        });
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "marketplace-review-update-0"));
+    }
+
+    #[gpui_kit::test]
+    fn marketplace_review_action_disappears_after_skip(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::ExtensionServices,
+        };
+
+        let repo = "https://skip.test/index.json";
+        let id = ExtensionId::new("skipped");
+        let services = ExtensionServices::new(vec![extension_row("skipped")])
+            .with_repositories(vec![RepositoryInfo::new(repo, None)])
+            .with_marketplace(vec![
+                MarketplaceItem::new(
+                    repo,
+                    Some("skipped".to_owned()),
+                    Some("Skipped".to_owned()),
+                    MarketplaceItemState::UpdateAvailable {
+                        installed: "1.0.0".to_owned(),
+                    },
+                )
+                .with_version(Some("1.1.0".to_owned())),
+            ]);
+        services.set_offers(vec![(id.clone(), "1.1.0".to_owned())]);
+        let (shell, store, _runtime) =
+            open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
+                !store.marketplace().is_empty()
+                    && store.offer(&domain::ExtensionId::new("skipped")) == Some("1.1.0")
+            });
+        assert!(shell.shows(cx, "marketplace-review-update-0"));
+        std::mem::drop(cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.skip_update(
+                    ui_state::ReviewedUpdateCandidate {
+                        id,
+                        version: "1.1.0".to_owned(),
+                        origin: String::new(),
+                        digest: None,
+                    },
+                    cx,
+                )
+            })
+        }));
+        settle_extensions(cx, &store, |store| {
+            store.offer(&domain::ExtensionId::new("skipped")).is_none()
+        });
+        shell.act(cx, |_, _| {});
+        assert!(!shell.shows(cx, "marketplace-review-update-0"));
+    }
+
+    #[gpui_kit::test]
+    fn cancel_on_replace_leaves_the_offer_queue_untouched(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            ExtensionsTab, MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+            test_support::ExtensionServices,
+        };
+
+        let repo_a = "https://cancel-a.test/index.json";
+        let repo_b = "https://cancel-b.test/index.json";
+        let id = ExtensionId::new("cancel-ext");
+        let mut installed = extension_row("cancel-ext");
+        installed.origin_url = repo_a.to_owned();
+        let services = ExtensionServices::new(vec![installed])
+            .with_repositories(vec![
+                RepositoryInfo::new(repo_a, None),
+                RepositoryInfo::new(repo_b, None),
+            ])
+            .with_marketplace(vec![
+                MarketplaceItem::new(
+                    repo_b,
+                    Some("cancel-ext".to_owned()),
+                    Some("Cancel".to_owned()),
+                    MarketplaceItemState::OtherOrigin {
+                        origin: repo_a.to_owned(),
+                    },
+                )
+                .with_version(Some("1.2.0".to_owned())),
+            ]);
+        let (shell, _, _runtime) =
+            open_extensions_tab(cx, &services, Some(ExtensionsTab::Marketplace), |store| {
+                !store.marketplace().is_empty() && !store.repositories().is_empty()
+            });
+        shell.click(cx, "marketplace-replace-0");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-cancel") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(services.has_pending_replace(&id));
+        shell.click(cx, "update-review-cancel");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if !services.has_pending_replace(&id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!services.has_pending_replace(&id));
+        assert_eq!(services.calls(), Vec::new(), "no queued update was applied");
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_sheet_during_a_confirmed_update_keeps_the_apply(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::{
+            UpdateReviewView,
+            test_support::{ExtensionCommand, ExtensionServices},
+        };
+
+        let id = ExtensionId::new("durable-ext");
+        let services = ExtensionServices::new(vec![extension_row("durable-ext")]).with_review(
+            UpdateReviewView::new(id.clone(), "Durable", "1.0.0", "1.1.0")
+                .with_payloads("a\n", "b\n"),
+        );
+        services.set_offers(vec![(id.clone(), "1.1.0".to_owned())]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-review-update-durable-ext");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if shell.shows(cx, "update-review-apply") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let release = services.pause_next_apply();
+        shell.click(cx, "update-review-apply");
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if services
+                .calls()
+                .contains(&(ExtensionCommand::ApplyUpdate, id.clone()))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.act(cx, |window, cx| {
+            assert!(window.has_active_sheet(cx));
+            window.close_sheet(cx);
+        });
+        let _ = release.send(());
+        settle_extensions(cx, &store, |store| {
+            store
+                .extension(&id)
+                .is_some_and(|row| row.version == "1.1.0")
+        });
+        assert_eq!(services.calls(), [(ExtensionCommand::ApplyUpdate, id)]);
     }
 }

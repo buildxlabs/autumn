@@ -408,7 +408,16 @@ fn render_row(
         .child(Icon::new(IconName::Puzzle))
         .child(info);
 
-    if let Some(button) = row_action_button(idx, item, &name, store, shell) {
+    let review_offer = item.id.as_ref().and_then(|id| {
+        let id = domain::ExtensionId::new(id.as_str());
+        store
+            .read(cx)
+            .offer(&id)
+            .filter(|version| item.version.as_deref() == Some(version))
+            .map(str::to_owned)
+    });
+    if let Some(button) = row_action_button(idx, item, &name, store, shell, review_offer.as_deref())
+    {
         row = row.child(button);
     }
     row.test_support()
@@ -496,6 +505,7 @@ fn row_action_button(
     name: &str,
     store: &Entity<ExtensionsStore>,
     shell: &WeakEntity<AppShell>,
+    review_offer: Option<&str>,
 ) -> Option<AnyElement> {
     match &item.state {
         MarketplaceItemState::Installable => item.id.as_ref().map(|entry_id| {
@@ -520,18 +530,20 @@ fn row_action_button(
                 })
                 .into_any_element()
         }),
-        MarketplaceItemState::UpdateAvailable { .. } => item.id.as_ref().map(|entry_id| {
-            let store = store.clone();
-            let id = domain::ExtensionId::new(entry_id);
-            Button::new(SharedString::from(format!(
-                "marketplace-review-update-{idx}"
-            )))
-            .label("Review update")
-            .on_click(move |_, window, cx| {
-                super::update_review::open_review(window, cx, store.clone(), vec![id.clone()]);
+        MarketplaceItemState::UpdateAvailable { .. } if review_offer.is_some() => {
+            item.id.as_ref().map(|entry_id| {
+                let store = store.clone();
+                let id = domain::ExtensionId::new(entry_id);
+                Button::new(SharedString::from(format!(
+                    "marketplace-review-update-{idx}"
+                )))
+                .label("Review update")
+                .on_click(move |_, window, cx| {
+                    super::update_review::open_review(window, cx, store.clone(), vec![id.clone()]);
+                })
+                .into_any_element()
             })
-            .into_any_element()
-        }),
+        }
         MarketplaceItemState::OtherOrigin { .. } => item.id.as_ref().map(|entry_id| {
             let store = store.clone();
             let repo = item.repository.clone();

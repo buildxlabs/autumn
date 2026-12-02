@@ -24,9 +24,6 @@ use ui_state::{
 
 use super::{pill, runtime_label};
 
-/// Context lines kept around each changed hunk in generated unified patches.
-const DIFF_CONTEXT: usize = 3;
-
 /// Opens the review sheet for one offer or the pending-offers queue (#316).
 pub(crate) fn open_review(
     window: &mut Window,
@@ -131,6 +128,7 @@ struct LoadedReview {
     deletions: usize,
     diff_state: Option<Entity<DiffState>>,
     diff_mode: DiffMode,
+    diff_too_large: bool,
 }
 
 /// Wide review sheet for extension updates and cross-origin replacements.
@@ -289,24 +287,35 @@ impl UpdateReviewSheet {
         } else {
             "provider.luau".to_owned()
         };
-        let (additions, deletions, diff_state) = if review.old_payload == review.new_payload {
-            (0, 0, None)
-        } else {
-            let (patch, additions, deletions) =
-                unified_patch(&file_name, &review.old_payload, &review.new_payload);
-            let lang = if review.runtime == "luau" {
-                "lua"
+        let (additions, deletions, diff_state, too_large) =
+            if review.old_payload == review.new_payload {
+                (0, 0, None, false)
+            } else if review.diff.too_large || review.diff.patch.is_empty() {
+                (
+                    review.diff.additions.saturating_add(review.diff.deletions),
+                    0,
+                    None,
+                    true,
+                )
             } else {
-                "json"
+                let lang = if review.runtime == "luau" {
+                    "lua"
+                } else {
+                    "json"
+                };
+                let files: Vec<DiffFile> = DiffFile::parse(&review.diff.patch)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|file| file.with_language(lang))
+                    .collect();
+                let state = cx.new(|cx| DiffState::new(files, cx));
+                (
+                    review.diff.additions,
+                    review.diff.deletions,
+                    Some(state),
+                    false,
+                )
             };
-            let files: Vec<DiffFile> = DiffFile::parse(&patch)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|file| file.with_language(lang))
-                .collect();
-            let state = cx.new(|cx| DiffState::new(files, cx));
-            (additions, deletions, Some(state))
-        };
         self.state = SheetState::Ready(Box::new(LoadedReview {
             review,
             file_name,
@@ -314,6 +323,7 @@ impl UpdateReviewSheet {
             deletions,
             diff_state,
             diff_mode: DiffMode::Unified,
+            diff_too_large: too_large,
         }));
     }
 
@@ -327,6 +337,18 @@ impl UpdateReviewSheet {
         }
     }
 
+    /// Closes a review, dropping a staged replacement so it never reaches the
+    /// ordinary update queue (#316).
+    fn cancel_review(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.kind == ReviewKind::Replace
+            && let Some(id) = self.queue.get(self.queue_index).cloned()
+        {
+            self.store
+                .update(cx, |store, cx| store.cancel_replace(&id, cx));
+        }
+        window.close_sheet(cx);
+    }
+
     fn apply_current(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.busy {
             return;
@@ -334,13 +356,13 @@ impl UpdateReviewSheet {
         let SheetState::Ready(loaded) = &self.state else {
             return;
         };
-        let id = loaded.review.id.clone();
+        let candidate = loaded.review.candidate.clone();
         self.busy = true;
         self.action_error = None;
         cx.notify();
         let apply = self
             .store
-            .update(cx, |store, cx| store.apply_update(&id, cx));
+            .update(cx, |store, cx| store.apply_update(candidate, cx));
         self.finish_review_action(apply, window, cx);
     }
 
@@ -351,13 +373,13 @@ impl UpdateReviewSheet {
         let SheetState::Ready(loaded) = &self.state else {
             return;
         };
-        let id = loaded.review.id.clone();
+        let candidate = loaded.review.candidate.clone();
         self.busy = true;
         self.action_error = None;
         cx.notify();
         let skip = self
             .store
-            .update(cx, |store, cx| store.skip_update(&id, cx));
+            .update(cx, |store, cx| store.skip_update(candidate, cx));
         self.finish_review_action(skip, window, cx);
     }
 
@@ -599,13 +621,16 @@ impl UpdateReviewSheet {
             );
 
         if replace_mode {
+            let view_cancel = view.clone();
             actions = actions
                 .child(
                     Button::new("update-review-cancel")
                         .label("Cancel")
                         .ghost()
                         .disabled(self.busy)
-                        .on_click(|_, window, cx| window.close_sheet(cx)),
+                        .on_click(move |_, window, cx| {
+                            view_cancel.update(cx, |sheet, cx| sheet.cancel_review(window, cx));
+                        }),
                 )
                 .child(
                     Button::new("update-review-replace")
@@ -796,14 +821,22 @@ fn render_payload_diff(
     view: Entity<UpdateReviewSheet>,
 ) -> impl IntoElement {
     let Some(diff_state) = &loaded.diff_state else {
+        let (id, message) = if loaded.diff_too_large {
+            (
+                "update-review-diff-too-large",
+                format!("Diff too large to show; {} lines changed", loaded.additions),
+            )
+        } else {
+            ("update-review-code-unchanged", "Code unchanged".to_owned())
+        };
         return div()
-            .id("update-review-code-unchanged")
+            .id(id)
             .p_3()
             .rounded_md()
             .border_1()
             .border_color(colors.border)
             .child(
-                Label::new("Code unchanged")
+                Label::new(message)
                     .text_sm()
                     .text_color(colors.muted_foreground),
             )
@@ -870,213 +903,4 @@ fn render_payload_diff(
         )
         .test_support()
         .into_any_element()
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DiffOp<'a> {
-    Equal(&'a str),
-    Delete(&'a str),
-    Insert(&'a str),
-}
-
-/// Builds a unified diff string, plus `(additions, deletions)`, for `DiffFile::parse`.
-fn unified_patch(file_name: &str, old_text: &str, new_text: &str) -> (String, usize, usize) {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    let ops = compute_diff_ops(&old_lines, &new_lines);
-    let additions = ops
-        .iter()
-        .filter(|op| matches!(op, DiffOp::Insert(_)))
-        .count();
-    let deletions = ops
-        .iter()
-        .filter(|op| matches!(op, DiffOp::Delete(_)))
-        .count();
-
-    let mut patch = String::new();
-    let _ = writeln!(patch, "--- a/{file_name}");
-    let _ = writeln!(patch, "+++ b/{file_name}");
-    write_hunks(&mut patch, &ops);
-    (patch, additions, deletions)
-}
-
-fn compute_diff_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<'a>> {
-    let mut prefix = 0_usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines.get(prefix) == new_lines.get(prefix)
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0_usize;
-    while suffix < old_lines.len().saturating_sub(prefix)
-        && suffix < new_lines.len().saturating_sub(prefix)
-        && old_lines.get(old_lines.len() - 1 - suffix)
-            == new_lines.get(new_lines.len() - 1 - suffix)
-    {
-        suffix += 1;
-    }
-
-    let old_mid = old_lines
-        .get(prefix..old_lines.len().saturating_sub(suffix))
-        .unwrap_or_default();
-    let new_mid = new_lines
-        .get(prefix..new_lines.len().saturating_sub(suffix))
-        .unwrap_or_default();
-
-    let mut ops = Vec::with_capacity(old_lines.len() + new_lines.len());
-    for line in old_lines.get(..prefix).unwrap_or_default() {
-        ops.push(DiffOp::Equal(line));
-    }
-    lcs_middle(old_mid, new_mid, &mut ops);
-    let tail_start = old_lines.len().saturating_sub(suffix);
-    for line in old_lines.get(tail_start..).unwrap_or_default() {
-        ops.push(DiffOp::Equal(line));
-    }
-    ops
-}
-
-fn lcs_middle<'a>(old_mid: &[&'a str], new_mid: &[&'a str], out: &mut Vec<DiffOp<'a>>) {
-    let rows = old_mid.len() + 1;
-    let cols = new_mid.len() + 1;
-    let mut dp = vec![0_usize; rows * cols];
-
-    for i in (0..old_mid.len()).rev() {
-        for j in (0..new_mid.len()).rev() {
-            let val = if old_mid.get(i) == new_mid.get(j) {
-                dp.get((i + 1) * cols + (j + 1)).copied().unwrap_or(0) + 1
-            } else {
-                let down = dp.get((i + 1) * cols + j).copied().unwrap_or(0);
-                let right = dp.get(i * cols + (j + 1)).copied().unwrap_or(0);
-                down.max(right)
-            };
-            if let Some(cell) = dp.get_mut(i * cols + j) {
-                *cell = val;
-            }
-        }
-    }
-
-    let mut i = 0_usize;
-    let mut j = 0_usize;
-    while i < old_mid.len() && j < new_mid.len() {
-        if old_mid.get(i) == new_mid.get(j) {
-            if let Some(line) = old_mid.get(i) {
-                out.push(DiffOp::Equal(line));
-            }
-            i += 1;
-            j += 1;
-        } else {
-            let down = dp.get((i + 1) * cols + j).copied().unwrap_or(0);
-            let right = dp.get(i * cols + (j + 1)).copied().unwrap_or(0);
-            if down >= right {
-                if let Some(line) = old_mid.get(i) {
-                    out.push(DiffOp::Delete(line));
-                }
-                i += 1;
-            } else {
-                if let Some(line) = new_mid.get(j) {
-                    out.push(DiffOp::Insert(line));
-                }
-                j += 1;
-            }
-        }
-    }
-    while let Some(line) = old_mid.get(i) {
-        out.push(DiffOp::Delete(line));
-        i += 1;
-    }
-    while let Some(line) = new_mid.get(j) {
-        out.push(DiffOp::Insert(line));
-        j += 1;
-    }
-}
-
-fn write_hunks(out: &mut String, ops: &[DiffOp<'_>]) {
-    let mut idx = 0_usize;
-    let mut old_line = 1_usize;
-    let mut new_line = 1_usize;
-
-    while let Some(rel) = ops
-        .get(idx..)
-        .and_then(|slice| slice.iter().position(|op| !matches!(op, DiffOp::Equal(_))))
-    {
-        let change_start = idx + rel;
-        let hunk_start = change_start.saturating_sub(DIFF_CONTEXT);
-        for op in ops.get(idx..hunk_start).unwrap_or_default() {
-            advance_line_numbers(*op, &mut old_line, &mut new_line);
-        }
-
-        let old_hunk_start = old_line;
-        let new_hunk_start = new_line;
-        let mut cursor = change_start;
-        let mut last_change = change_start;
-
-        while let Some(op) = ops.get(cursor) {
-            if matches!(op, DiffOp::Equal(_)) {
-                let eq_run = ops.get(cursor..).map_or(0, |tail| {
-                    tail.iter()
-                        .take_while(|o| matches!(o, DiffOp::Equal(_)))
-                        .count()
-                });
-                if cursor + eq_run == ops.len() || eq_run > DIFF_CONTEXT * 2 {
-                    break;
-                }
-                cursor += eq_run;
-            } else {
-                last_change = cursor;
-                cursor += 1;
-            }
-        }
-
-        let hunk_end = (last_change + 1 + DIFF_CONTEXT).min(ops.len());
-        let mut old_count = 0_usize;
-        let mut new_count = 0_usize;
-        let mut body = String::new();
-        for op in ops.get(hunk_start..hunk_end).unwrap_or_default() {
-            match op {
-                DiffOp::Equal(line) => {
-                    old_count += 1;
-                    new_count += 1;
-                    let _ = writeln!(body, " {line}");
-                }
-                DiffOp::Delete(line) => {
-                    old_count += 1;
-                    let _ = writeln!(body, "-{line}");
-                }
-                DiffOp::Insert(line) => {
-                    new_count += 1;
-                    let _ = writeln!(body, "+{line}");
-                }
-            }
-            advance_line_numbers(*op, &mut old_line, &mut new_line);
-        }
-
-        let old_header_line = if old_count == 0 {
-            old_hunk_start.saturating_sub(1)
-        } else {
-            old_hunk_start
-        };
-        let new_header_line = if new_count == 0 {
-            new_hunk_start.saturating_sub(1)
-        } else {
-            new_hunk_start
-        };
-        let _ = writeln!(
-            out,
-            "@@ -{old_header_line},{old_count} +{new_header_line},{new_count} @@"
-        );
-        out.push_str(&body);
-        idx = hunk_end;
-    }
-}
-
-fn advance_line_numbers(op: DiffOp<'_>, old_line: &mut usize, new_line: &mut usize) {
-    match op {
-        DiffOp::Equal(_) => {
-            *old_line += 1;
-            *new_line += 1;
-        }
-        DiffOp::Delete(_) => *old_line += 1,
-        DiffOp::Insert(_) => *new_line += 1,
-    }
 }

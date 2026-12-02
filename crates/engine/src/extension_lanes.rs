@@ -26,8 +26,8 @@ use domain::{AppEvent, ExtensionHealth, ExtensionId};
 use extensions::{
     ExtensionError, ExtensionHost, ExtensionSettings, HealthChange, HealthMonitor, Origin,
     PackageError, Packages, PreparedInstall, ProviderRequest, ProviderTorrent, Repositories,
-    RepositoryError, SecretStore, SettingChange, SettingsError, SettingsView, UpdateCheck,
-    UpdateError, UpdateReview, Updates,
+    RepositoryError, ReviewedCandidate, SecretStore, SettingChange, SettingsError, SettingsView,
+    UpdateCheck, UpdateError, UpdateReview, UpdateState, Updates,
 };
 use flume::Sender;
 use net::GuardedClient;
@@ -155,10 +155,10 @@ impl Lanes {
 }
 
 /// Which update step [`ExtensionLanes::update`] runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum UpdateStep {
-    /// Apply the pending update or replace.
-    Apply,
+    /// Apply the reviewed update or replace.
+    Apply(ReviewedCandidate),
     /// Restore the version the last update replaced.
     Rollback,
 }
@@ -265,9 +265,25 @@ impl ExtensionLanes {
         self
     }
 
-    /// Checks every installed extension's origin and publishes offer changes.
+    /// Checks every installed extension's origin and publishes offer changes,
+    /// the check time and incompatible results for both automatic and manual
+    /// checks (#311/#316).
     pub(crate) async fn check_updates(&self) -> Result<Vec<UpdateCheck>, UpdateError> {
-        let checks = self.updates.check(SystemTime::now()).await?;
+        let at = SystemTime::now();
+        let checks = self.updates.check(at).await?;
+        let incompatible = checks
+            .iter()
+            .filter_map(|check| match &check.state {
+                UpdateState::Incompatible { reason, .. } => {
+                    Some((check.id.clone(), reason.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let _ = self
+            .events
+            .send_async(AppEvent::ExtensionUpdateChecks { at, incompatible })
+            .await;
         self.publish_pending().await;
         Ok(checks)
     }
@@ -296,8 +312,12 @@ impl ExtensionLanes {
     }
 
     /// Skips `id`'s offered version until a newer one.
-    pub(crate) async fn skip_update(&self, id: &ExtensionId) -> Result<(), UpdateError> {
-        self.updates.skip(id).await?;
+    pub(crate) async fn skip_update(
+        &self,
+        id: &ExtensionId,
+        candidate: &ReviewedCandidate,
+    ) -> Result<(), UpdateError> {
+        self.updates.skip(id, candidate).await?;
         self.publish_pending().await;
         Ok(())
     }
@@ -325,7 +345,9 @@ impl ExtensionLanes {
             .ok()
             .and_then(|mut all| all.remove(id));
         let outcome = match step {
-            UpdateStep::Apply => self.updates.apply(id, SystemTime::now()).await,
+            UpdateStep::Apply(candidate) => {
+                self.updates.apply(id, &candidate, SystemTime::now()).await
+            }
             UpdateStep::Rollback => self.updates.rollback(id, SystemTime::now()).await,
         };
         if outcome.is_ok() {
@@ -365,6 +387,19 @@ impl ExtensionLanes {
     /// The repository and Marketplace service.
     pub(crate) fn repositories(&self) -> &Repositories {
         &self.repositories
+    }
+
+    /// Drops a staged replacement review (#316).
+    pub(crate) fn cancel_replace(&self, id: &ExtensionId) {
+        self.updates.cancel_replace(id);
+    }
+
+    /// Removes a repository and invalidates offers that came from it (#316).
+    pub(crate) async fn remove_repository(&self, url: &str) -> Result<(), RepositoryError> {
+        self.repositories.remove(url).await?;
+        self.updates.invalidate_repository(url);
+        self.publish_pending().await;
+        Ok(())
     }
 
     /// Installs a prepared package and starts its lane (unless it needs
@@ -1456,15 +1491,21 @@ pub(super) mod tests {
                     .expect("offers"),
                 [(ExtensionId::new(id), version.to_owned())],
             );
-            let published: Vec<_> = fixture
-                .health_events()
-                .into_iter()
+            let events = fixture.health_events();
+            let published: Vec<_> = events
+                .iter()
                 .filter_map(|event| match event {
-                    AppEvent::ExtensionUpdatesChanged { pending } => Some(pending),
+                    AppEvent::ExtensionUpdatesChanged { pending } => Some(*pending),
                     _ => None,
                 })
                 .collect();
             assert_eq!(published, counts, "offer {id} {version}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AppEvent::ExtensionUpdateChecks { .. })),
+                "every check publishes its time and incompatible results"
+            );
         }
     }
 
@@ -1537,8 +1578,12 @@ pub(super) mod tests {
         };
         assert_eq!(pending(&fixture), [1], "the badge count, once");
 
-        rt.block_on(fixture.engine.apply_extension_update(id.clone()))
-            .expect("applied");
+        rt.block_on(
+            fixture
+                .engine
+                .apply_extension_update(id.clone(), review.candidate),
+        )
+        .expect("applied");
         assert_eq!(
             names(&fixture),
             ["[Up] v2"],

@@ -114,6 +114,25 @@ impl DeclaredHost {
             .ok_or_else(|| invalid("not a valid host name"))
     }
 
+    /// Whether this pattern covers `other`, using the same rules as the
+    /// outbound guard: an exact host covers only itself and a wildcard covers
+    /// subdomains, never its apex.
+    #[must_use]
+    pub fn covers(&self, other: &str) -> bool {
+        let Ok(other) = DeclaredHost::parse(other) else {
+            return false;
+        };
+        match (&self.0, &other.0) {
+            (Pattern::Exact(a), Pattern::Exact(b)) => a == b,
+            (Pattern::Subdomains(a), Pattern::Subdomains(b)) => a == b,
+            (Pattern::Subdomains(suffix), Pattern::Exact(NormalizedHost::Domain(name))) => name
+                .strip_suffix(suffix.as_str())
+                .and_then(|label| label.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty()),
+            _ => false,
+        }
+    }
+
     pub(crate) fn matches(&self, host: &NormalizedHost) -> bool {
         match (&self.0, host) {
             (Pattern::Exact(exact), host) => exact == host,
@@ -295,6 +314,18 @@ mod tests {
         assert!(!pattern.matches(&host("example.com")));
         assert!(!pattern.matches(&host("badexample.com")));
         assert!(!pattern.matches(&host("example.com.evil.net")));
+    }
+
+    #[test]
+    fn a_declared_wildcard_does_not_cover_its_apex() {
+        let wildcard = DeclaredHost::parse("*.Example.com.").unwrap();
+        assert!(wildcard.covers("api.example.com"));
+        assert!(wildcard.covers("*.example.com"));
+        assert!(!wildcard.covers("example.com"));
+        assert!(!wildcard.covers("badexample.com"));
+        let exact = DeclaredHost::parse("EXAMPLE.com").unwrap();
+        assert!(exact.covers("example.com."));
+        assert!(!exact.covers("api.example.com"));
     }
 
     #[test]

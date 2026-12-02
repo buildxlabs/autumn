@@ -319,7 +319,11 @@ async fn an_offer_is_reviewed_applied_and_rolled_back() {
     assert!(review.old_payload.contains("\"one\"") && review.new_payload.contains("\"two\""));
     assert_eq!(review.origin_change, None);
 
-    fixture.updates.apply(&id(), at(20)).await.expect("applied");
+    fixture
+        .updates
+        .apply(&id(), &review.candidate, at(20))
+        .await
+        .expect("applied");
     assert_eq!(fixture.version().await, "2.0.0");
     assert_eq!(
         fixture.mode().await,
@@ -358,7 +362,12 @@ async fn a_skipped_version_is_hidden_until_a_newer_one() {
     let fixture = fixture().await;
     fixture.serve(&[v2()]);
     fixture.state().await;
-    fixture.updates.skip(&id()).await.expect("skipped");
+    let review = fixture.updates.review(&id()).await.expect("the review");
+    fixture
+        .updates
+        .skip(&id(), &review.candidate)
+        .await
+        .expect("skipped");
     assert_eq!(fixture.updates.pending(), Vec::new());
     assert_eq!(
         fixture.state().await,
@@ -394,9 +403,10 @@ async fn a_failure_in_the_middle_of_apply_keeps_the_old_version() {
     .await
     .expect("the trigger");
 
+    let review = fixture.updates.review(&id()).await.expect("the review");
     let error = fixture
         .updates
-        .apply(&id(), at(20))
+        .apply(&id(), &review.candidate, at(20))
         .await
         .expect_err("aborted");
     assert!(matches!(error, UpdateError::Package(_)), "{error:?}");
@@ -449,7 +459,7 @@ async fn a_replace_from_another_origin_updates_origin_url() {
     );
     fixture
         .updates
-        .apply(&id(), at(20))
+        .apply(&id(), &review.candidate, at(20))
         .await
         .expect("replaced");
     let row = fixture
@@ -466,4 +476,139 @@ async fn a_replace_from_another_origin_updates_origin_url() {
         !origins.contains_key(&id()),
         "no longer tied to the repository"
     );
+}
+
+#[test]
+fn an_apex_to_wildcard_change_is_not_treated_as_a_widening() {
+    let diff = host_diff(&["example.org".to_owned()], &["*.example.org".to_owned()]);
+    assert!(
+        diff.widened.is_empty(),
+        "the guard's wildcard covers subdomains only"
+    );
+    assert_eq!(diff.added, ["*.example.org"]);
+    assert_eq!(diff.removed, ["example.org"]);
+}
+
+#[test]
+fn a_required_field_with_a_default_is_not_a_new_configuration_need() {
+    let new = [required(
+        "limit",
+        SettingKind::Number {
+            min: None,
+            max: None,
+            integer: false,
+            default: Some(5.0),
+        },
+    )];
+    let diff = settings_diff(&[], &new);
+    assert!(
+        diff.added_required.is_empty(),
+        "a valid default already configures the field"
+    );
+}
+
+#[test]
+fn a_small_payload_gets_a_bounded_unified_patch() {
+    let diff = payload_diff("return 1\nreturn 2\n", "return 1\nreturn 3\n");
+    assert!(!diff.too_large);
+    assert_eq!((diff.additions, diff.deletions), (1, 1));
+    assert!(diff.patch.contains("+return 3"), "{}", diff.patch);
+}
+
+#[test]
+fn a_large_payload_gets_a_count_only_fallback() {
+    let old = "return 1\n".repeat(9_000);
+    let new = "return 2\n".repeat(9_000);
+    let diff = payload_diff(&old, &new);
+    assert!(diff.too_large);
+    assert_eq!(diff.patch, "");
+    assert_eq!(diff.additions, 9_000);
+}
+
+#[tokio::test]
+async fn a_candidate_replaced_by_a_background_check_is_refused() {
+    let fixture = fixture().await;
+    fixture.serve(&[v2()]);
+    fixture.state().await;
+    let review = fixture.updates.review(&id()).await.expect("the review");
+    fixture.serve(&[with(v2(), "version", "2.1.0".into())]);
+    fixture.state().await;
+
+    let error = fixture
+        .updates
+        .apply(&id(), &review.candidate, at(20))
+        .await
+        .expect_err("the reviewed version is gone");
+    assert!(matches!(error, UpdateError::OfferChanged(_)), "{error:?}");
+    assert_eq!(fixture.version().await, "1.0.0");
+}
+
+#[tokio::test]
+async fn a_hidden_repository_is_not_checked_and_has_no_offer() {
+    let fixture = fixture().await;
+    fixture
+        .db
+        .repositories()
+        .set_hidden(&fixture.url.clone(), db::Visibility::Hidden)
+        .await
+        .expect("hidden");
+    fixture.serve(&[v2()]);
+    let checks = fixture.updates.check(at(10)).await.expect("checked");
+    let check = checks
+        .into_iter()
+        .find(|check| check.id == id())
+        .expect("the extension is checked");
+    assert_eq!(check.state, UpdateState::OriginHidden);
+    assert_eq!(fixture.updates.pending(), Vec::new());
+}
+
+#[tokio::test]
+async fn removing_a_repository_invalidates_its_pending_offer() {
+    let fixture = fixture().await;
+    fixture.serve(&[v2()]);
+    fixture.state().await;
+    assert_eq!(fixture.updates.pending(), [(id(), "2.0.0".to_owned())]);
+    fixture.updates.invalidate_repository(&fixture.url.clone());
+    assert_eq!(fixture.updates.pending(), Vec::new());
+}
+
+#[tokio::test]
+async fn rollback_after_a_cross_origin_replace_restores_the_install_marker() {
+    let fixture = fixture().await;
+    let prepared = crate::repository::PreparedInstall {
+        summary: crate::InstallSummary {
+            id: id(),
+            name: "Updatable".to_owned(),
+            version: "3.0.0".to_owned(),
+            author: "other".to_owned(),
+            origin_url: "https://other.example/up.json".to_owned(),
+            kind: "torrent-provider".to_owned(),
+            runtime: "luau".to_owned(),
+            hosts: vec!["api.example.org".to_owned()],
+            settings: Vec::new(),
+        },
+        manifest_json: with(v1(), "version", "3.0.0".into()).to_string(),
+        repository: None,
+    };
+    let review = fixture
+        .updates
+        .offer_replace(&prepared)
+        .await
+        .expect("the replacement review");
+    assert!(
+        fixture.updates.pending().is_empty(),
+        "staged out of the queue"
+    );
+    fixture
+        .updates
+        .apply(&id(), &review.candidate, at(20))
+        .await
+        .expect("replaced");
+    fixture
+        .updates
+        .rollback(&id(), at(30))
+        .await
+        .expect("rolled back");
+    let origins = fixture.repositories.origins().await.expect("origins");
+    assert_eq!(origins.get(&id()), Some(&crate::Origin::Current));
 }

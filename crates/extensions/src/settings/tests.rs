@@ -131,6 +131,24 @@ fn values(pairs: &[(&str, SettingValue)]) -> BTreeMap<String, SettingValue> {
 }
 
 #[test]
+fn a_required_field_with_a_default_does_not_need_input() {
+    use crate::settings::needs_input;
+
+    let with_default = required(field(
+        "limit",
+        SettingKind::Number {
+            min: None,
+            max: None,
+            integer: false,
+            default: Some(5.0),
+        },
+    ));
+    let without_default = required(field("token", SettingKind::Text { default: None }));
+    assert!(!needs_input(&with_default));
+    assert!(needs_input(&without_default));
+}
+
+#[test]
 fn migration_matches_keys_by_key_and_type() {
     let old = [
         field("kept", SettingKind::Text { default: None }),

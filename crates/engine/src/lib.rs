@@ -678,13 +678,21 @@ pub trait EngineServices: Send + Sync + 'static {
 
     /// Applies `id`'s reviewed update or replace. The default is a no-op for
     /// fakes.
-    fn apply_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn apply_extension_update(
+        &self,
+        _id: ExtensionId,
+        _candidate: extensions::ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Skips `id`'s offered version until a newer one. The default is a no-op
+    /// Skips `id`'s reviewed version until a newer one. The default is a no-op
     /// for fakes.
-    fn skip_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn skip_extension_update(
+        &self,
+        _id: ExtensionId,
+        _candidate: extensions::ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -702,6 +710,11 @@ pub trait EngineServices: Send + Sync + 'static {
         prepared: extensions::PreparedInstall,
     ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
         Box::pin(async move { Err(extensions::UpdateError::NoOffer(prepared.summary.id).into()) })
+    }
+
+    /// Drops a staged replacement review. The default is a no-op for fakes.
+    fn cancel_replace_extension(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// A torrent's file list, on demand for batch file pick (#221 Q7). The
@@ -1818,7 +1831,7 @@ impl EngineServices for Engine {
 
     fn remove_repository(&self, url: String) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move { Ok(extensions.repositories().remove(&url).await?) })
+        Box::pin(async move { Ok(extensions.remove_repository(&url).await?) })
     }
 
     fn set_repository_visibility(
@@ -1901,13 +1914,21 @@ impl EngineServices for Engine {
         Box::pin(async move { Ok(extensions.review_update(&id).await?) })
     }
 
-    fn apply_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        self.run_update(id, UpdateStep::Apply)
+    fn apply_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: extensions::ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Apply(candidate))
     }
 
-    fn skip_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn skip_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: extensions::ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move { Ok(extensions.skip_update(&id).await?) })
+        Box::pin(async move { Ok(extensions.skip_update(&id, &candidate).await?) })
     }
 
     fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
@@ -1920,6 +1941,14 @@ impl EngineServices for Engine {
     ) -> BoxFuture<Result<extensions::UpdateReview, EngineError>> {
         let extensions = Arc::clone(&self.extensions);
         Box::pin(async move { Ok(extensions.offer_replace(&prepared).await?) })
+    }
+
+    fn cancel_replace_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+        let extensions = Arc::clone(&self.extensions);
+        Box::pin(async move {
+            extensions.cancel_replace(&id);
+            Ok(())
+        })
     }
 
     fn torrent_files(
