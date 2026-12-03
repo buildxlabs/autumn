@@ -5,7 +5,10 @@
 //! [`AppEvent`]s, so the rail badge and the screen read one copy. `render()`
 //! never calls the engine (ARCHITECTURE §4).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
 use engine::{EngineError, EngineServices};
@@ -109,6 +112,31 @@ impl ExtensionSummary {
 
 type HealthUpdates = HashMap<ExtensionId, (ExtensionHealth, Option<String>)>;
 
+enum SettingsWrite {
+    Setting(String, extensions::SettingChange),
+    AddHost(String),
+    RemoveHost(String),
+}
+
+impl SettingsWrite {
+    fn run(
+        self,
+        services: &dyn EngineServices,
+        id: ExtensionId,
+    ) -> BoxFuture<'static, Result<(), EngineError>> {
+        match self {
+            Self::Setting(key, change) => services.save_extension_settings(id, vec![(key, change)]),
+            Self::AddHost(host) => services.add_extension_lan_host(id, host),
+            Self::RemoveHost(host) => services.remove_extension_lan_host(id, host),
+        }
+    }
+}
+
+struct SettingsWrites {
+    pending: VecDeque<SettingsWrite>,
+    _task: Task<()>,
+}
+
 /// The installed extensions, their health and their pending update offers.
 pub struct ExtensionsStore {
     services: Option<Arc<dyn EngineServices>>,
@@ -129,9 +157,9 @@ pub struct ExtensionsStore {
     /// In-flight settings loads per extension.
     settings_tasks: HashMap<ExtensionId, Task<()>>,
     /// In-flight settings mutations per extension.
-    settings_commands: HashMap<ExtensionId, Task<()>>,
+    settings_commands: HashMap<ExtensionId, SettingsWrites>,
     /// The last settings-save refusal, e.g. a keychain error (#265).
-    settings_error: Option<String>,
+    settings_errors: HashMap<ExtensionId, String>,
 }
 
 /// An added repository index, as shown on extension rows and the count.
@@ -197,7 +225,7 @@ impl ExtensionsStore {
             settings: HashMap::new(),
             settings_tasks: HashMap::new(),
             settings_commands: HashMap::new(),
-            settings_error: None,
+            settings_errors: HashMap::new(),
         }
     }
 
@@ -707,20 +735,21 @@ impl ExtensionsStore {
         self.settings.get(id)
     }
 
-    /// The last settings-save refusal, e.g. a keychain error (#265).
+    /// The last settings failure for this extension.
     #[must_use]
-    pub fn settings_error(&self) -> Option<&str> {
-        self.settings_error.as_deref()
+    pub fn settings_error(&self, id: &ExtensionId) -> Option<&str> {
+        self.settings_errors.get(id).map(String::as_str)
     }
 
-    /// Clears the settings-save error.
-    pub fn clear_settings_error(&mut self) {
-        self.settings_error = None;
-    }
-
-    /// Loads `id`'s settings form through the bridge. A newer load cancels
-    /// an older one. `render()` never calls the engine.
+    /// Loads an extension's settings through the bridge.
     pub fn load_settings(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        if !self.settings_commands.contains_key(id) {
+            self.settings_errors.remove(id);
+            self.refresh_settings(id, cx);
+        }
+    }
+
+    fn refresh_settings(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
@@ -733,11 +762,18 @@ impl ExtensionsStore {
                     Ok(Some(view)) => {
                         store
                             .settings
-                            .insert(target.clone(), ExtensionSettingsView::from_engine(view));
-                        store.settings_error = None;
+                            .insert(target, ExtensionSettingsView::from_engine(view));
                     }
-                    Ok(None) => {}
-                    Err(message) => store.settings_error = Some(message),
+                    Ok(None) => {
+                        store.settings.remove(&target);
+                        store
+                            .settings_errors
+                            .insert(target, "Settings are unavailable.".to_owned());
+                    }
+                    Err(message) => {
+                        store.settings.remove(&target);
+                        store.settings_errors.insert(target, message);
+                    }
                 }
                 cx.notify();
             });
@@ -745,9 +781,7 @@ impl ExtensionsStore {
         self.settings_tasks.insert(id.clone(), task);
     }
 
-    /// Applies an in-memory edit and persists it when it validates. Invalid
-    /// edits update the local draft but are never sent to the engine. A
-    /// secret is sent to the keychain but never retained in the view.
+    /// Validates and queues a settings edit. Secret values stay out of the form.
     pub fn set_setting(
         &mut self,
         id: &ExtensionId,
@@ -755,133 +789,94 @@ impl ExtensionsStore {
         value: SettingValueView,
         cx: &mut Context<'_, Self>,
     ) {
-        let mut accepts = false;
-        if let Some(view) = self.settings.get_mut(id)
-            && let Some(field) = view.fields.iter_mut().find(|f| f.key == key)
-        {
-            accepts = field.accepts(&value);
-            // Keep the local draft; a secret's display value is never retained.
-            field.value = if matches!(field.kind, SettingKindView::Secret) {
-                SettingValueView::Unset
-            } else {
-                value.clone()
+        let Some(field) = self
+            .settings
+            .get_mut(id)
+            .and_then(|view| view.fields.iter_mut().find(|field| field.key == key))
+        else {
+            return;
+        };
+        let change = if field.accepts(&value) {
+            let Some(engine_value) = setting_value_engine(value.clone()) else {
+                return;
             };
-        }
-        if !accepts {
-            cx.notify();
-            return;
-        }
-        let Some(engine_value) = setting_value_engine(value) else {
-            cx.notify();
-            return;
-        };
-        self.persist_setting(
-            id,
-            key.to_owned(),
-            extensions::SettingChange::Set(engine_value),
-            cx,
-        );
-    }
-
-    /// Clears a field (back to default / unset); refused for `required`.
-    pub fn clear_setting(&mut self, id: &ExtensionId, key: &str, cx: &mut Context<'_, Self>) {
-        if let Some(view) = self.settings.get_mut(id)
-            && let Some(field) = view.fields.iter_mut().find(|f| f.key == key)
-        {
+            if !matches!(field.kind, SettingKindView::Secret) {
+                field.value = value;
+            }
+            extensions::SettingChange::Set(engine_value)
+        } else if value == SettingValueView::Unset && !field.required {
             field.value = SettingValueView::Unset;
-        }
-        self.persist_setting(id, key.to_owned(), extensions::SettingChange::Clear, cx);
-    }
-
-    fn persist_setting(
-        &mut self,
-        id: &ExtensionId,
-        key: String,
-        change: extensions::SettingChange,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            extensions::SettingChange::Clear
+        } else {
             return;
         };
-        let target = id.clone();
-        let changes = vec![(key, change)];
-        let task = cx.spawn(async move |store, cx| {
-            let result = call(
-                cx,
-                services.save_extension_settings(target.clone(), changes),
-            )
-            .await;
-            let _ = store.update(cx, |store, cx| {
-                store.settings_commands.remove(&target);
-                match result {
-                    Ok(()) => {
-                        store.settings_error = None;
-                        // Reload to reflect canonical saved state (and secret-set).
-                        store.load_settings(&target, cx);
-                    }
-                    Err(message) => {
-                        store.settings_error = Some(message);
-                    }
-                }
-                cx.notify();
-            });
-        });
-        self.settings_commands.insert(id.clone(), task);
+        self.queue_settings_write(id, SettingsWrite::Setting(key.to_owned(), change), cx);
     }
 
     /// Adds a LAN host exception (#270); validation happens in the engine.
     pub fn add_lan_host(&mut self, id: &ExtensionId, host: &str, cx: &mut Context<'_, Self>) {
-        let Some(services) = self.services.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let target = id.clone();
-        let host = host.trim().to_owned();
-        if host.is_empty() {
-            return;
+        let host = host.trim();
+        if !host.is_empty() {
+            self.queue_settings_write(id, SettingsWrite::AddHost(host.to_owned()), cx);
         }
-        let task = cx.spawn(async move |store, cx| {
-            let result = call(
-                cx,
-                services.add_extension_lan_host(target.clone(), host.clone()),
-            )
-            .await;
-            let _ = store.update(cx, |store, cx| {
-                store.settings_commands.remove(&target);
-                match result {
-                    Ok(()) => {
-                        store.settings_error = None;
-                        store.load_settings(&target, cx);
-                    }
-                    Err(message) => store.settings_error = Some(message),
-                }
-                cx.notify();
-            });
-        });
-        self.settings_commands.insert(id.clone(), task);
     }
 
     /// Removes a LAN host exception (#270).
     pub fn remove_lan_host(&mut self, id: &ExtensionId, host: &str, cx: &mut Context<'_, Self>) {
+        self.queue_settings_write(id, SettingsWrite::RemoveHost(host.to_owned()), cx);
+    }
+
+    fn queue_settings_write(
+        &mut self,
+        id: &ExtensionId,
+        write: SettingsWrite,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(commands) = self.settings_commands.get_mut(id) {
+            commands.pending.push_back(write);
+            cx.notify();
+            return;
+        }
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
+
+        // Reload after the queue drains so an older read cannot replace newer edits.
+        self.settings_tasks.remove(id);
+        self.settings_errors.remove(id);
         let target = id.clone();
-        let host = host.to_owned();
         let task = cx.spawn(async move |store, cx| {
-            let result = call(cx, services.remove_extension_lan_host(target.clone(), host)).await;
-            let _ = store.update(cx, |store, cx| {
-                store.settings_commands.remove(&target);
-                match result {
-                    Ok(()) => {
-                        store.settings_error = None;
-                        store.load_settings(&target, cx);
-                    }
-                    Err(message) => store.settings_error = Some(message),
-                }
-                cx.notify();
-            });
+            let mut next = Some(write);
+            while let Some(write) = next {
+                let result = call(cx, write.run(services.as_ref(), target.clone())).await;
+                next = store
+                    .update(cx, |store, cx| {
+                        if let Err(error) = result {
+                            store.settings_errors.insert(target.clone(), error);
+                        }
+                        let pending = store
+                            .settings_commands
+                            .get_mut(&target)
+                            .and_then(|commands| commands.pending.pop_front());
+                        if pending.is_none() {
+                            store.settings_commands.remove(&target);
+                            store.refresh_settings(&target, cx);
+                        }
+                        cx.notify();
+                        pending
+                    })
+                    .ok()
+                    .flatten();
+            }
         });
-        self.settings_commands.insert(id.clone(), task);
+        self.settings_commands.insert(
+            id.clone(),
+            SettingsWrites {
+                pending: VecDeque::new(),
+                _task: task,
+            },
+        );
+        cx.notify();
     }
 }
 

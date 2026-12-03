@@ -901,6 +901,8 @@ pub struct ExtensionServices {
     settings: Arc<Mutex<std::collections::HashMap<ExtensionId, crate::ExtensionSettingsView>>>,
     /// Recorded `(id, changes)` `save_extension_settings` calls.
     saved: Arc<Mutex<SavedSettings>>,
+    settings_write_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    settings_writes_started: Arc<AtomicUsize>,
     /// Recorded `(id, host, added)` LAN host calls.
     lan: Arc<Mutex<Vec<(ExtensionId, String, bool)>>>,
 }
@@ -936,16 +938,68 @@ impl ExtensionServices {
             .store(fails, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// How many `save_extension_settings` calls were made.
+    /// How many settings writes completed.
     #[must_use]
     pub fn saved_count(&self) -> usize {
         self.saved.lock().map_or(0, |saved| saved.len())
     }
 
-    /// How many LAN host `add`/`remove` calls were made.
+    /// Holds the next settings write open until the test releases it.
     #[must_use]
-    pub fn lan_count(&self) -> usize {
-        self.lan.lock().map_or(0, |lan| lan.len())
+    pub fn hold_settings_write(&self) -> flume::Sender<()> {
+        let (send, receive) = flume::bounded(1);
+        if let Ok(mut gate) = self.settings_write_gate.lock() {
+            *gate = Some(receive);
+        }
+        send
+    }
+
+    /// How many settings writes have been submitted to the engine.
+    #[must_use]
+    pub fn settings_writes_started(&self) -> usize {
+        self.settings_writes_started.load(Ordering::SeqCst)
+    }
+
+    /// The keys written by completed saves, in completion order.
+    #[must_use]
+    pub fn saved_setting_keys(&self) -> Vec<String> {
+        self.saved.lock().map_or_else(
+            |_| Vec::new(),
+            |saved| {
+                saved
+                    .iter()
+                    .flat_map(|(_, changes)| changes.iter().map(|(key, _)| key.clone()))
+                    .collect()
+            },
+        )
+    }
+
+    /// The last completed text write for a non-secret field.
+    #[must_use]
+    pub fn saved_text_setting(&self, key: &str) -> Option<String> {
+        let saved = self.saved.lock().ok()?;
+        saved.iter().rev().find_map(|(_, changes)| {
+            changes.iter().find_map(|(name, change)| match change {
+                extensions::SettingChange::Set(extensions::SettingValue::Text(text))
+                    if name == key =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the last completed write cleared the named field.
+    #[must_use]
+    pub fn saved_setting_was_cleared(&self, key: &str) -> bool {
+        self.saved.lock().is_ok_and(|saved| {
+            saved.last().is_some_and(|(_, changes)| {
+                changes.iter().any(|(name, change)| {
+                    name == key && matches!(change, extensions::SettingChange::Clear)
+                })
+            })
+        })
     }
 
     /// Serves `view` from `extension_settings` for `id`.
@@ -1206,10 +1260,22 @@ impl EngineServices for ExtensionServices {
         id: ExtensionId,
         changes: Vec<(String, extensions::SettingChange)>,
     ) -> BoxFuture<Result<(), EngineError>> {
-        if let Ok(mut saved) = self.saved.lock() {
-            saved.push((id, changes));
-        }
-        Box::pin(async { Ok(()) })
+        let gate = self
+            .settings_write_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        self.settings_writes_started.fetch_add(1, Ordering::SeqCst);
+        let saved = Arc::clone(&self.saved);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            if let Ok(mut saved) = saved.lock() {
+                saved.push((id, changes));
+            }
+            Ok(())
+        })
     }
 
     fn add_extension_lan_host(

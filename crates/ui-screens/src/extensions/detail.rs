@@ -47,7 +47,6 @@ Streams already running keep going.";
 pub(crate) fn render_sheet(
     store: &Entity<ExtensionsStore>,
     id: &ExtensionId,
-    tab: Option<ExtensionsTab>,
     shell: &WeakEntity<AppShell>,
     window: &mut Window,
     cx: &mut Context<'_, AppShell>,
@@ -58,22 +57,14 @@ pub(crate) fn render_sheet(
     };
     let colors = cx.theme().colors;
     let settings = store.read(cx).settings(id).cloned();
-    let settings_error = store.read(cx).settings_error().map(str::to_owned);
+    let settings_error = store.read(cx).settings_error(id).map(str::to_owned);
 
-    let mut sheet = Sheet::new(window, cx)
+    let sheet = Sheet::new(window, cx)
         .title(header(store, &summary, &colors))
         .on_close({
             let shell = shell.clone();
             move |_, _, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.navigate(
-                        Route::Extensions {
-                            tab,
-                            extension: None,
-                        },
-                        cx,
-                    );
-                });
+                let _ = shell.update(cx, AppShell::back);
             }
         })
         .child(status_banner(&summary, &colors))
@@ -82,18 +73,15 @@ pub(crate) fn render_sheet(
             store,
             &summary,
             settings.as_ref(),
+            settings_error.as_deref(),
             &colors,
         ))
         .child(div().h_3())
         .child(network_section(store, &summary, settings.as_ref(), &colors))
         .child(div().h_3())
-        .child(health_section(store, &summary, &colors))
+        .child(health_section(store, &summary, &colors, window, cx))
         .child(div().h_3())
         .child(source_section(store, &summary, &colors, cx));
-
-    if let Some(error) = settings_error {
-        sheet = sheet.child(div().h_2()).child(error_line(&error, &colors));
-    }
 
     div()
         .id("extension-sheet")
@@ -129,6 +117,8 @@ fn header(
         .test_support()
         .flex()
         .flex_row()
+        .flex_1()
+        .min_w_0()
         .items_center()
         .gap_2()
         .child(Icon::new(IconName::Puzzle))
@@ -136,6 +126,9 @@ fn header(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .child(
                     Label::new(summary.name.clone())
                         .font_weight(FontWeight::BOLD)
@@ -152,12 +145,12 @@ fn header(
                         .text_xs(),
                 ),
         )
-        .child(div().flex_1())
         .child(
             Switch::new(SharedString::from(format!(
                 "extension-sheet-toggle-{}",
                 id.as_str()
             )))
+            .flex_shrink_0()
             .checked(checked)
             .on_change(move |requested, _, cx| {
                 let requested = *requested;
@@ -234,14 +227,19 @@ fn settings_section(
     store: &Entity<ExtensionsStore>,
     summary: &ExtensionSummary,
     settings: Option<&ExtensionSettingsView>,
+    error: Option<&str>,
     colors: &gpui_kit::component::ThemeColor,
 ) -> impl IntoElement {
     let id = summary.id.clone();
     let Some(view) = settings else {
-        return div()
-            .id("extension-sheet-settings")
-            .child(Label::new("Loading settings…").text_color(colors.muted_foreground))
-            .into_any_element();
+        return error.map_or_else(
+            || {
+                Label::new("Loading settings…")
+                    .text_color(colors.muted_foreground)
+                    .into_any_element()
+            },
+            |error| error_line(error, colors).into_any_element(),
+        );
     };
     let mut group = SettingGroup::new().title("Settings");
     if view.fields.is_empty() {
@@ -259,26 +257,26 @@ fn settings_section(
     div()
         .id("extension-sheet-settings")
         .test_support()
-        .h(px(if view.fields.is_empty() { 92. } else { 248. }))
         .child(
-            Settings::new("extension-sheet-settings-form")
-                .sidebar_width(px(0.))
-                .sidebar_size_range(px(0.)..px(0.))
-                .sidebar_style(&hidden)
-                .page(
-                    SettingPage::new("Settings")
-                        .header_style(&hidden)
-                        .group(group),
+            div()
+                .h(px(if view.fields.is_empty() { 92. } else { 248. }))
+                .child(
+                    Settings::new("extension-sheet-settings-form")
+                        .sidebar_width(px(0.))
+                        .sidebar_size_range(px(0.)..px(0.))
+                        .sidebar_style(&hidden)
+                        .page(
+                            SettingPage::new("Settings")
+                                .header_style(&hidden)
+                                .group(group),
+                        ),
                 ),
         )
+        .children(error.map(|error| error_line(error, colors)))
         .into_any_element()
 }
 
 /// One field as a `SettingItem`.
-#[expect(
-    clippy::match_same_arms,
-    reason = "non_exhaustive needs a wildcard that shares the text fallback"
-)]
 fn setting_item(
     store: &Entity<ExtensionsStore>,
     id: &ExtensionId,
@@ -286,21 +284,12 @@ fn setting_item(
 ) -> SettingItem {
     let label = field.label.clone();
     let item = match &field.kind {
-        SettingKindView::Secret => {
-            return secret_item(store, id, field).description(description(field));
-        }
+        SettingKindView::Secret => secret_item(store, id, field),
         SettingKindView::Toggle { .. } => SettingItem::new(label, toggle_field(store, id, field)),
         SettingKindView::Select { options, .. } => {
             SettingItem::new(label, select_field(store, id, field, options))
         }
-        SettingKindView::Number {
-            min, max, integer, ..
-        } => {
-            return number_item(store, id, field, (min, max, *integer))
-                .description(description(field));
-        }
-        SettingKindView::Text { .. } => SettingItem::new(label, text_field(store, id, field)),
-        _ => SettingItem::new(label, text_field(store, id, field)),
+        _ => entry_item(store, id, field),
     };
     item.description(description(field))
 }
@@ -315,29 +304,6 @@ fn description(field: &SettingFieldView) -> SharedString {
     SharedString::from(desc)
 }
 
-/// A `text` field saving on valid input.
-fn text_field(
-    store: &Entity<ExtensionsStore>,
-    id: &ExtensionId,
-    field: &SettingFieldView,
-) -> SettingField<SharedString> {
-    let key = field.key.clone();
-    let store = store.clone();
-    let id = id.clone();
-    let store_get = store.clone();
-    let id_get = id.clone();
-    let key_get = key.clone();
-    SettingField::input(
-        move |cx| SharedString::from(read_text(&store_get, &id_get, &key_get, cx)),
-        move |value: SharedString, cx| {
-            let (key, id, store) = (key.clone(), id.clone(), store.clone());
-            store.update(cx, |store, cx| {
-                store.set_setting(&id, &key, SettingValueView::Text(value.to_string()), cx);
-            });
-        },
-    )
-}
-
 fn read_text(store: &Entity<ExtensionsStore>, id: &ExtensionId, key: &str, cx: &App) -> String {
     store
         .read(cx)
@@ -349,64 +315,80 @@ fn read_text(store: &Entity<ExtensionsStore>, id: &ExtensionId, key: &str, cx: &
         })
 }
 
-/// A numeric setting that retains rejected text so the user can correct it.
-fn number_item(
+/// Text and number fields keep their draft until Enter or blur.
+fn entry_item(
     store: &Entity<ExtensionsStore>,
     id: &ExtensionId,
     field: &SettingFieldView,
-    (min, max, integer): (&Option<f64>, &Option<f64>, bool),
 ) -> SettingItem {
-    let requirement = if integer {
-        "Enter a whole number"
-    } else {
-        "Enter a number"
-    };
-    let requirement = match (min, max) {
-        (Some(min), Some(max)) => format!("{requirement} from {min} to {max}."),
-        (Some(min), None) => format!("{requirement} of at least {min}."),
-        (None, Some(max)) => format!("{requirement} of at most {max}."),
-        (None, None) => format!("{requirement}."),
+    let (kind, error) = match field.kind {
+        SettingKindView::Number {
+            min, max, integer, ..
+        } => {
+            let requirement = if integer {
+                "Enter a whole number"
+            } else {
+                "Enter a number"
+            };
+            let message = match (min, max) {
+                (Some(min), Some(max)) => format!("{requirement} from {min} to {max}."),
+                (Some(min), None) => format!("{requirement} of at least {min}."),
+                (None, Some(max)) => format!("{requirement} of at most {max}."),
+                (None, None) => format!("{requirement}."),
+            };
+            ("number", Some(message))
+        }
+        _ => ("text", None),
     };
     let store = store.clone();
     let id = id.clone();
     let field = field.clone();
     SettingItem::render(move |_, window, cx| {
-        let key = SharedString::from(format!("extension-number-{}", field.key));
+        let key = SharedString::from(format!("extension-{kind}-{}", field.key));
         let state = window.use_keyed_state(
-            SharedString::from(format!("number-{}-{}", id.as_str(), field.key)),
+            SharedString::from(format!("{}-{key}", id.as_str())),
             cx,
             |window, cx| {
                 let value = match field.effective_value() {
                     SettingValueView::Number(number) => number.to_string(),
+                    SettingValueView::Text(text) => text,
                     _ => String::new(),
                 };
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
                 let (store, id, field) = (store.clone(), id.clone(), field.clone());
-                let subscription =
-                    cx.subscribe(&input, move |state: &mut NumberState, input, event, cx| {
-                        match event {
-                            InputEvent::Change => {
-                                let value = input
-                                    .read(cx)
-                                    .value()
+                let subscription = cx.subscribe(
+                    &input,
+                    move |state: &mut EntryState, input, event, cx| match event {
+                        InputEvent::Change => {
+                            let text = input.read(cx).value();
+                            state.pending = match field.kind {
+                                SettingKindView::Number { .. }
+                                    if text.trim().is_empty() && !field.required =>
+                                {
+                                    Some(SettingValueView::Unset)
+                                }
+                                SettingKindView::Number { .. } => text
+                                    .trim()
                                     .parse()
                                     .ok()
-                                    .map(SettingValueView::Number);
-                                state.pending = value.filter(|value| field.accepts(value));
-                                state.rejected = state.pending.is_none();
-                                cx.notify();
-                            }
-                            InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                                if let Some(value) = state.pending.take() {
-                                    store.update(cx, |store, cx| {
-                                        store.set_setting(&id, &field.key, value, cx);
-                                    });
-                                }
-                            }
-                            InputEvent::Focus => {}
+                                    .map(SettingValueView::Number)
+                                    .filter(|value| field.accepts(value)),
+                                _ => Some(SettingValueView::Text(text.to_string())),
+                            };
+                            state.rejected = state.pending.is_none();
+                            cx.notify();
                         }
-                    });
-                NumberState {
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            if let Some(value) = state.pending.take() {
+                                store.update(cx, |store, cx| {
+                                    store.set_setting(&id, &field.key, value, cx);
+                                });
+                            }
+                        }
+                        InputEvent::Focus => {}
+                    },
+                );
+                EntryState {
                     input,
                     pending: None,
                     rejected: false,
@@ -426,8 +408,8 @@ fn number_item(
                     .test_support()
                     .child(Input::new(&state.input).aria_label(field.label.clone())),
             )
-            .children(state.rejected.then(|| {
-                Label::new(requirement.clone())
+            .children(error.as_ref().filter(|_| state.rejected).map(|error| {
+                Label::new(error.clone())
                     .text_xs()
                     .text_color(cx.theme().colors.danger)
             }))
@@ -435,7 +417,7 @@ fn number_item(
     })
 }
 
-struct NumberState {
+struct EntryState {
     input: Entity<InputState>,
     pending: Option<SettingValueView>,
     rejected: bool,
@@ -733,11 +715,55 @@ fn open_add_host_dialog(
     });
 }
 
+fn traceback_panel(
+    id: &ExtensionId,
+    traceback: &str,
+    colors: &gpui_kit::component::ThemeColor,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let expanded = window.use_keyed_state(
+        SharedString::from(format!("extension-traceback-{}", id.as_str())),
+        cx,
+        |_, _| false,
+    );
+    let open = *expanded.read(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            Button::new("extension-sheet-toggle-traceback")
+                .label(if open {
+                    "Hide traceback"
+                } else {
+                    "Show traceback"
+                })
+                .on_click(move |_, _, cx| {
+                    expanded.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                }),
+        )
+        .children(open.then(|| {
+            div()
+                .p_2()
+                .rounded_md()
+                .bg(colors.background)
+                .font_family("monospace")
+                .text_xs()
+                .child(Label::new(traceback.to_owned()))
+        }))
+}
+
 /// The **Health** section: kind, message, time, expandable traceback, Clear error.
 fn health_section(
     store: &Entity<ExtensionsStore>,
     summary: &ExtensionSummary,
     colors: &gpui_kit::component::ThemeColor,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let id = summary.id.clone();
     let mut section = div()
@@ -772,15 +798,7 @@ fn health_section(
                         .text_color(colors.muted_foreground),
                 );
             if let Some(traceback) = summary.traceback.as_deref().filter(|t| !t.is_empty()) {
-                section = section.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(colors.background)
-                        .font_family("monospace")
-                        .text_xs()
-                        .child(Label::new(traceback.to_owned())),
-                );
+                section = section.child(traceback_panel(&id, traceback, colors, window, cx));
             }
             let (store_clear, id_clear) = (store.clone(), id.clone());
             section = section.child(
