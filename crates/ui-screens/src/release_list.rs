@@ -7,12 +7,13 @@
 //! pick. All logic lives in `ui_state::release_list`; this view only renders.
 
 use gpui_kit::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window,
     component::{
         ActiveTheme, Disableable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        label::Label,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     div,
@@ -27,11 +28,16 @@ use ui_state::release_list::{
 
 use crate::entry_torrent::availability_pill;
 
+/// Callback invoked when an extension-lane notice is opened (#314).
+pub(crate) type OnOpenExtension =
+    std::rc::Rc<dyn Fn(domain::ExtensionId, &mut Window, &mut App) + 'static>;
+
 /// The release-list sheet body.
 pub(crate) struct ReleaseListScreen {
     store: Entity<ReleaseListStore>,
     input: Entity<InputState>,
     _input_events: Subscription,
+    on_open_extension: Option<OnOpenExtension>,
 }
 
 impl std::fmt::Debug for ReleaseListScreen {
@@ -72,11 +78,20 @@ impl ReleaseListScreen {
             store,
             input,
             _input_events: input_events,
+            on_open_extension: None,
         }
     }
 }
 
+impl ReleaseListScreen {
+    /// Sets the callback invoked when an extension-lane notice is opened (#314).
+    pub(crate) fn set_on_open_extension(&mut self, callback: OnOpenExtension) {
+        self.on_open_extension = Some(callback);
+    }
+}
+
 impl Render for ReleaseListScreen {
+    #[expect(clippy::too_many_lines, reason = "one screen render")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let muted = cx.theme().colors.muted_foreground;
@@ -164,6 +179,7 @@ impl Render for ReleaseListScreen {
 
         div()
             .id("release-list")
+            .test_support()
             .flex()
             .flex_col()
             .gap_3()
@@ -174,10 +190,33 @@ impl Render for ReleaseListScreen {
             .children(searching.then(|| div().text_sm().text_color(muted).child("Searching…")))
             .children(error.map(|error| div().text_sm().text_color(amber).child(error)))
             .children(notices.into_iter().map(|notice| {
-                div()
-                    .text_sm()
-                    .text_color(amber)
-                    .child(format!("{}: {}", notice.indexer, notice.reason))
+                let body = format!("{}: {}", notice.indexer, notice.reason);
+                match notice.extension {
+                    Some(extension) => {
+                        let on_open = self.on_open_extension.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "release-lane-{}",
+                                extension.as_str()
+                            )))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(amber)
+                            .on_click(move |_, window, cx| {
+                                if let Some(on_open) = &on_open {
+                                    on_open(extension.clone(), window, cx);
+                                }
+                            })
+                            .test_support()
+                            .child(Label::new(body))
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_sm()
+                        .text_color(amber)
+                        .child(Label::new(body))
+                        .into_any_element(),
+                }
             }))
             .child(table(&store, &rows, sort, muted, amber))
     }

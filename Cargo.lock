@@ -10009,6 +10009,7 @@ dependencies = [
  "db",
  "domain",
  "engine",
+ "extensions",
  "flume",
  "futures",
  "gpui-kit",

@@ -6,6 +6,8 @@
 //! Marketplace, Repositories and Playground are placeholders until their
 //! tickets land.
 
+pub(crate) mod detail;
+
 use std::{
     collections::HashSet,
     time::{Duration, SystemTime},
@@ -79,6 +81,8 @@ pub(crate) fn render(
         }
     };
 
+    let danger = colors.danger;
+    let error = store.read(cx).error().map(str::to_owned);
     let tabs = tab_bar(tab, store, shell, cx);
 
     div()
@@ -108,7 +112,24 @@ pub(crate) fn render(
                 ),
         )
         .child(tabs)
+        .children(error.map(|message| error_banner(message, danger)))
         .child(body)
+        .test_support()
+}
+
+/// Surfaces a failed refresh or command from the store (#341 follow-up).
+fn error_banner(message: String, danger: Hsla) -> impl IntoElement {
+    div()
+        .id("extensions-error")
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(danger)
+        .child(
+            Label::new(SharedString::from(message))
+                .text_color(danger)
+                .text_sm(),
+        )
         .test_support()
 }
 
@@ -384,6 +405,7 @@ fn render_meta(
 }
 
 /// One extension row.
+#[expect(clippy::too_many_lines, reason = "one row render")]
 fn render_row(
     store: &Entity<ExtensionsStore>,
     summary: &ExtensionSummary,
@@ -413,6 +435,23 @@ fn render_row(
 
     let mut row = div()
         .id(SharedString::from(format!("extension-row-{}", id.as_str())))
+        .cursor_pointer()
+        .on_click({
+            let shell = shell.clone();
+            let id = id.clone();
+            move |_, _, cx| {
+                let id = id.clone();
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.navigate(
+                        Route::Extensions {
+                            tab: None,
+                            extension: Some(id),
+                        },
+                        cx,
+                    );
+                });
+            }
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -441,6 +480,7 @@ fn render_row(
             )))
             .label("Re-enable")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let id = id.clone();
                 store.update(cx, |store, cx| store.reenable(&id, cx));
             }),
@@ -455,6 +495,7 @@ fn render_row(
             )))
             .label("Configure…")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let _ = shell.update(cx, |shell, cx| {
                     shell.navigate(
                         Route::Extensions {
@@ -476,6 +517,7 @@ fn render_row(
             Switch::new(SharedString::from(format!("{TOGGLE_ID}-{}", id.as_str())))
                 .checked(checked)
                 .on_change(move |requested, _, cx| {
+                    cx.stop_propagation();
                     let id = id.clone();
                     let requested = *requested;
                     let auto_disabled = matches!(health, ExtensionHealth::AutoDisabled(_));
@@ -489,7 +531,13 @@ fn render_row(
     }
 
     // `⋯` menu: Settings… · Open in Playground · Remove….
-    row.child(more_menu(store, summary, shell)).test_support()
+    row.child(
+        div()
+            .id("extension-row-menu")
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(more_menu(store, summary, shell)),
+    )
+    .test_support()
 }
 
 /// The `⋯` dropdown.
@@ -621,6 +669,7 @@ fn render_error_details(
     .label(if expanded { "Hide details" } else { "Details" })
     .ghost()
     .on_click(move |_, _, cx| {
+        cx.stop_propagation();
         let _ = details_shell.update(cx, |shell, cx| shell.toggle_extension_details(&id, cx));
     });
     Some(div().child(toggle).when(expanded, |details| {
@@ -693,6 +742,7 @@ fn render_inline_error(
                 Button::new(clear_label)
                     .label("Clear error")
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         store_clear.update(cx, |store, cx| store.clear_error(&id_clear, cx));
                     }),
             )
@@ -700,6 +750,7 @@ fn render_inline_error(
                 Button::new(pg_label)
                     .label("Open in Playground")
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         let _ = shell_pg.update(cx, |shell, cx| {
                             shell.navigate(
                                 Route::Extensions {
@@ -716,6 +767,7 @@ fn render_inline_error(
                     .label("Copy")
                     .ghost()
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                     }),
             )
@@ -864,7 +916,10 @@ pub(crate) fn subscribe_toasts(
             }
             _ => return,
         };
-        if let Some(window) = cx.active_window() {
+        // The toast must not be lost when no window is focused; fall back
+        // to the first open window (#341 follow-up).
+        let window = cx.active_window().or_else(|| cx.windows().first().copied());
+        if let Some(window) = window {
             let _ = window.update(cx, |_, window, cx| {
                 window.push_notification(note, cx);
             });

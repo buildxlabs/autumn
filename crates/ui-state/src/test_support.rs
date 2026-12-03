@@ -882,6 +882,9 @@ impl EngineServices for EntryLibraryServices {
     }
 }
 
+/// Recorded `save_extension_settings` calls.
+type SavedSettings = Vec<(ExtensionId, Vec<(String, extensions::SettingChange)>)>;
+
 /// An engine fake that serves a canned installed-extension list and update
 /// offers (#312); the other calls stay pending. Clones share the canned
 /// state, so a test can change it after the store is built.
@@ -892,6 +895,16 @@ pub struct ExtensionServices {
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    installed_fails: Arc<std::sync::atomic::AtomicBool>,
+    release_lane_failure: Option<ExtensionId>,
+    /// Settings forms served by `extension_settings`.
+    settings: Arc<Mutex<std::collections::HashMap<ExtensionId, crate::ExtensionSettingsView>>>,
+    /// Recorded `(id, changes)` `save_extension_settings` calls.
+    saved: Arc<Mutex<SavedSettings>>,
+    settings_write_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    settings_writes_started: Arc<AtomicUsize>,
+    /// Recorded `(id, host, added)` LAN host calls.
+    lan: Arc<Mutex<Vec<(ExtensionId, String, bool)>>>,
 }
 
 /// An extension lifecycle command a test can assert was called.
@@ -911,6 +924,91 @@ pub enum ExtensionCommand {
 }
 
 impl ExtensionServices {
+    /// Makes a release-list search report a failed extension lane.
+    #[must_use]
+    pub fn with_release_lane_failure(mut self, id: ExtensionId) -> Self {
+        self.release_lane_failure = Some(id);
+        self
+    }
+
+    /// Makes `installed_extensions` return an error when `fails`.
+    #[expect(clippy::fn_params_excessive_bools, reason = "a single failure toggle")]
+    pub fn set_installed_fails(&self, fails: bool) {
+        self.installed_fails
+            .store(fails, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many settings writes completed.
+    #[must_use]
+    pub fn saved_count(&self) -> usize {
+        self.saved.lock().map_or(0, |saved| saved.len())
+    }
+
+    /// Holds the next settings write open until the test releases it.
+    #[must_use]
+    pub fn hold_settings_write(&self) -> flume::Sender<()> {
+        let (send, receive) = flume::bounded(1);
+        if let Ok(mut gate) = self.settings_write_gate.lock() {
+            *gate = Some(receive);
+        }
+        send
+    }
+
+    /// How many settings writes have been submitted to the engine.
+    #[must_use]
+    pub fn settings_writes_started(&self) -> usize {
+        self.settings_writes_started.load(Ordering::SeqCst)
+    }
+
+    /// The keys written by completed saves, in completion order.
+    #[must_use]
+    pub fn saved_setting_keys(&self) -> Vec<String> {
+        self.saved.lock().map_or_else(
+            |_| Vec::new(),
+            |saved| {
+                saved
+                    .iter()
+                    .flat_map(|(_, changes)| changes.iter().map(|(key, _)| key.clone()))
+                    .collect()
+            },
+        )
+    }
+
+    /// The last completed text write for a non-secret field.
+    #[must_use]
+    pub fn saved_text_setting(&self, key: &str) -> Option<String> {
+        let saved = self.saved.lock().ok()?;
+        saved.iter().rev().find_map(|(_, changes)| {
+            changes.iter().find_map(|(name, change)| match change {
+                extensions::SettingChange::Set(extensions::SettingValue::Text(text))
+                    if name == key =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the last completed write cleared the named field.
+    #[must_use]
+    pub fn saved_setting_was_cleared(&self, key: &str) -> bool {
+        self.saved.lock().is_ok_and(|saved| {
+            saved.last().is_some_and(|(_, changes)| {
+                changes.iter().any(|(name, change)| {
+                    name == key && matches!(change, extensions::SettingChange::Clear)
+                })
+            })
+        })
+    }
+
+    /// Serves `view` from `extension_settings` for `id`.
+    pub fn set_settings(&self, id: ExtensionId, view: crate::ExtensionSettingsView) {
+        if let Ok(mut settings) = self.settings.lock() {
+            settings.insert(id, view);
+        }
+    }
+
     /// Serves `installed` with no update offers.
     #[must_use]
     pub fn new(installed: Vec<crate::ExtensionSummary>) -> Self {
@@ -969,6 +1067,32 @@ impl ExtensionServices {
 }
 
 impl EngineServices for ExtensionServices {
+    fn search_releases(
+        &self,
+        _keyword: String,
+        _refresh: bool,
+    ) -> BoxFuture<Result<search::SearchOutcome, search::Error>> {
+        let failures = self
+            .release_lane_failure
+            .clone()
+            .map(|id| search::LaneFailure {
+                indexer: search::Indexer::Extension {
+                    id: id.clone(),
+                    name: Arc::from("Test provider"),
+                },
+                error: search::Error::Provider {
+                    id,
+                    message: "provider did not reply".to_owned(),
+                },
+            });
+        Box::pin(async move {
+            Ok(search::SearchOutcome {
+                torrents: Vec::new(),
+                failures: failures.into_iter().collect(),
+            })
+        })
+    }
+
     fn detail(&self, _anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
         Box::pin(std::future::pending())
     }
@@ -1022,9 +1146,15 @@ impl EngineServices for ExtensionServices {
             .lock()
             .ok()
             .and_then(|mut gate| gate.take());
+        let fails = self
+            .installed_fails
+            .load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             if let Some(gate) = gate {
                 let _ = gate.recv_async().await;
+            }
+            if fails {
+                return Err(EngineError::ActivePlatform("installed failed".to_owned()));
             }
             Ok(installed
                 .into_iter()
@@ -1038,6 +1168,10 @@ impl EngineServices for ExtensionServices {
                     summary.removed_origin = row.removed_origin;
                     summary.origin_url = row.origin_url;
                     summary.missing_settings = row.missing_settings;
+                    summary.author = row.author;
+                    summary.license = row.license;
+                    summary.extension_type = row.extension_type;
+                    summary.declared_hosts = row.declared_hosts;
                     summary
                 })
                 .collect())
@@ -1107,5 +1241,90 @@ impl EngineServices for ExtensionServices {
             installed.retain(|row| row.id != id);
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn extension_settings(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<extensions::SettingsView>, EngineError>> {
+        let settings = self
+            .settings
+            .lock()
+            .ok()
+            .and_then(|settings| settings.get(&id).cloned());
+        Box::pin(async move { Ok(settings.map(crate::extensions_store::to_engine_settings)) })
+    }
+
+    fn save_extension_settings(
+        &self,
+        id: ExtensionId,
+        changes: Vec<(String, extensions::SettingChange)>,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let gate = self
+            .settings_write_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        self.settings_writes_started.fetch_add(1, Ordering::SeqCst);
+        let saved = Arc::clone(&self.saved);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            if let Ok(mut saved) = saved.lock() {
+                saved.push((id, changes));
+            }
+            Ok(())
+        })
+    }
+
+    fn add_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            if let Ok(mut lan) = services.lan.lock() {
+                lan.push((id, host, true));
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_extension_lan_host(
+        &self,
+        id: ExtensionId,
+        host: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            if let Ok(mut lan) = services.lan.lock() {
+                lan.push((id, host, false));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A release-list fixture for episode 1 of a catalog entry.
+#[must_use]
+pub fn release_list_context() -> crate::release_list::ReleaseListContext {
+    crate::release_list::ReleaseListContext {
+        media: MediaId::new(1),
+        anilist_id: 1,
+        episode: 1,
+        episode_title: None,
+        season: 1,
+        absolute_episode: None,
+        search: search::SearchRequest::new(vec!["Frieren".to_owned()], 1, 1),
+        target: search::EpisodeTarget::new(1, 1),
+        availability: search::Availability::default(),
+        media_title: "Frieren".to_owned(),
+        poster: None,
+        profile: settings::AutoSelectProfile::default(),
+        profiles: Vec::new(),
+        prefill_query: "Frieren".to_owned(),
+        failure_reason: None,
     }
 }

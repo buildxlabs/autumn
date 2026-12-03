@@ -108,6 +108,24 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    /// Builds a form view; primarily for tests and UI construction.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "a single needs-configuration flag"
+    )]
+    pub fn new(
+        fields: Vec<(SettingField, SettingState)>,
+        lan_hosts: Vec<String>,
+        needs_configuration: bool,
+    ) -> Self {
+        Self {
+            fields,
+            lan_hosts,
+            needs_configuration,
+        }
+    }
+
     /// The display labels of required fields that have neither a value nor a default.
     pub fn missing_required_labels(&self) -> impl Iterator<Item = &str> {
         self.fields

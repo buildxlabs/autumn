@@ -66,6 +66,9 @@ pub struct LaneNotice {
     pub indexer: String,
     /// Short reason the lane reported.
     pub reason: String,
+    /// The extension id when the failed lane is a torrent-provider extension,
+    /// so the notice can deep-link to that extension's sheet (#264, #314).
+    pub extension: Option<domain::ExtensionId>,
 }
 
 /// One notice per failed lane, in lane order, for the release list.
@@ -76,6 +79,10 @@ pub fn lane_notices(failures: &[LaneFailure]) -> Vec<LaneNotice> {
         .map(|failure| LaneNotice {
             indexer: failure.indexer.label().to_owned(),
             reason: failure.error.to_string(),
+            extension: match &failure.indexer {
+                search::Indexer::Extension { id, .. } => Some(id.clone()),
+                _ => None,
+            },
         })
         .collect()
 }
@@ -1267,6 +1274,33 @@ mod tests {
                 .get(1)
                 .is_some_and(|notice| notice.reason.contains("timed out")),
             "the transport reason is kept"
+        );
+    }
+}
+
+#[cfg(test)]
+mod extension_notice_tests {
+    use super::*;
+    use search::{Indexer, LaneFailure};
+
+    #[test]
+    fn an_extension_lane_notice_carries_the_extension_id() {
+        let id = domain::ExtensionId::new("nyaa-ext");
+        let failures = vec![LaneFailure {
+            indexer: Indexer::Extension {
+                id: id.clone(),
+                name: std::sync::Arc::from("Nyaa ext"),
+            },
+            error: search::Error::Provider {
+                id: id.clone(),
+                message: "boom".to_owned(),
+            },
+        }];
+        let notices = lane_notices(&failures);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices.first().and_then(|n| n.extension.as_ref()),
+            Some(&id)
         );
     }
 }

@@ -1136,17 +1136,68 @@ impl AppShell {
         else {
             return;
         };
+        self.open_release_list_for_context(context, window, cx);
+    }
+
+    fn open_release_list_for_context(
+        &self,
+        context: ui_state::release_list::ReleaseListContext,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
         let store = self.release_list.clone();
         store.update(cx, |store, cx| store.open(context, cx));
         let screen_store = store.clone();
         let screen =
             cx.new(|cx| crate::release_list::ReleaseListScreen::new(screen_store, window, cx));
+        let shell_handle = self.shell_handle.clone();
+        screen.update(cx, |screen, _| {
+            screen.set_on_open_extension(std::rc::Rc::new(move |id, window, cx| {
+                window.close_sheet(cx);
+                let _ = shell_handle.update(cx, |shell, cx| {
+                    shell.navigate(
+                        ui_state::Route::Extensions {
+                            tab: None,
+                            extension: Some(id),
+                        },
+                        cx,
+                    );
+                });
+            }));
+        });
         window.open_sheet(cx, move |sheet, _, _| {
             sheet
                 .title("Release list")
                 .w(px(760.))
                 .child(screen.clone())
         });
+    }
+
+    /// The per-extension detail sheet, when the route names an installed one.
+    fn extension_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let Route::Extensions { tab, extension } = self.route() else {
+            return None;
+        };
+        // On Playground the id selects a scratch copy, not the detail sheet (#318).
+        if matches!(tab, Some(ui_state::ExtensionsTab::Playground)) {
+            return None;
+        }
+        let id = extension?;
+        self.extensions.read(cx).extension(&id)?;
+        Some(
+            crate::extensions::detail::render_sheet(
+                &self.extensions,
+                &id,
+                &self.shell_handle,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 
     /// Opens `route`, saving the current route's scroll offset.
@@ -1358,9 +1409,37 @@ impl AppShell {
     }
 
     fn go_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<'_, Self>) {
+        self.back(cx);
+    }
+
+    /// Restores the previous route for Back and sheet dismissal.
+    pub(crate) fn back(&mut self, cx: &mut Context<'_, Self>) {
         let offset = self.leaving_scroll(cx);
         let restore = self.router.back(offset);
         self.show(restore, cx);
+    }
+
+    fn dismiss_extension_sheet(
+        &mut self,
+        _: &gpui_kit::base::actions::Cancel,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Route::Extensions {
+            tab,
+            extension: Some(id),
+        } = self.route()
+            && tab != Some(ui_state::ExtensionsTab::Playground)
+            && self.extensions.read(cx).extension(&id).is_some()
+            && !gpui_kit::base::GlobalState::is_in_deferred_context(cx)
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx)
+        {
+            // The route renders this sheet directly. Its close button dispatches
+            // Cancel even when the current focus is still on the shell.
+            self.back(cx);
+            cx.stop_propagation();
+        }
     }
 
     fn go_forward(&mut self, _: &GoForward, _: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1400,8 +1479,12 @@ impl AppShell {
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
             }
-            Route::Extensions { .. } => {
+            Route::Extensions { extension, .. } => {
                 self.extensions.update(cx, ExtensionsStore::refresh);
+                if let Some(id) = extension {
+                    self.extensions
+                        .update(cx, |store, cx| store.load_settings(&id, cx));
+                }
             }
             _ => {}
         }
@@ -2158,6 +2241,7 @@ impl Render for AppShell {
                 }),
             )
             .capture_action(cx.listener(Self::intercept_magnet_paste))
+            .capture_action(cx.listener(Self::dismiss_extension_sheet))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::open_command_palette))
@@ -2182,6 +2266,7 @@ impl Render for AppShell {
             .children(prompt.map(|prompt| account_banner(cx, prompt)))
             .children(transfer.map(|preview| transfer_banner(cx, preview.direction)))
             .child(body)
+            .children(self.extension_sheet(window, cx))
             .children(self.render_match_review(cx))
             .children(self.render_playback_hud(window, cx));
         #[cfg(debug_assertions)]
@@ -4865,12 +4950,14 @@ mod tests {
         let id = ExtensionId::new("nyaa");
 
         shell.click(cx, "extension-toggle-nyaa");
+        assert!(!shell.shows(cx, "extension-sheet"));
         settle_extensions(cx, &store, |store| {
             store.extension(&id).is_some_and(|row| row.enabled)
         });
         assert_eq!(services.calls(), [(ExtensionCommand::Enable, id.clone())]);
 
         shell.click(cx, "extension-more-nyaa");
+        assert!(!shell.shows(cx, "extension-sheet"));
         shell.pick(cx, 2);
         shell.act(cx, |window, cx| assert!(window.has_active_dialog(cx)));
         assert_eq!(
@@ -4979,6 +5066,419 @@ mod tests {
                 tab: None,
                 extension: Some(id)
             }
+        );
+    }
+
+    // ---- #314 extension detail sheet ----
+
+    fn sheet_settings_view() -> ui_state::ExtensionSettingsView {
+        ui_state::ExtensionSettingsView::new(
+            vec![
+                ui_state::SettingFieldView::new(
+                    "token",
+                    "API token",
+                    ui_state::SettingKindView::Secret,
+                    ui_state::SettingValueView::Unset,
+                ),
+                ui_state::SettingFieldView::new(
+                    "limit",
+                    "Limit",
+                    ui_state::SettingKindView::Number {
+                        min: Some(0.0),
+                        max: Some(10.0),
+                        integer: true,
+                        default: None,
+                    },
+                    ui_state::SettingValueView::Number(1.0),
+                ),
+            ],
+            vec![],
+            false,
+        )
+    }
+
+    fn open_sheet(
+        cx: &mut TestAppContext,
+        services: &ui_state::test_support::ExtensionServices,
+        id: domain::ExtensionId,
+    ) -> (
+        Shell,
+        Entity<ui_state::ExtensionsStore>,
+        tokio::runtime::Runtime,
+    ) {
+        let (shell, store, runtime) = open_installed(cx, services);
+        shell.view.update(cx, |shell, cx| {
+            shell.navigate(
+                Route::Extensions {
+                    tab: None,
+                    extension: Some(id.clone()),
+                },
+                cx,
+            );
+        });
+        settle_extensions(cx, &store, |store| store.settings(&id).is_some());
+        drop(id);
+        shell.act(cx, |_, _| {});
+        (shell, store, runtime)
+    }
+
+    fn rendered_text(shell: &Shell, cx: &mut TestAppContext) -> String {
+        let mut text = String::new();
+        shell.act(cx, |window, _| {
+            text = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(gpui_kit::base::test_support::TextSnapshot::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        });
+        text
+    }
+
+    fn wait_for_setting_saves(cx: &mut TestAppContext, ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settings writes did not settle"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_second_settings_edit_preserves_the_in_flight_write(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let mut view = sheet_settings_view();
+        view.fields.retain(|field| field.key == "limit");
+        view.fields.push(ui_state::SettingFieldView::new(
+            "include_batches",
+            "Include batches",
+            ui_state::SettingKindView::Toggle { default: None },
+            ui_state::SettingValueView::Bool(false),
+        ));
+        services.set_settings(id.clone(), view);
+        let first = services.hold_settings_write();
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+        shell.act(cx, |window, _| window.activate_window());
+
+        shell.click(cx, "extension-number-limit");
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+        });
+        shell.input(cx, "5");
+        shell.press(cx, "enter");
+        wait_for_setting_saves(cx, || services.settings_writes_started() == 1);
+        assert_eq!(services.saved_count(), 0);
+        shell.click(cx, "check");
+        cx.run_until_parked();
+        assert_eq!(
+            services.settings_writes_started(),
+            1,
+            "the second write waits for the first"
+        );
+        first.send(()).unwrap();
+        wait_for_setting_saves(cx, || services.saved_count() == 2);
+        assert_eq!(services.saved_setting_keys(), ["limit", "include_batches"]);
+    }
+
+    #[gpui_kit::test]
+    fn text_settings_commit_once_on_enter_or_blur(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let mut view = sheet_settings_view();
+        view.fields.retain(|field| field.key == "limit");
+        view.fields.push(ui_state::SettingFieldView::new(
+            "query_prefix",
+            "Query prefix",
+            ui_state::SettingKindView::Text { default: None },
+            ui_state::SettingValueView::Unset,
+        ));
+        services.set_settings(id.clone(), view);
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+        shell.act(cx, |window, _| window.activate_window());
+
+        shell.click(cx, "extension-text-query_prefix");
+        shell.input(cx, "Batch release");
+        assert_eq!(
+            services.settings_writes_started(),
+            0,
+            "typing leaves the draft local"
+        );
+        shell.press(cx, "enter");
+        wait_for_setting_saves(cx, || services.saved_count() == 1);
+        assert_eq!(
+            services.saved_text_setting("query_prefix").as_deref(),
+            Some("Batch release")
+        );
+
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+        });
+        shell.input(cx, "Video release");
+        assert_eq!(services.settings_writes_started(), 1);
+        shell.click(cx, "extension-number-limit");
+        wait_for_setting_saves(cx, || services.saved_count() == 2);
+        assert_eq!(
+            services.saved_text_setting("query_prefix").as_deref(),
+            Some("Video release")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_field_never_renders_its_value(cx: &mut TestAppContext) {
+        const SECRET: &str = "distinctive-token-4826";
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        shell.act(cx, |window, _| window.activate_window());
+
+        shell.click(cx, "extension-secret-token");
+        shell.input(cx, SECRET);
+        assert_eq!(
+            services.saved_count(),
+            0,
+            "typing does not write to the keychain"
+        );
+        let text = rendered_text(&shell, cx);
+        assert!(text.contains("Stored in the system keychain"));
+        assert!(!text.contains(SECRET));
+
+        shell.press(cx, "enter");
+        wait_for_setting_saves(cx, || services.saved_count() == 1);
+        shell.click(cx, "extension-number-limit");
+        cx.run_until_parked();
+        assert_eq!(
+            services.saved_count(),
+            1,
+            "blur does not repeat the Enter save"
+        );
+
+        shell.click(cx, "extension-secret-token");
+        shell.input(cx, SECRET);
+        assert_eq!(services.saved_count(), 1);
+        assert!(!rendered_text(&shell, cx).contains(SECRET));
+        shell.click(cx, "extension-number-limit");
+        wait_for_setting_saves(cx, || services.saved_count() == 2);
+        assert!(!rendered_text(&shell, cx).contains(SECRET));
+    }
+
+    #[gpui_kit::test]
+    fn a_valid_edit_saves_and_an_invalid_one_does_not(cx: &mut TestAppContext) {
+        use gpui_kit::component::input::SelectAll;
+
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        shell.click(cx, "extension-number-limit");
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+        });
+        shell.input(cx, "5");
+        shell.press(cx, "enter");
+        wait_for_setting_saves(cx, || services.saved_count() == 1);
+        assert!(!rendered_text(&shell, cx).contains("Enter a whole number from 0 to 10."));
+
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+        });
+        shell.input(cx, "999");
+        shell.press(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(
+            services.settings_writes_started(),
+            1,
+            "an invalid edit does not save"
+        );
+        assert!(rendered_text(&shell, cx).contains("Enter a whole number from 0 to 10."));
+
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+        });
+        shell.press(cx, "backspace");
+        shell.press(cx, "enter");
+        wait_for_setting_saves(cx, || services.saved_count() == 2);
+        assert!(services.saved_setting_was_cleared("limit"));
+        assert!(!rendered_text(&shell, cx).contains("Enter a whole number from 0 to 10."));
+    }
+
+    #[gpui_kit::test]
+    fn missing_settings_end_loading_without_leaking_to_another_sheet(cx: &mut TestAppContext) {
+        let configured = domain::ExtensionId::new("configured");
+        let missing = domain::ExtensionId::new("missing");
+        let services = ui_state::test_support::ExtensionServices::new(vec![
+            extension_row("missing"),
+            extension_row("configured"),
+        ]);
+        services.set_settings(configured.clone(), sheet_settings_view());
+        let (shell, store, _runtime) = open_installed(cx, &services);
+
+        shell.click(cx, "extension-row-missing");
+        settle_extensions(cx, &store, |store| store.settings_error(&missing).is_some());
+        let frame = rendered_text(&shell, cx);
+        assert!(frame.contains("Settings are unavailable."));
+        assert!(!frame.contains("Loading settings"));
+
+        shell.act(cx, |window, cx| {
+            window.within("extension-sheet").click("close", cx);
+        });
+        shell.act(cx, |_, _| {});
+        assert!(!shell.shows(cx, "extension-sheet"));
+        shell.click(cx, "extension-row-configured");
+        settle_extensions(cx, &store, |store| store.settings(&configured).is_some());
+        let frame = rendered_text(&shell, cx);
+        assert!(frame.contains("API token"));
+        assert!(!frame.contains("Settings are unavailable."));
+    }
+
+    #[gpui_kit::test]
+    fn detail_traceback_can_expand_and_close_restores_history(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let mut extension = extension_row("nyaa");
+        extension.health = domain::ExtensionHealth::Failing(extension_failure());
+        extension.traceback = Some("search in nyaa.luau".to_owned());
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension]);
+        services.set_settings(
+            id.clone(),
+            ui_state::ExtensionSettingsView::new(vec![], vec![], false),
+        );
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        assert!(!rendered_text(&shell, cx).contains("search in nyaa.luau"));
+        shell.click(cx, "extension-sheet-toggle-traceback");
+        assert!(rendered_text(&shell, cx).contains("search in nyaa.luau"));
+        shell.click(cx, "extension-sheet-toggle-traceback");
+        assert!(!rendered_text(&shell, cx).contains("search in nyaa.luau"));
+
+        shell.act(cx, |window, cx| {
+            window.within("extension-sheet").click("close", cx);
+        });
+        shell.act(cx, |_, _| {});
+        assert!(!shell.shows(cx, "extension-sheet"));
+        shell.click(cx, "forward");
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "extension-sheet"),
+            "closing the sheet kept Forward available"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn add_host_shows_the_warning(cx: &mut TestAppContext) {
+        let id = domain::ExtensionId::new("nyaa");
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, _store, _runtime) = open_sheet(cx, &services, id);
+
+        assert!(
+            shell.shows(cx, "extension-sheet-network"),
+            "the network section renders"
+        );
+        shell.click(cx, "extension-lan-add");
+        assert!(
+            shell.shows(cx, "extension-lan-warning"),
+            "Add host… shows the #270 warning"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_release_lane_notice_opens_the_detail_sheet_and_back_closes_it(cx: &mut TestAppContext) {
+        use ui_state::test_support::{ExtensionServices, release_list_context};
+
+        let services = ExtensionServices::new(vec![extension_row("nyaa")])
+            .with_release_lane_failure(domain::ExtensionId::new("nyaa"));
+        let (shell, _store, _runtime) = open_installed(cx, &services);
+        let release_list = shell.view.update(cx, |shell, cx| {
+            let playback = shell.playback_store.clone();
+            shell.release_list = cx
+                .new(|_| ui_state::ReleaseListStore::new(std::sync::Arc::new(services), playback));
+            shell.release_list.clone()
+        });
+        shell.act(cx, |window, cx| {
+            shell.view.update(cx, |shell, cx| {
+                shell.open_release_list_for_context(release_list_context(), window, cx);
+            });
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while release_list.read_with(cx, |store, _| store.searching()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "release search did not finish"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert!(rendered_text(&shell, cx).contains("provider did not reply"));
+        assert!(shell.shows(cx, "release-list"));
+        shell.click(cx, "release-lane-nyaa");
+        assert!(shell.shows(cx, "extension-sheet"));
+        assert!(!shell.shows(cx, "release-list"));
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(ui_state::actions::GoBack), cx);
+        });
+        assert!(!shell.shows(cx, "extension-sheet"));
+        assert!(!shell.shows(cx, "release-list"));
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_refresh_is_surfaced_on_the_extensions_screen(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        services.set_installed_fails(true);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_some());
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "extensions-error"),
+            "a failed refresh is surfaced"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_row_opens_the_sheet(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _store, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-row-nyaa");
+        assert!(
+            shell.shows(cx, "extension-sheet"),
+            "row click opens the detail sheet"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_refresh_clears_after_a_successful_refresh(cx: &mut TestAppContext) {
+        let services = ui_state::test_support::ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, store, _runtime) = open_installed(cx, &services);
+        services.set_installed_fails(true);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_some());
+        shell.act(cx, |_, _| {});
+        assert!(shell.shows(cx, "extensions-error"));
+        services.set_installed_fails(false);
+        shell.view.update(cx, |shell, cx| {
+            shell
+                .extensions
+                .update(cx, ui_state::ExtensionsStore::refresh);
+        });
+        settle_extensions(cx, &store, |store| store.error().is_none());
+        shell.act(cx, |_, _| {});
+        assert!(
+            !shell.shows(cx, "extensions-error"),
+            "banner clears after success"
         );
     }
 }

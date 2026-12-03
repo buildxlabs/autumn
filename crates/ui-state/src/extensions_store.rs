@@ -5,7 +5,10 @@
 //! [`AppEvent`]s, so the rail badge and the screen read one copy. `render()`
 //! never calls the engine (ARCHITECTURE §4).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
 use engine::{EngineError, EngineServices};
@@ -47,6 +50,14 @@ pub struct ExtensionSummary {
     /// Labels of `required` settings with no value (never values); the
     /// `Needs configuration · …` message. Empty when fully configured.
     pub missing_settings: Vec<String>,
+    /// The manifest's `author`, for the detail sheet header.
+    pub author: String,
+    /// The manifest's `license`, when it names one.
+    pub license: Option<String>,
+    /// The manifest `type` spelling; Phase 4 is always `torrent-provider`.
+    pub extension_type: String,
+    /// Hosts the extension may contact, from `permissions.hosts`.
+    pub declared_hosts: Vec<String>,
 }
 
 impl ExtensionSummary {
@@ -71,6 +82,10 @@ impl ExtensionSummary {
             removed_origin: None,
             origin_url: String::new(),
             missing_settings: Vec::new(),
+            author: String::new(),
+            license: None,
+            extension_type: "torrent-provider".to_owned(),
+            declared_hosts: Vec::new(),
         }
     }
 
@@ -87,11 +102,40 @@ impl ExtensionSummary {
             removed_origin: row.removed_origin,
             origin_url: row.origin_url,
             missing_settings: row.missing_settings,
+            author: row.author,
+            license: row.license,
+            extension_type: row.extension_type,
+            declared_hosts: row.declared_hosts,
         }
     }
 }
 
 type HealthUpdates = HashMap<ExtensionId, (ExtensionHealth, Option<String>)>;
+
+enum SettingsWrite {
+    Setting(String, extensions::SettingChange),
+    AddHost(String),
+    RemoveHost(String),
+}
+
+impl SettingsWrite {
+    fn run(
+        self,
+        services: &dyn EngineServices,
+        id: ExtensionId,
+    ) -> BoxFuture<'static, Result<(), EngineError>> {
+        match self {
+            Self::Setting(key, change) => services.save_extension_settings(id, vec![(key, change)]),
+            Self::AddHost(host) => services.add_extension_lan_host(id, host),
+            Self::RemoveHost(host) => services.remove_extension_lan_host(id, host),
+        }
+    }
+}
+
+struct SettingsWrites {
+    pending: VecDeque<SettingsWrite>,
+    _task: Task<()>,
+}
 
 /// The installed extensions, their health and their pending update offers.
 pub struct ExtensionsStore {
@@ -108,6 +152,14 @@ pub struct ExtensionsStore {
     error: Option<String>,
     /// Health events received since the current refresh started.
     health_during_load: Option<HealthUpdates>,
+    /// The settings form per extension, once loaded (#307).
+    settings: HashMap<ExtensionId, ExtensionSettingsView>,
+    /// In-flight settings loads per extension.
+    settings_tasks: HashMap<ExtensionId, Task<()>>,
+    /// In-flight settings mutations per extension.
+    settings_commands: HashMap<ExtensionId, SettingsWrites>,
+    /// The last settings-save refusal, e.g. a keychain error (#265).
+    settings_errors: HashMap<ExtensionId, String>,
 }
 
 /// An added repository index, as shown on extension rows and the count.
@@ -170,6 +222,10 @@ impl ExtensionsStore {
             commands: HashMap::new(),
             error: None,
             health_during_load: None,
+            settings: HashMap::new(),
+            settings_tasks: HashMap::new(),
+            settings_commands: HashMap::new(),
+            settings_errors: HashMap::new(),
         }
     }
 
@@ -306,6 +362,7 @@ impl ExtensionsStore {
                             })
                             .collect();
                         store.offers = offers.into_iter().collect();
+                        store.error = None;
                     }
                     Err(message) => store.error = Some(message),
                 }
@@ -427,6 +484,467 @@ impl ExtensionsStore {
             _ => {}
         }
     }
+}
+
+/// An extension's settings form (#307): each declared field with its saved
+/// state, the LAN host exceptions, and whether configuration is incomplete.
+/// Secrets are never carried; a secret field only reports whether it is set.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ExtensionSettingsView {
+    /// The manifest's fields, in order, with current state.
+    pub fields: Vec<SettingFieldView>,
+    /// LAN host exceptions, sorted.
+    pub lan_hosts: Vec<String>,
+    /// Whether a `required` field has no value and no default.
+    pub needs_configuration: bool,
+}
+
+/// One settings field as the form renders it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SettingFieldView {
+    /// `a-z`, `0-9`, `_`; unique in the manifest.
+    pub key: String,
+    /// The label shown in the form.
+    pub label: String,
+    /// Help text under the field.
+    pub description: Option<String>,
+    /// Whether the extension can't run until it is set.
+    pub required: bool,
+    /// The field type and its rules.
+    pub kind: SettingKindView,
+    /// The effective current value, or [`SettingValueView::Unset`].
+    pub value: SettingValueView,
+    /// For a `secret`, whether a value is stored in the keychain. The
+    /// stored value is never shown.
+    pub secret_set: bool,
+}
+
+/// A setting's type (#265).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SettingKindView {
+    /// A free string with an optional default.
+    Text {
+        /// The value when unset.
+        default: Option<String>,
+    },
+    /// A number with optional bounds and an optional default.
+    Number {
+        /// Smallest allowed value.
+        min: Option<f64>,
+        /// Largest allowed value.
+        max: Option<f64>,
+        /// Whether the value must be a whole number.
+        integer: bool,
+        /// The value when unset.
+        default: Option<f64>,
+    },
+    /// A boolean with an optional default.
+    Toggle {
+        /// The value when unset.
+        default: Option<bool>,
+    },
+    /// One of a fixed list of strings.
+    Select {
+        /// `(value, label)` choices.
+        options: Vec<(String, String)>,
+        /// The value when unset; one of `options`.
+        default: Option<String>,
+    },
+    /// A string kept only in the OS keychain; has no default.
+    Secret,
+}
+
+/// A setting's current value.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SettingValueView {
+    /// No value; the default, if any, applies.
+    Unset,
+    /// A `toggle` value.
+    Bool(bool),
+    /// A `number` value.
+    Number(f64),
+    /// A `text`, `select`, or (typed, never read back) `secret` value.
+    Text(String),
+}
+
+impl SettingFieldView {
+    /// Builds a field view.
+    #[must_use]
+    pub fn new(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        kind: SettingKindView,
+        value: SettingValueView,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            description: None,
+            required: false,
+            kind,
+            value,
+            secret_set: false,
+        }
+    }
+
+    /// The value the field currently reads as: saved value, else default.
+    #[must_use]
+    pub fn effective_value(&self) -> SettingValueView {
+        if self.value != SettingValueView::Unset {
+            return self.value.clone();
+        }
+        match &self.kind {
+            SettingKindView::Text { default } | SettingKindView::Select { default, .. } => default
+                .clone()
+                .map_or(SettingValueView::Unset, SettingValueView::Text),
+            SettingKindView::Number { default, .. } => {
+                default.map_or(SettingValueView::Unset, SettingValueView::Number)
+            }
+            SettingKindView::Toggle { default } => {
+                default.map_or(SettingValueView::Unset, SettingValueView::Bool)
+            }
+            SettingKindView::Secret => SettingValueView::Unset,
+        }
+    }
+
+    /// Whether a `Set` of `value` would pass validation. Secrets accept any
+    /// non-empty string; a `Clear` is handled separately.
+    #[must_use]
+    pub fn accepts(&self, value: &SettingValueView) -> bool {
+        match (&self.kind, value) {
+            (SettingKindView::Secret, SettingValueView::Text(secret)) => !secret.is_empty(),
+            (SettingKindView::Text { .. }, SettingValueView::Text(_))
+            | (SettingKindView::Toggle { .. }, SettingValueView::Bool(_)) => true,
+            (
+                SettingKindView::Number {
+                    min, max, integer, ..
+                },
+                SettingValueView::Number(n),
+            ) => {
+                n.is_finite()
+                    && (!integer || n.fract() == 0.0)
+                    && min.is_none_or(|min| n >= &min)
+                    && max.is_none_or(|max| n <= &max)
+            }
+            (SettingKindView::Select { options, .. }, SettingValueView::Text(choice)) => {
+                options.iter().any(|(value, _)| value == choice)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ExtensionSettingsView {
+    /// Builds a form view (for tests and rendering).
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "a single needs-configuration flag"
+    )]
+    pub fn new(
+        fields: Vec<SettingFieldView>,
+        lan_hosts: Vec<String>,
+        needs_configuration: bool,
+    ) -> Self {
+        Self {
+            fields,
+            lan_hosts,
+            needs_configuration,
+        }
+    }
+
+    fn from_engine(view: extensions::SettingsView) -> Self {
+        let fields = view
+            .fields
+            .into_iter()
+            .map(|(field, state)| {
+                let secret = matches!(field.kind, extensions::SettingKind::Secret);
+                let (value, secret_set) = match state {
+                    extensions::SettingState::SecretSet => (SettingValueView::Unset, true),
+                    extensions::SettingState::Value(extensions::SettingValue::Bool(b)) => {
+                        (SettingValueView::Bool(b), false)
+                    }
+                    extensions::SettingState::Value(extensions::SettingValue::Number(n)) => {
+                        (SettingValueView::Number(n), false)
+                    }
+                    extensions::SettingState::Value(extensions::SettingValue::Text(t)) => {
+                        (SettingValueView::Text(t), false)
+                    }
+                    _ => (SettingValueView::Unset, false),
+                };
+                SettingFieldView {
+                    key: field.key,
+                    label: field.label,
+                    description: field.description,
+                    required: field.required,
+                    kind: kind_view(field.kind),
+                    value,
+                    secret_set: secret && secret_set,
+                }
+            })
+            .collect();
+        Self {
+            fields,
+            lan_hosts: view.lan_hosts,
+            needs_configuration: view.needs_configuration,
+        }
+    }
+}
+
+fn kind_view(kind: extensions::SettingKind) -> SettingKindView {
+    match kind {
+        extensions::SettingKind::Text { default } => SettingKindView::Text { default },
+        extensions::SettingKind::Number {
+            min,
+            max,
+            integer,
+            default,
+        } => SettingKindView::Number {
+            min,
+            max,
+            integer,
+            default,
+        },
+        extensions::SettingKind::Toggle { default } => SettingKindView::Toggle { default },
+        extensions::SettingKind::Select { options, default } => SettingKindView::Select {
+            options: options.into_iter().map(|o| (o.value, o.label)).collect(),
+            default,
+        },
+        extensions::SettingKind::Secret => SettingKindView::Secret,
+        _ => SettingKindView::Text { default: None },
+    }
+}
+
+fn setting_value_engine(value: SettingValueView) -> Option<extensions::SettingValue> {
+    match value {
+        SettingValueView::Unset => None,
+        SettingValueView::Bool(b) => Some(extensions::SettingValue::Bool(b)),
+        SettingValueView::Number(n) => Some(extensions::SettingValue::Number(n)),
+        SettingValueView::Text(t) => Some(extensions::SettingValue::Text(t)),
+    }
+}
+
+impl ExtensionsStore {
+    /// The loaded settings form for `id`, or `None` while unknown.
+    #[must_use]
+    pub fn settings(&self, id: &ExtensionId) -> Option<&ExtensionSettingsView> {
+        self.settings.get(id)
+    }
+
+    /// The last settings failure for this extension.
+    #[must_use]
+    pub fn settings_error(&self, id: &ExtensionId) -> Option<&str> {
+        self.settings_errors.get(id).map(String::as_str)
+    }
+
+    /// Loads an extension's settings through the bridge.
+    pub fn load_settings(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        if !self.settings_commands.contains_key(id) {
+            self.settings_errors.remove(id);
+            self.refresh_settings(id, cx);
+        }
+    }
+
+    fn refresh_settings(&mut self, id: &ExtensionId, cx: &mut Context<'_, Self>) {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let target = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let loaded = call(cx, services.extension_settings(target.clone())).await;
+            let _ = store.update(cx, |store, cx| {
+                store.settings_tasks.remove(&target);
+                match loaded {
+                    Ok(Some(view)) => {
+                        store
+                            .settings
+                            .insert(target, ExtensionSettingsView::from_engine(view));
+                    }
+                    Ok(None) => {
+                        store.settings.remove(&target);
+                        store
+                            .settings_errors
+                            .insert(target, "Settings are unavailable.".to_owned());
+                    }
+                    Err(message) => {
+                        store.settings.remove(&target);
+                        store.settings_errors.insert(target, message);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.settings_tasks.insert(id.clone(), task);
+    }
+
+    /// Validates and queues a settings edit. Secret values stay out of the form.
+    pub fn set_setting(
+        &mut self,
+        id: &ExtensionId,
+        key: &str,
+        value: SettingValueView,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(field) = self
+            .settings
+            .get_mut(id)
+            .and_then(|view| view.fields.iter_mut().find(|field| field.key == key))
+        else {
+            return;
+        };
+        let change = if field.accepts(&value) {
+            let Some(engine_value) = setting_value_engine(value.clone()) else {
+                return;
+            };
+            if !matches!(field.kind, SettingKindView::Secret) {
+                field.value = value;
+            }
+            extensions::SettingChange::Set(engine_value)
+        } else if value == SettingValueView::Unset && !field.required {
+            field.value = SettingValueView::Unset;
+            extensions::SettingChange::Clear
+        } else {
+            return;
+        };
+        self.queue_settings_write(id, SettingsWrite::Setting(key.to_owned(), change), cx);
+    }
+
+    /// Adds a LAN host exception (#270); validation happens in the engine.
+    pub fn add_lan_host(&mut self, id: &ExtensionId, host: &str, cx: &mut Context<'_, Self>) {
+        let host = host.trim();
+        if !host.is_empty() {
+            self.queue_settings_write(id, SettingsWrite::AddHost(host.to_owned()), cx);
+        }
+    }
+
+    /// Removes a LAN host exception (#270).
+    pub fn remove_lan_host(&mut self, id: &ExtensionId, host: &str, cx: &mut Context<'_, Self>) {
+        self.queue_settings_write(id, SettingsWrite::RemoveHost(host.to_owned()), cx);
+    }
+
+    fn queue_settings_write(
+        &mut self,
+        id: &ExtensionId,
+        write: SettingsWrite,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(commands) = self.settings_commands.get_mut(id) {
+            commands.pending.push_back(write);
+            cx.notify();
+            return;
+        }
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+
+        // Reload after the queue drains so an older read cannot replace newer edits.
+        self.settings_tasks.remove(id);
+        self.settings_errors.remove(id);
+        let target = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let mut next = Some(write);
+            while let Some(write) = next {
+                let result = call(cx, write.run(services.as_ref(), target.clone())).await;
+                next = store
+                    .update(cx, |store, cx| {
+                        if let Err(error) = result {
+                            store.settings_errors.insert(target.clone(), error);
+                        }
+                        let pending = store
+                            .settings_commands
+                            .get_mut(&target)
+                            .and_then(|commands| commands.pending.pop_front());
+                        if pending.is_none() {
+                            store.settings_commands.remove(&target);
+                            store.refresh_settings(&target, cx);
+                        }
+                        cx.notify();
+                        pending
+                    })
+                    .ok()
+                    .flatten();
+            }
+        });
+        self.settings_commands.insert(
+            id.clone(),
+            SettingsWrites {
+                pending: VecDeque::new(),
+                _task: task,
+            },
+        );
+        cx.notify();
+    }
+}
+
+/// Converts a ui-state settings view back to `extensions::SettingsView`
+/// (used by test fakes; screens never construct engine types).
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) fn to_engine_settings(view: ExtensionSettingsView) -> extensions::SettingsView {
+    let fields = view
+        .fields
+        .into_iter()
+        .map(|field| {
+            let state = match &field.kind {
+                SettingKindView::Secret => {
+                    if field.secret_set {
+                        extensions::SettingState::SecretSet
+                    } else {
+                        extensions::SettingState::Unset
+                    }
+                }
+                _ => match field.value.clone() {
+                    SettingValueView::Unset => extensions::SettingState::Unset,
+                    SettingValueView::Bool(b) => {
+                        extensions::SettingState::Value(extensions::SettingValue::Bool(b))
+                    }
+                    SettingValueView::Number(n) => {
+                        extensions::SettingState::Value(extensions::SettingValue::Number(n))
+                    }
+                    SettingValueView::Text(t) => {
+                        extensions::SettingState::Value(extensions::SettingValue::Text(t))
+                    }
+                },
+            };
+            let kind = match field.kind {
+                SettingKindView::Text { default } => extensions::SettingKind::Text { default },
+                SettingKindView::Number {
+                    min,
+                    max,
+                    integer,
+                    default,
+                } => extensions::SettingKind::Number {
+                    min,
+                    max,
+                    integer,
+                    default,
+                },
+                SettingKindView::Toggle { default } => extensions::SettingKind::Toggle { default },
+                SettingKindView::Select { options, default } => extensions::SettingKind::Select {
+                    options: options
+                        .into_iter()
+                        .map(|(value, label)| extensions::SelectOption { value, label })
+                        .collect(),
+                    default,
+                },
+                SettingKindView::Secret => extensions::SettingKind::Secret,
+            };
+            (
+                extensions::SettingField {
+                    key: field.key,
+                    label: field.label,
+                    description: field.description,
+                    required: field.required,
+                    kind,
+                },
+                state,
+            )
+        })
+        .collect();
+    extensions::SettingsView::new(fields, view.lan_hosts, view.needs_configuration)
 }
 
 #[cfg(test)]
