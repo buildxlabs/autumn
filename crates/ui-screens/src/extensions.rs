@@ -304,7 +304,11 @@ fn render_installed(
         let data = store.read(cx);
         installed_len = data.installed().len();
         last_check = data.last_update_check();
-        checking = data.checking_updates();
+        checking = if data.checking_updates() {
+            UpdateCheckState::Checking
+        } else {
+            UpdateCheckState::Idle
+        };
         offers = data.sorted_offers();
     }
     if installed_len == 0 {
@@ -342,16 +346,19 @@ fn render_installed(
     list.into_any_element()
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "internal helper mirrors checking_updates state"
-)]
+#[derive(Clone, Copy)]
+enum UpdateCheckState {
+    Idle,
+    Checking,
+}
+
 fn render_updates_toolbar(
     store: &Entity<ExtensionsStore>,
     last_check: Option<SystemTime>,
-    checking: bool,
+    state: UpdateCheckState,
     colors: &gpui_kit::component::ThemeColor,
 ) -> impl IntoElement {
+    let checking = matches!(state, UpdateCheckState::Checking);
     let checked_label = match last_check {
         Some(at) => format!("Checked for updates {}", ago(at)),
         None => "Updates not checked yet".to_owned(),
@@ -873,6 +880,7 @@ fn open_rollback_dialog(
     window.open_dialog(cx, move |dialog: Dialog, _, _| {
         let store = store.clone();
         let id = id.clone();
+        let expected_version = prev_version.clone();
         dialog
             .title(Label::new(SharedString::from(format!(
                 "Roll back {name} to {prev_version}?"
@@ -900,7 +908,7 @@ fn open_rollback_dialog(
                             .danger()
                             .on_click(move |_, window, cx| {
                                 let id = id.clone();
-                                std::mem::drop(store.update(cx, |store, cx| store.rollback(&id, cx)));
+                                std::mem::drop(store.update(cx, |store, cx| store.rollback(&id, expected_version.clone(), cx)));
                                 window.close_dialog(cx);
                             }),
                     ),

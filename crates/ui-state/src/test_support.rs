@@ -2311,19 +2311,32 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
         Box::pin(async { Ok(()) })
     }
 
-    fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        self.record(ExtensionCommand::Rollback, &id);
-        let rolled_back = self.installed.lock().ok().and_then(|mut installed| {
-            let row = installed.iter_mut().find(|row| row.id == id)?;
-            let prev = row.rollback_version.take()?;
-            row.version = prev;
-            Some(row.clone())
-        });
+    fn rollback_extension(
+        &self,
+        id: ExtensionId,
+        expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
         Box::pin(async move {
-            match rolled_back {
-                Some(_) => Ok(()),
-                None => Err(UpdateError::NoRollback(id).into()),
+            let mut installed = services
+                .installed
+                .lock()
+                .map_err(|error| UpdateError::Package(error.to_string()))?;
+            let row = installed
+                .iter_mut()
+                .find(|row| row.id == id)
+                .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+            let prev = row
+                .rollback_version
+                .as_deref()
+                .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+            if prev != expected_version {
+                return Err(UpdateError::RollbackChanged(id).into());
             }
+            row.version = expected_version;
+            row.rollback_version = None;
+            services.record(ExtensionCommand::Rollback, &id);
+            Ok(())
         })
     }
 

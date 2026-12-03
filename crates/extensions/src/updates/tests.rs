@@ -338,7 +338,7 @@ async fn an_offer_is_reviewed_applied_and_rolled_back() {
 
     fixture
         .updates
-        .rollback(&id(), at(30))
+        .rollback(&id(), "1.0.0", at(30))
         .await
         .expect("rolled back");
     assert_eq!(fixture.version().await, "1.0.0");
@@ -348,7 +348,7 @@ async fn an_offer_is_reviewed_applied_and_rolled_back() {
     );
     let error = fixture
         .updates
-        .rollback(&id(), at(31))
+        .rollback(&id(), "1.0.0", at(31))
         .await
         .expect_err("one slot");
     assert_eq!(
@@ -560,6 +560,32 @@ async fn a_candidate_replaced_by_a_background_check_is_refused() {
 }
 
 #[tokio::test]
+async fn wrong_inline_checksum_is_never_offered() {
+    let fixture = fixture().await;
+    let luau = v2();
+    let mut declarative = luau.clone();
+    declarative.as_object_mut().unwrap().remove("payload");
+    let declarative = with(
+        with(declarative, "runtime", "declarative".into()),
+        "declarative",
+        json!({
+            "request": { "url": "https://example.org/search" },
+            "response": { "type": "json", "rows": "$" },
+            "fields": { "name": "title", "infohash": "hash" },
+        }),
+    );
+    for entry in [luau, declarative] {
+        fixture.serve(&[with(entry, "sha256", "0".repeat(64).into())]);
+        let state = fixture.state().await;
+        assert!(
+            matches!(state, UpdateState::Failed(ref message) if message.contains("payload: sha256 is")),
+            "{state:?}"
+        );
+        assert_eq!(fixture.updates.pending(), []);
+    }
+}
+
+#[tokio::test]
 async fn apply_and_skip_reject_changes_at_the_same_version() {
     let fixture = fixture().await;
     let hashed = with(
@@ -720,7 +746,7 @@ async fn rollback_after_a_cross_origin_replace_restores_the_install_marker() {
         };
         fixture
             .updates
-            .rollback(&id(), at(30))
+            .rollback(&id(), "1.0.0", at(30))
             .await
             .expect("rolled back");
         let installs = fixture.db.repositories().installs().await.expect("markers");

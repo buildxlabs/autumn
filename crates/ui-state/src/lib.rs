@@ -55,8 +55,8 @@ pub use extensions_store::{
     SettingValueView,
     ExtensionNotice, ExtensionSummary, ExtensionsStore, HostChanges, InstallOrigin,
     InstallPreparation, InstallPreview, InstallSettingField, MarketplaceItem, MarketplaceItemState,
-    PayloadDiffView, PreparedPackage, RepositoryInfo, RepositoryVisibility, ReviewedUpdateCandidate, SettingsChanges,
-    UpdateReviewView,
+    PayloadDiffView, PreparedPackage, RepositoryInfo, RepositoryVisibility,
+    ReviewedUpdateCandidate, SettingsChanges, UpdateReviewView,
 };
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};
