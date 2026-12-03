@@ -51,7 +51,8 @@ pub use entry_torrent::{
 pub use extensions_store::{
     ExtensionNotice, ExtensionSettingsView, ExtensionSummary, ExtensionsStore, InstallOrigin,
     InstallPreparation, InstallPreview, InstallSettingField, MarketplaceItem, MarketplaceItemState,
-    PreparedPackage, RepositoryInfo, SettingFieldView, SettingKindView, SettingValueView,
+    PreparedPackage, RepositoryInfo, RepositoryVisibility, SettingFieldView, SettingKindView,
+    SettingValueView,
 };
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};

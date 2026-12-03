@@ -418,9 +418,19 @@ async fn bad_packages_are_refused_and_leave_no_row() {
         "payload_url",
         format!("{}/p.luau", fixture.base).into(),
     );
+    let inline_definition = with(
+        with(
+            without(manifest("hashed-decl", "1.0.0"), "payload"),
+            "runtime",
+            "declarative".into(),
+        ),
+        "declarative",
+        json!({ "request": { "url": "https://example.org/search" } }),
+    );
     fixture.served.index(
         StatusCode::OK,
         index(&[
+            with(inline_definition, "sha256", "0".repeat(64).into()),
             with(fetched, "sha256", "0".repeat(64).into()),
             with(
                 manifest("inline-ext", "1.0.0"),
@@ -450,7 +460,7 @@ async fn bad_packages_are_refused_and_leave_no_row() {
     );
     fixture.add().await;
 
-    for id in ["hash-ext", "inline-ext"] {
+    for id in ["hash-ext", "inline-ext", "hashed-decl"] {
         let error = fixture.install_entry(id).await.expect_err("mismatch");
         assert!(
             matches!(error, RepositoryError::Sha256Mismatch { .. }),

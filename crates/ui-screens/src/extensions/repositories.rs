@@ -17,7 +17,7 @@ use gpui_kit::{
     },
     div, px,
 };
-use ui_state::{ExtensionsStore, RepositoryInfo};
+use ui_state::{ExtensionsStore, RepositoryInfo, RepositoryVisibility};
 
 use super::{ago, pill};
 
@@ -437,8 +437,13 @@ fn render_row(
                 Switch::new(SharedString::from(format!("repository-shown-{idx}")))
                     .checked(!repo.hidden)
                     .on_change(move |shown, _, cx| {
+                        let visibility = if *shown {
+                            RepositoryVisibility::Shown
+                        } else {
+                            RepositoryVisibility::Hidden
+                        };
                         store_toggle.update(cx, |store, cx| {
-                            store.set_repository_visibility(&url_toggle, *shown, cx);
+                            store.set_repository_visibility(&url_toggle, visibility, cx);
                         });
                     }),
             ),

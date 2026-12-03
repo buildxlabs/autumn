@@ -46,12 +46,7 @@ pub(crate) fn open_from_entry(
 ) {
     let dialog = cx.new(|cx| {
         let mut view = InstallDialog::new(store, shell, window, cx);
-        view.prepare(
-            InstallOrigin::repository_entry(repository, id),
-            title,
-            false,
-            cx,
-        );
+        view.prepare(InstallOrigin::repository_entry(repository, id), title, cx);
         view
     });
     open_dialog_host(window, cx, dialog);
@@ -162,20 +157,11 @@ impl InstallDialog {
             cx.notify();
             return;
         }
-        self.prepare(InstallOrigin::manifest_url(url.clone()), url, true, cx);
+        self.prepare(InstallOrigin::manifest_url(url.clone()), url, cx);
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "internal state helper distinguishes entry vs URL retry"
-    )]
-    fn prepare(
-        &mut self,
-        source: InstallOrigin,
-        label: String,
-        from_url: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn prepare(&mut self, source: InstallOrigin, label: String, cx: &mut Context<'_, Self>) {
+        let allow_retry = matches!(source, InstallOrigin::ManifestUrl(_));
         self.state = DialogState::Loading { label };
         cx.notify();
         let prepare = self
@@ -197,11 +183,11 @@ impl InstallDialog {
                     },
                     Err(message) => DialogState::Error {
                         message,
-                        allow_retry: from_url,
+                        allow_retry,
                     },
                     _ => DialogState::Error {
                         message: "Unsupported install outcome.".to_owned(),
-                        allow_retry: from_url,
+                        allow_retry,
                     },
                 };
                 cx.notify();

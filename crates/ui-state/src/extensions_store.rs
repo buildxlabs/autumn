@@ -177,6 +177,16 @@ pub struct ExtensionsStore {
     settings_errors: HashMap<ExtensionId, String>,
 }
 
+/// Whether a repository participates in Marketplace browsing and update checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepositoryVisibility {
+    /// Include the repository.
+    Shown,
+    /// Keep it added while excluding its listings.
+    Hidden,
+}
+
 /// An added repository index, as shown on extension rows and the
 /// Repositories tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,20 +977,15 @@ impl ExtensionsStore {
     }
 
     /// Shows or hides a repository's listings in the Marketplace.
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the Shown switch supplies its boolean value"
-    )]
     pub fn set_repository_visibility(
         &mut self,
         url: &str,
-        shown: bool,
+        visibility: RepositoryVisibility,
         cx: &mut Context<'_, Self>,
     ) {
-        let visibility = if shown {
-            db::Visibility::Shown
-        } else {
-            db::Visibility::Hidden
+        let visibility = match visibility {
+            RepositoryVisibility::Shown => db::Visibility::Shown,
+            RepositoryVisibility::Hidden => db::Visibility::Hidden,
         };
         self.run_repo_command(url, cx, move |services, url| {
             services.set_repository_visibility(url, visibility)
