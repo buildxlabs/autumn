@@ -274,6 +274,8 @@ pub struct AppShell {
     badges: Entity<RailBadges>,
     /// The Torrent List's rows, mirrored from 4 Hz engine snapshots.
     torrent_store: Entity<TorrentStore>,
+    /// The Playground tab's scratch store (#318).
+    playground: Entity<ui_state::PlaygroundStore>,
     /// The installed extensions behind the Extensions screen and its badge
     /// (#312).
     extensions: Entity<ExtensionsStore>,
@@ -663,6 +665,7 @@ impl AppShell {
             badges,
             torrent_store: cx.new(|_| TorrentStore::inert()),
             extensions: cx.new(|_| ExtensionsStore::inert()),
+            playground: cx.new(|_| ui_state::PlaygroundStore::inert()),
             extension_details: HashSet::new(),
             incoming: cx.new(|_| ui_state::IncomingStore::inert()),
             incoming_task: None,
@@ -903,6 +906,10 @@ impl AppShell {
         };
         sync(&self.badges, &store, cx);
         crate::extensions::subscribe_toasts(&self.shell_handle, &store, cx);
+        let playground = store.read(cx).playground();
+        self.playground = cx.new(|_| playground);
+        cx.observe(&self.playground, |_, _, cx| cx.notify())
+            .detach();
         cx.observe(&store, move |shell, store, cx| {
             sync(&shell.badges, &store, cx);
             let installed = store.read(cx);
@@ -1209,6 +1216,14 @@ impl AppShell {
         {
             *extension = None;
         }
+        if let Route::Extensions {
+            tab: Some(ui_state::ExtensionsTab::Playground),
+            extension: Some(id),
+        } = &route
+        {
+            self.playground
+                .update(cx, |store, cx| store.load_installed(id, cx));
+        }
         let offset = self.leaving_scroll(cx);
         let restore = self.router.push(route, offset);
         self.show(restore, cx);
@@ -1479,9 +1494,11 @@ impl AppShell {
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
             }
-            Route::Extensions { extension, .. } => {
+            Route::Extensions { tab, extension } => {
                 self.extensions.update(cx, ExtensionsStore::refresh);
-                if let Some(id) = extension {
+                if let Some(id) = extension
+                    && tab != Some(ui_state::ExtensionsTab::Playground)
+                {
                     self.extensions
                         .update(cx, |store, cx| store.load_settings(&id, cx));
                 }
@@ -2002,7 +2019,7 @@ impl AppShell {
         clippy::too_many_lines,
         reason = "one renderer lists every route's view and its fallback"
     )]
-    fn render_route(&self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_route(&self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let route = self.route();
         let route_view = div()
@@ -2128,6 +2145,8 @@ impl AppShell {
                     &self.extension_details,
                     *tab,
                     &self.shell_handle,
+                    &self.playground,
+                    window,
                     cx,
                 ))
                 .into_any_element(),
@@ -5479,6 +5498,368 @@ mod tests {
         assert!(
             !shell.shows(cx, "extensions-error"),
             "banner clears after success"
+        );
+    }
+    // ---- #318 extension Playground ----
+
+    fn wait_for_rendered_text(shell: &Shell, cx: &mut TestAppContext, text: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let frame = rendered_text(shell, cx);
+            if frame.contains(text) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing {text:?} in rendered frame {frame:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn open_playground(
+        cx: &mut TestAppContext,
+        services: &ui_state::test_support::ExtensionServices,
+    ) -> (Shell, tokio::runtime::Runtime) {
+        let (shell, _, runtime) = open_installed(cx, services);
+        shell.act(cx, |window, _| window.activate_window());
+        shell.click(cx, "extensions-tab-playground");
+        assert!(shell.shows(cx, "extension-playground"));
+        (shell, runtime)
+    }
+
+    fn type_playground_package(shell: &Shell, cx: &mut TestAppContext, json: &str) {
+        shell.click(cx, "playground-editor");
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json.to_owned()));
+            window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+        });
+    }
+
+    fn copy_editor_text(shell: &Shell, cx: &mut TestAppContext, id: &'static str) -> String {
+        use gpui_kit::component::input::{Copy, SelectAll};
+
+        shell.click(cx, id);
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(SelectAll), cx);
+            window.dispatch_action(Box::new(Copy), cx);
+        });
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap()
+    }
+
+    fn type_in_field(
+        shell: &Shell,
+        cx: &mut TestAppContext,
+        id: &'static str,
+        value: &'static str,
+    ) {
+        shell.click(cx, id);
+        shell.act(cx, |window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+        });
+        shell.input(cx, value);
+    }
+
+    fn scroll_to_playground_output(shell: &Shell, cx: &mut TestAppContext) {
+        shell.act(cx, |window, cx| {
+            window.scroll(
+                "route-view",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-480.))),
+                cx,
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn playground_retains_the_edited_draft_and_runs_it_after_navigation(cx: &mut TestAppContext) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _runtime) = open_playground(cx, &services);
+        let json = ui_state::SCRATCH_TEMPLATE.replace("\"Scratch\"", "\"Edited provider\"");
+        type_playground_package(&shell, cx, &json);
+        wait_for_rendered_text(&shell, cx, "Edited provider");
+        type_in_field(&shell, cx, "playground-keyword", "Frieren");
+        shell.click(cx, "extensions-tab-installed");
+        shell.click(cx, "extensions-tab-playground");
+        shell.click(cx, "rail-schedule");
+        shell.click(cx, "rail-extensions");
+        shell.click(cx, "extensions-tab-playground");
+        assert!(rendered_text(&shell, cx).contains("Edited provider"));
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "Frieren from Edited provider");
+    }
+
+    #[gpui_kit::test]
+    fn playground_streams_every_log_level_and_can_cancel_then_run_again(cx: &mut TestAppContext) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let gate = services.hold_playground_run();
+        let (shell, _runtime) = open_playground(cx, &services);
+        type_in_field(&shell, cx, "playground-keyword", "first");
+        shell.click(cx, "playground-run");
+        assert!(shell.shows(cx, "playground-cancel"));
+        for line in [
+            "debug: live debug",
+            "info: live info",
+            "warn: live warning",
+            "error: live error",
+        ] {
+            wait_for_rendered_text(&shell, cx, line);
+        }
+        assert!(shell.shows(cx, "playground-cancel"));
+        shell.click(cx, "playground-cancel");
+        assert!(shell.shows(cx, "playground-run"));
+        wait_for_rendered_text(&shell, cx, "Run cancelled");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !gate.is_disconnected() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first worker was not cancelled"
+            );
+            cx.run_until_parked();
+            std::thread::yield_now();
+        }
+        wait_for_rendered_text(&shell, cx, "Cancelled · Wall 31 ms");
+        type_in_field(&shell, cx, "playground-keyword", "second");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "second from Scratch");
+        assert_eq!(services.playground_run_count(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn playground_reports_results_raw_json_and_runtime_failures(cx: &mut TestAppContext) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _runtime) = open_playground(cx, &services);
+        type_in_field(&shell, cx, "playground-keyword", "Frieren");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "Frieren from Scratch");
+        let frame = rendered_text(&shell, cx);
+        for text in [
+            "Wall 10050 ms",
+            "CPU 22 / 1000 ms",
+            "10 KiB / 32 MiB",
+            "1 / 8 requests",
+            "would time out in Search",
+            "missing infohash",
+            "tracker.example/releases",
+            "512 bytes",
+        ] {
+            assert!(frame.contains(text), "missing {text}");
+        }
+        scroll_to_playground_output(&shell, cx);
+        shell.click(cx, "playground-raw");
+        let frame = rendered_text(&shell, cx);
+        assert!(frame.contains("\"name\": \"Decoded provider row\""));
+        assert!(!frame.contains("Frieren from Scratch"));
+        shell.click(cx, "playground-raw");
+        assert!(rendered_text(&shell, cx).contains("Frieren from Scratch"));
+
+        shell.act(cx, |window, cx| {
+            window.scroll(
+                "route-view",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(1400.))),
+                cx,
+            );
+        });
+        type_in_field(&shell, cx, "playground-keyword", "crash");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "Runtime error · provider failed");
+        scroll_to_playground_output(&shell, cx);
+        shell.click(cx, "playground-traceback");
+        assert!(rendered_text(&shell, cx).contains("search at scratch.luau:4"));
+    }
+
+    fn playground_package_with_secret() -> String {
+        ui_state::SCRATCH_TEMPLATE.replace(
+            "\"settings\": []",
+            r#""settings": [{"key":"token","label":"Test token","type":"secret"}]"#,
+        )
+    }
+
+    #[gpui_kit::test]
+    fn playground_fills_a_structured_run_and_uses_session_settings(cx: &mut TestAppContext) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _runtime) = open_playground(cx, &services);
+        type_playground_package(&shell, cx, &playground_package_with_secret());
+        wait_for_rendered_text(&shell, cx, "Test token");
+        type_in_field(&shell, cx, "playground-episode", "2");
+        shell.click(cx, "playground-fill-media");
+        type_in_field(&shell, cx, "playground-media-query", "Frieren");
+        shell.click(cx, "playground-search-media");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !shell.shows(cx, "playground-media-0") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the media picker returned no rendered match"
+            );
+            cx.run_until_parked();
+            shell.act(cx, |_, _| {});
+            std::thread::yield_now();
+        }
+        shell.click(cx, "playground-media-0");
+        wait_for_rendered_text(&shell, cx, "Filled from media");
+        type_in_field(&shell, cx, "playground-season", "1");
+        type_in_field(&shell, cx, "playground-absolute", "7");
+        type_in_field(&shell, cx, "playground-lan", "indexer.local:8080");
+        type_in_field(&shell, cx, "playground-setting-token", "secret-run-token");
+        assert!(!rendered_text(&shell, cx).contains("secret-run-token"));
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "Frieren from Scratch");
+        assert!(services.playground_received_structured_request());
+    }
+
+    #[gpui_kit::test]
+    fn playground_exports_and_copies_validated_json_and_loads_drafts_without_secrets(
+        cx: &mut TestAppContext,
+    ) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _runtime) = open_playground(cx, &services);
+        type_playground_package(&shell, cx, &playground_package_with_secret());
+        wait_for_rendered_text(&shell, cx, "Test token");
+        type_in_field(&shell, cx, "playground-setting-token", "secret-run-token");
+        type_in_field(&shell, cx, "playground-keyword", "export-check");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "export-check from Scratch");
+        assert!(services.playground_received_test_secret());
+        shell.click(cx, "playground-copy");
+        wait_for_rendered_text(&shell, cx, "Copied JSON");
+        let clipboard = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap();
+        assert!(clipboard.contains("Test token"));
+        assert!(!clipboard.contains("secret-run-token"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratch.json");
+        shell.click(cx, "playground-export");
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(
+                directory,
+                std::env::home_dir().unwrap_or_else(std::env::temp_dir)
+            );
+            Some(path.clone())
+        });
+        wait_for_rendered_text(&shell, cx, "Exported JSON");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), clipboard);
+
+        let loaded = clipboard.replace("\"Scratch\"", "\"Imported package\"");
+        std::fs::write(&path, loaded).unwrap();
+        shell.click(cx, "playground-load");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        wait_for_rendered_text(&shell, cx, "Loaded JSON");
+        wait_for_rendered_text(&shell, cx, "Imported package");
+        assert_eq!(services.calls(), []);
+
+        std::fs::write(&path, "broken JSON").unwrap();
+        shell.click(cx, "playground-load");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        wait_for_rendered_text(&shell, cx, "Enter valid package JSON");
+        assert_eq!(
+            copy_editor_text(&shell, cx, "playground-editor"),
+            "broken JSON"
+        );
+        let before = cx.read_from_clipboard().and_then(|item| item.text());
+        shell.click(cx, "playground-copy");
+        wait_for_rendered_text(&shell, cx, "expected value");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            before
+        );
+    }
+
+    #[gpui_kit::test]
+    fn playground_choosing_the_keychain_clears_the_masked_input(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let id = ExtensionId::new("nyaa");
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_playground_package(id.clone(), playground_package_with_secret());
+        let mut token = ui_state::SettingFieldView::new(
+            "token",
+            "Test token",
+            ui_state::SettingKindView::Secret,
+            ui_state::SettingValueView::Unset,
+        );
+        token.secret_set = true;
+        services.set_settings(
+            id,
+            ui_state::ExtensionSettingsView::new(vec![token], vec![], false),
+        );
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.act(cx, |window, _| window.activate_window());
+        shell.click(cx, "extension-more-nyaa");
+        shell.pick(cx, 1);
+        wait_for_rendered_text(&shell, cx, "Test token");
+
+        type_in_field(&shell, cx, "playground-setting-token", "obsolete-token");
+        shell.click(cx, "playground-keychain-token");
+        shell.click(cx, "playground-setting-token");
+        shell.input(cx, "secret-run-token");
+        type_in_field(&shell, cx, "playground-keyword", "keychain-check");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "keychain-check from Scratch");
+        assert!(services.playground_received_test_secret());
+    }
+
+    #[gpui_kit::test]
+    fn playground_opens_the_selected_installed_package_from_each_entry_point(
+        cx: &mut TestAppContext,
+    ) {
+        use domain::{ExtensionHealth, ExtensionId};
+        use ui_state::test_support::ExtensionServices;
+
+        let mut broken = extension_row("broken");
+        broken.health = ExtensionHealth::Failing(extension_failure());
+        let services = ExtensionServices::new(vec![extension_row("nyaa"), broken]);
+        for (id, marker) in [
+            ("nyaa", "nyaa_copy_marker"),
+            ("broken", "broken_copy_marker"),
+        ] {
+            services.set_playground_package(
+                ExtensionId::new(id),
+                ui_state::SCRATCH_TEMPLATE
+                    .replace("\"scratch\"", &format!("\"{id}\""))
+                    .replace("return {}", &format!("local {marker} = true; return {{}}")),
+            );
+        }
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.click(cx, "extension-more-nyaa");
+        shell.pick(cx, 1);
+        wait_for_rendered_text(&shell, cx, "nyaa · Scratch");
+        assert!(copy_editor_text(&shell, cx, "playground-editor").contains("nyaa_copy_marker"));
+        shell.click(cx, "extensions-tab-installed");
+        shell.click(cx, "extension-details-broken");
+        shell.click(cx, "extension-error-playground-broken");
+        wait_for_rendered_text(&shell, cx, "broken · Scratch");
+        assert!(copy_editor_text(&shell, cx, "playground-editor").contains("broken_copy_marker"));
+        shell.click(cx, "extensions-tab-installed");
+        shell.click(cx, "extension-row-nyaa");
+        shell.click(cx, "extension-sheet-playground-nyaa");
+        wait_for_rendered_text(&shell, cx, "nyaa · Scratch");
+        assert!(copy_editor_text(&shell, cx, "playground-editor").contains("nyaa_copy_marker"));
+        assert!(!shell.shows(cx, "extension-sheet"));
+    }
+
+    #[gpui_kit::test]
+    fn playground_opens_the_bundled_host_api_reference(cx: &mut TestAppContext) {
+        use ui_state::test_support::ExtensionServices;
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        let (shell, _runtime) = open_playground(cx, &services);
+        shell.click(cx, "playground-reference");
+        shell.act(cx, |window, cx| assert!(window.has_active_sheet(cx)));
+        assert!(rendered_text(&shell, cx).contains("autumn.d.luau"));
+        assert!(
+            copy_editor_text(&shell, cx, "playground-reference-text").contains("Autumn host API")
         );
     }
 }

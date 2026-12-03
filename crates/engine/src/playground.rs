@@ -105,6 +105,41 @@ pub struct ScratchReport {
 }
 
 impl ScratchReport {
+    /// Builds a report (for UI fakes; the struct is `#[non_exhaustive]`).
+    #[must_use]
+    #[expect(clippy::too_many_arguments, reason = "a flat telemetry record")]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "a single would_time_out_in_search flag"
+    )]
+    pub fn new(
+        outcome: Result<Vec<Torrent>, ExtensionError>,
+        raw_rows: Vec<ProviderTorrent>,
+        issues: Vec<ResultIssue>,
+        wall_ms: u128,
+        cpu_ms: u128,
+        peak_memory_bytes: Option<usize>,
+        http_count: usize,
+        would_time_out_in_search: bool,
+        logs: Vec<LogLine>,
+        traceback: Option<String>,
+        http: Vec<HttpTrace>,
+    ) -> Self {
+        Self {
+            outcome,
+            raw_rows,
+            issues,
+            wall_ms,
+            cpu_ms,
+            peak_memory_bytes,
+            http_count,
+            would_time_out_in_search,
+            logs,
+            traceback,
+            http,
+        }
+    }
+
     /// The active VM time limit in milliseconds.
     pub const CPU_LIMIT_MS: u128 = ScratchRun::CPU_LIMIT_MS;
     /// The VM memory limit in bytes.

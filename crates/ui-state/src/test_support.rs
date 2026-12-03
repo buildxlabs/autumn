@@ -899,6 +899,9 @@ pub struct ExtensionServices {
     release_lane_failure: Option<ExtensionId>,
     /// Settings forms served by `extension_settings`.
     settings: Arc<Mutex<std::collections::HashMap<ExtensionId, crate::ExtensionSettingsView>>>,
+    playground_packages: Arc<Mutex<std::collections::HashMap<ExtensionId, String>>>,
+    playground_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    playground_requests: Arc<Mutex<Vec<engine::ScratchInput>>>,
     /// Recorded `(id, changes)` `save_extension_settings` calls.
     saved: Arc<Mutex<SavedSettings>>,
     settings_write_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
@@ -924,6 +927,59 @@ pub enum ExtensionCommand {
 }
 
 impl ExtensionServices {
+    /// Installs a package fixture for one scratch-copy source.
+    pub fn set_playground_package(&self, id: ExtensionId, json: String) {
+        if let Ok(mut packages) = self.playground_packages.lock() {
+            packages.insert(id, json);
+        }
+    }
+
+    /// Keeps the next scratch worker running until this gate receives a message.
+    #[must_use]
+    pub fn hold_playground_run(&self) -> flume::Sender<()> {
+        let (send, receive) = flume::bounded(1);
+        if let Ok(mut gate) = self.playground_gate.lock() {
+            *gate = Some(receive);
+        }
+        send
+    }
+
+    /// The number of scratch runs started by the screen.
+    #[must_use]
+    pub fn playground_run_count(&self) -> usize {
+        self.playground_requests.lock().map_or(0, |runs| runs.len())
+    }
+
+    /// Checks what the last run received through the whole request form.
+    #[must_use]
+    pub fn playground_received_structured_request(&self) -> bool {
+        self.playground_requests.lock().is_ok_and(|runs| {
+            runs.last().is_some_and(|run| {
+                run.request.keyword == "Frieren"
+                && run.request.episode.as_ref().is_some_and(|episode| {
+                    episode.season == 1
+                    && episode.episode == 2
+                    && episode.titles.iter().any(|title| title == "Sousou no Frieren")
+                })
+                && run.request.absolute_episode == Some(7)
+                && run.request.anidb_aid == Some(17_645)
+                && run.request.anidb_eid == Some(8)
+                && run.settings.lan_host.as_deref() == Some("indexer.local:8080")
+                && matches!(run.settings.values.get("token"), Some(engine::ScratchSetting::Value(extensions::SettingValue::Text(value))) if value == "secret-run-token")
+            })
+        })
+    }
+
+    /// Whether the most recent scratch run received the entered test token.
+    #[must_use]
+    pub fn playground_received_test_secret(&self) -> bool {
+        self.playground_requests.lock().is_ok_and(|runs| {
+            runs.last().is_some_and(|run| {
+                matches!(run.settings.values.get("token"), Some(engine::ScratchSetting::Value(extensions::SettingValue::Text(value))) if value == "secret-run-token")
+            })
+        })
+    }
+
     /// Makes a release-list search report a failed extension lane.
     #[must_use]
     pub fn with_release_lane_failure(mut self, id: ExtensionId) -> Self {
@@ -1062,6 +1118,28 @@ impl ExtensionServices {
     pub fn set_offers(&self, offers: Vec<(ExtensionId, String)>) {
         if let Ok(mut slot) = self.offers.lock() {
             *slot = offers;
+        }
+    }
+}
+
+struct FakeScratchReport(Option<tokio::sync::oneshot::Sender<engine::ScratchReport>>);
+
+impl Drop for FakeScratchReport {
+    fn drop(&mut self) {
+        if let Some(report) = self.0.take() {
+            let _ = report.send(engine::ScratchReport::new(
+                Err(extensions::ExtensionError::Cancelled),
+                Vec::new(),
+                Vec::new(),
+                31,
+                5,
+                None,
+                0,
+                false,
+                Vec::new(),
+                None,
+                Vec::new(),
+            ));
         }
     }
 }
@@ -1241,6 +1319,128 @@ impl EngineServices for ExtensionServices {
             installed.retain(|row| row.id != id);
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn extension_package_json(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<Option<String>, EngineError>> {
+        let json = self
+            .playground_packages
+            .lock()
+            .ok()
+            .and_then(|packages| packages.get(&id).cloned());
+        Box::pin(async move { Ok(json) })
+    }
+
+    fn run_scratch_with_report(
+        &self,
+        input: engine::ScratchInput,
+        logs: flume::Sender<extensions::LogLine>,
+        report: tokio::sync::oneshot::Sender<engine::ScratchReport>,
+    ) -> BoxFuture<Result<(), engine::ScratchError>> {
+        let gate = self
+            .playground_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        if let Ok(mut requests) = self.playground_requests.lock() {
+            requests.push(input.clone());
+        }
+        let mut report = FakeScratchReport(Some(report));
+        Box::pin(async move {
+            let lines = vec![
+                extensions::LogLine::new(extensions::LogLevel::Debug, "live debug"),
+                extensions::LogLine::new(extensions::LogLevel::Info, "live info"),
+                extensions::LogLine::new(extensions::LogLevel::Warn, "live warning"),
+                extensions::LogLine::new(extensions::LogLevel::Error, "live error"),
+            ];
+            for line in &lines {
+                let _ = logs.send(line.clone());
+            }
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            let failed = input.request.keyword == "crash";
+            let mut trace = extensions::HttpTrace::new("tracker.example", "/releases");
+            trace.status = Some(200);
+            trace.duration_ms = 19;
+            trace.response_bytes = 512;
+            let name = format!("{} from {}", input.request.keyword, input.manifest.name);
+            let Some(report) = report.0.take() else {
+                return Ok(());
+            };
+            let _ = report.send(engine::ScratchReport::new(
+                if failed {
+                    Err(extensions::ExtensionError::Runtime {
+                        message: "provider failed".to_owned(),
+                        traceback: "search at scratch.luau:4".to_owned(),
+                    })
+                } else {
+                    Ok(vec![search::Torrent::new(
+                        search::Indexer::Extension {
+                            id: input.manifest.id,
+                            name: Arc::from("Scratch"),
+                        },
+                        "0123456789abcdef0123456789abcdef01234567",
+                        name,
+                    )])
+                },
+                if failed {
+                    vec![]
+                } else {
+                    vec![extensions::ProviderTorrent {
+                        name: Some("Decoded provider row".to_owned()),
+                        ..extensions::ProviderTorrent::default()
+                    }]
+                },
+                vec![extensions::ResultIssue::new(
+                    2,
+                    None,
+                    "missing infohash".to_owned(),
+                )],
+                10_050,
+                22,
+                Some(10_240),
+                1,
+                true,
+                lines,
+                failed.then(|| "search at scratch.luau:4".to_owned()),
+                vec![trace],
+            ));
+            Ok(())
+        })
+    }
+
+    fn incoming_search_media(
+        &self,
+        query: String,
+    ) -> BoxFuture<Result<Vec<engine::MatchCandidate>, EngineError>> {
+        let mut entry = engine::MatchCandidate::new("Frieren");
+        entry.aliases.push("Sousou no Frieren".to_owned());
+        entry.external_ids.push(ExternalId::AniList(123));
+        Box::pin(async move { Ok((query == "Frieren").then_some(entry).into_iter().collect()) })
+    }
+
+    fn episode_metadata(
+        &self,
+        anilist_id: u32,
+    ) -> BoxFuture<Result<Option<metadata::Media>, EngineError>> {
+        Box::pin(async move {
+            Ok((anilist_id == 123).then(|| {
+                let mut episode = metadata::Episode::default();
+                "2".clone_into(&mut episode.key);
+                episode.anidb_eid = Some(8);
+                metadata::Media {
+                    mappings: Some(metadata::Mappings {
+                        anidb_id: Some(17_645),
+                        ..metadata::Mappings::default()
+                    }),
+                    episodes: [(episode.key.clone(), episode)].into(),
+                    ..metadata::Media::default()
+                }
+            }))
+        })
     }
 
     fn extension_settings(

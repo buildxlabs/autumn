@@ -36,7 +36,7 @@ use ui_state::{
 use crate::AppShell;
 
 /// The LAN host warning shown before adding an exception (#270).
-const LAN_HOST_WARNING: &str = "A LAN host exception lets this extension contact a private \
+pub(super) const LAN_HOST_WARNING: &str = "A LAN host exception lets this extension contact a private \
 address on your network. Only add hosts you trust; the extension can then reach that host.";
 
 /// The Remove confirmation body (#272 Q9).

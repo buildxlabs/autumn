@@ -209,6 +209,14 @@ impl ExtensionsStore {
         }
     }
 
+    /// Opens a scratch Playground using the same engine as the installed list.
+    #[must_use]
+    pub fn playground(&self) -> crate::PlaygroundStore {
+        self.services
+            .clone()
+            .map_or_else(crate::PlaygroundStore::inert, crate::PlaygroundStore::new)
+    }
+
     /// A store with no engine behind it, used until the composition root
     /// supplies one. It lists nothing and ignores refreshes.
     #[must_use]
@@ -657,7 +665,8 @@ impl ExtensionSettingsView {
         }
     }
 
-    fn from_engine(view: extensions::SettingsView) -> Self {
+    /// Converts settings returned by the engine to a secret-free view.
+    pub(crate) fn from_engine(view: extensions::SettingsView) -> Self {
         let fields = view
             .fields
             .into_iter()
@@ -695,7 +704,8 @@ impl ExtensionSettingsView {
     }
 }
 
-fn kind_view(kind: extensions::SettingKind) -> SettingKindView {
+/// Maps the engine schema into a settings form field.
+pub(crate) fn kind_view(kind: extensions::SettingKind) -> SettingKindView {
     match kind {
         extensions::SettingKind::Text { default } => SettingKindView::Text { default },
         extensions::SettingKind::Number {
@@ -719,7 +729,8 @@ fn kind_view(kind: extensions::SettingKind) -> SettingKindView {
     }
 }
 
-fn setting_value_engine(value: SettingValueView) -> Option<extensions::SettingValue> {
+/// Converts a supplied UI value into a typed setting override.
+pub(crate) fn setting_value_engine(value: SettingValueView) -> Option<extensions::SettingValue> {
     match value {
         SettingValueView::Unset => None,
         SettingValueView::Bool(b) => Some(extensions::SettingValue::Bool(b)),

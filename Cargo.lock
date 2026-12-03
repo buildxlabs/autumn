@@ -10017,6 +10017,7 @@ dependencies = [
  "net",
  "release-parser",
  "search",
+ "serde_json",
  "settings",
  "tempfile",
  "thiserror 2.0.21",

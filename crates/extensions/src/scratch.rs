@@ -40,6 +40,17 @@ pub struct LogLine {
     pub message: String,
 }
 
+impl LogLine {
+    /// Creates a line with its display level and a redacted message.
+    #[must_use]
+    pub fn new(level: LogLevel, message: impl Into<String>) -> Self {
+        Self {
+            level,
+            message: message.into(),
+        }
+    }
+}
+
 /// HTTP activity from one scratch request, including blocked requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -62,6 +73,24 @@ pub struct HttpTrace {
     pub redirect_hops: usize,
     /// The outbound guard rule that refused the request.
     pub block_reason: Option<BlockReason>,
+}
+
+impl HttpTrace {
+    /// Starts a trace for a request's redacted host and path.
+    #[must_use]
+    pub fn new(host: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            method: None,
+            host: host.into(),
+            path: path.into(),
+            status: None,
+            error: None,
+            duration_ms: 0,
+            response_bytes: 0,
+            redirect_hops: 0,
+            block_reason: None,
+        }
+    }
 }
 
 /// The raw outcome and observations from a disposable provider run.
