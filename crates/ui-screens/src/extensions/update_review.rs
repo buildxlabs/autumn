@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use domain::ExtensionId;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Task, TestSupportExt, Window,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, Styled, Task, TestSupportExt, Window,
     component::{
         ActiveTheme, Disableable, ThemeColor, WindowExt,
         button::{Button, ButtonVariants},
@@ -34,7 +34,8 @@ pub(crate) fn open_review(
     if queue.is_empty() {
         return;
     }
-    let sheet = cx.new(|cx| UpdateReviewSheet::new_review(store, queue, cx));
+    let window_handle = window.window_handle();
+    let sheet = cx.new(|cx| UpdateReviewSheet::new_review(store, queue, window_handle, cx));
     present_sheet(window, cx, sheet);
 }
 
@@ -147,6 +148,7 @@ impl UpdateReviewSheet {
     fn new_review(
         store: Entity<ExtensionsStore>,
         queue: Vec<ExtensionId>,
+        window: AnyWindowHandle,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let mut sheet = Self {
@@ -161,7 +163,7 @@ impl UpdateReviewSheet {
             busy: false,
             task: None,
         };
-        sheet.load_current_queue_item(cx);
+        sheet.load_current_queue_item(window, cx);
         sheet
     }
 
@@ -231,7 +233,7 @@ impl UpdateReviewSheet {
         sheet
     }
 
-    fn load_current_queue_item(&mut self, cx: &mut Context<'_, Self>) {
+    fn load_current_queue_item(&mut self, window: AnyWindowHandle, cx: &mut Context<'_, Self>) {
         let Some(id) = self.queue.get(self.queue_index).cloned() else {
             return;
         };
@@ -251,15 +253,32 @@ impl UpdateReviewSheet {
             .update(cx, |store, cx| store.review_update(&id, cx));
         self.task = Some(cx.spawn(async move |sheet, cx| {
             let result = review_task.await;
-            let _ = sheet.update(cx, |sheet, cx| {
-                sheet.task = None;
-                match result {
-                    Ok(review) => sheet.set_loaded_review(review, cx),
-                    Err(message) => sheet.state = SheetState::Error(message),
-                }
-                cx.notify();
-            });
+            let close = sheet
+                .update(cx, |sheet, cx| {
+                    sheet.task = None;
+                    match result {
+                        Ok(Some(review)) => sheet.set_loaded_review(review, cx),
+                        Ok(None) => return sheet.advance_queue(window, cx),
+                        Err(message) => sheet.state = SheetState::Error(message),
+                    }
+                    cx.notify();
+                    false
+                })
+                .unwrap_or(false);
+            if close {
+                let _ = window.update(cx, |_, window, cx| window.close_sheet(cx));
+            }
         }));
+    }
+
+    // Returns true once all queued offers have been visited.
+    fn advance_queue(&mut self, window: AnyWindowHandle, cx: &mut Context<'_, Self>) -> bool {
+        if self.kind != ReviewKind::UpdateQueue || self.queue_index + 1 >= self.queue.len() {
+            return true;
+        }
+        self.queue_index += 1;
+        self.load_current_queue_item(window, cx);
+        false
     }
 
     fn load_replace(&mut self, package: PreparedPackage, cx: &mut Context<'_, Self>) {
@@ -385,17 +404,7 @@ impl UpdateReviewSheet {
                     sheet.busy = false;
                     sheet.task = None;
                     match outcome {
-                        Ok(()) => {
-                            if sheet.kind == ReviewKind::UpdateQueue
-                                && sheet.queue_index + 1 < sheet.queue.len()
-                            {
-                                sheet.queue_index += 1;
-                                sheet.load_current_queue_item(cx);
-                                false
-                            } else {
-                                true
-                            }
-                        }
+                        Ok(()) => sheet.advance_queue(window_handle, cx),
                         Err(message) => {
                             sheet.action_error = Some(message);
                             cx.notify();

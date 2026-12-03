@@ -62,6 +62,9 @@ pub enum UpdateError {
     /// No earlier version is kept for this extension.
     #[error("{0} has no earlier version to roll back to")]
     NoRollback(ExtensionId),
+    /// The rollback slot changed after confirmation was opened.
+    #[error("the rollback version changed for {0}; review it again")]
+    RollbackChanged(ExtensionId),
     /// The reviewed candidate no longer matches the current offer, or its
     /// repository is no longer eligible; the user must review it again.
     #[error("the offer changed for {0}; review it again")]
@@ -602,8 +605,7 @@ impl Updates {
     /// writes the new one and its migrated settings in one transaction, then
     /// deletes cleared secrets. On failure nothing changes and the offer stays.
     ///
-    /// The caller stops the actor first, then purges the search cache, forgets
-    /// health and restarts it.
+    /// After success the caller replaces the old actor and purges its search cache.
     ///
     /// # Errors
     ///
@@ -686,8 +688,14 @@ impl Updates {
     ///
     /// # Errors
     ///
-    /// [`UpdateError::NoRollback`], or the error that stopped it.
-    pub async fn rollback(&self, id: &ExtensionId, now: SystemTime) -> Result<(), UpdateError> {
+    /// [`UpdateError::NoRollback`] if the slot is empty, [`UpdateError::RollbackChanged`]
+    /// if its version differs from the one confirmed, or the error that stopped it.
+    pub async fn rollback(
+        &self,
+        id: &ExtensionId,
+        expected_version: &str,
+        now: SystemTime,
+    ) -> Result<(), UpdateError> {
         let _serial = self.publication.lock().await;
         let slot = self
             .db
@@ -695,6 +703,9 @@ impl Updates {
             .rollback_slot(id)
             .await?
             .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+        if slot.version != expected_version {
+            return Err(UpdateError::RollbackChanged(id.clone()));
+        }
         let previous = Manifest::from_stored(&slot.manifest_json, &slot.payload)?;
         let (installed, _) = self.installed(id).await?;
         self.write(

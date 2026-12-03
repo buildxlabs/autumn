@@ -726,9 +726,13 @@ pub trait EngineServices: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Restores the version `id`'s last update replaced, with no review. The
+    /// Restores the expected version if it is still in the rollback slot. The
     /// default is a no-op for fakes.
-    fn rollback_extension(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn rollback_extension(
+        &self,
+        _id: ExtensionId,
+        _expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -1179,7 +1183,7 @@ impl Engine {
     }
 
     /// Runs an update step for `id`, then drops its cached search rows. The
-    /// cache is purged even when the step failed, since the lanes restarted.
+    /// cache is purged so subsequent searches reread the extension state.
     fn run_update(&self, id: ExtensionId, step: UpdateStep) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
         let auto_select = Arc::clone(&self.auto_select);
@@ -1955,8 +1959,12 @@ impl EngineServices for Engine {
         Box::pin(async move { Ok(extensions.skip_update(&id, &candidate.0).await?) })
     }
 
-    fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        self.run_update(id, UpdateStep::Rollback)
+    fn rollback_extension(
+        &self,
+        id: ExtensionId,
+        expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Rollback(expected_version))
     }
 
     fn replace_extension(

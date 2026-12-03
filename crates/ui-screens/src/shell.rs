@@ -7089,6 +7089,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_update_queue_skips_disabled_extensions_and_offers_that_vanish(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let mut disabled = extension_row("aardvark");
+        disabled.enabled = false;
+        let services = ExtensionServices::new(vec![
+            disabled,
+            extension_row("alpha"),
+            extension_row("beta"),
+            extension_row("gamma"),
+        ]);
+        let offers = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (ExtensionId::new(*id), "2.0.0".to_owned()))
+                .collect()
+        };
+        services.set_offers(offers(&["aardvark", "alpha", "beta", "gamma"]));
+        let (shell, _, _runtime) = open_installed(cx, &services);
+
+        let wait_for_review = |cx: &mut TestAppContext, name: &str, position: &str| {
+            let ready = |cx: &mut TestAppContext| {
+                let mut found = false;
+                shell.act(cx, |window, _| {
+                    let texts = gpui_kit::base::test_support::texts(window);
+                    found = texts.iter().any(|text| text.text().starts_with(name))
+                        && texts.iter().any(|text| text.text().contains(position));
+                });
+                found
+            };
+            for _ in 0..100 {
+                cx.run_until_parked();
+                if ready(cx) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(ready(cx), "expected {name} at {position}");
+        };
+
+        shell.click(cx, "extensions-review-updates");
+        wait_for_review(cx, "alpha ·", "Update 1 of 3");
+        services.set_offers(offers(&["aardvark", "alpha", "gamma"]));
+        shell.click(cx, "update-review-skip");
+        wait_for_review(cx, "gamma ·", "Update 3 of 3");
+        shell.click(cx, "update-review-skip");
+        wait_for_update_review_to_close(cx, &shell);
+        assert!(!shell.shows(cx, "extensions-updates-banner"));
+    }
+
+    #[gpui_kit::test]
     fn check_updates_button_surfaces_incompatible_pill_without_badge(cx: &mut TestAppContext) {
         use domain::ExtensionId;
         use ui_state::test_support::ExtensionServices;

@@ -16,7 +16,7 @@ use engine::{BoxFuture, EngineError, EngineServices};
 use extensions::{
     EntryProblem, EntryState, HostDiff, InstallOutcome, InstallSource, InstallSummary,
     MarketplaceEntry, RepositorySummary, SettingField, SettingKind, SettingsDiff, UpdateCheck,
-    UpdateReview, UpdateState,
+    UpdateError, UpdateReview, UpdateState,
 };
 use futures::channel::oneshot;
 use gpui_kit::{App, Context, EventEmitter, Task};
@@ -1092,7 +1092,7 @@ impl ExtensionsStore {
     pub fn sorted_offers(&self) -> Vec<ExtensionId> {
         self.sorted_installed()
             .into_iter()
-            .filter(|row| self.offers.contains_key(&row.id))
+            .filter(|row| row.enabled && self.offers.contains_key(&row.id))
             .map(|row| row.id.clone())
             .collect()
     }
@@ -1514,11 +1514,12 @@ impl ExtensionsStore {
     pub fn rollback(
         &mut self,
         id: &ExtensionId,
+        expected_version: String,
         cx: &mut Context<'_, Self>,
     ) -> Task<Result<(), String>> {
         let target = id.clone();
         self.run_confirmed(target.clone(), cx, move |services| {
-            services.rollback_extension(target)
+            services.rollback_extension(target, expected_version)
         })
     }
 
@@ -1562,19 +1563,28 @@ impl ExtensionsStore {
     }
 
     /// Fetches the diff, host changes and settings migration details for an
-    /// update offer (#316).
+    /// update offer (#316). Returns `None` when the offer has gone away.
     pub fn review_update(
         &self,
         id: &ExtensionId,
         cx: &mut Context<'_, Self>,
-    ) -> Task<Result<UpdateReviewView, String>> {
+    ) -> Task<Result<Option<UpdateReviewView>, String>> {
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return Task::ready(Err("update review service is unavailable".to_owned()));
         };
         let target = id.clone();
         cx.spawn(async move |_, cx| {
-            let review = call(cx, services.review_extension_update(target)).await?;
-            Ok(UpdateReviewView::from_engine(review))
+            call(
+                cx,
+                Box::pin(async move {
+                    match services.review_extension_update(target).await {
+                        Ok(review) => Ok(Some(UpdateReviewView::from_engine(review))),
+                        Err(EngineError::Update(UpdateError::NoOffer(_))) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                }),
+            )
+            .await
         })
     }
 
