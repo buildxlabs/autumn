@@ -495,7 +495,7 @@ impl PlaygroundStore {
         );
     }
 
-    /// Loads a validated JSON file into the scratch draft.
+    /// Loads the file as draft text so invalid JSON can be repaired in the editor.
     pub fn load_json(
         &mut self,
         path: impl Future<Output = Result<Option<PathBuf>, String>> + 'static,
@@ -504,13 +504,7 @@ impl PlaygroundStore {
         self.load_installed_task = None;
         self.file_operation(
             path,
-            |services, path| {
-                let json = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-                services
-                    .validate_scratch(&json)
-                    .map_err(|error| error.to_string())?;
-                Ok(json)
-            },
+            |_, path| std::fs::read_to_string(path).map_err(|error| error.to_string()),
             |store, json, cx| {
                 store.reset_settings();
                 store.refresh_manifest(json, cx);

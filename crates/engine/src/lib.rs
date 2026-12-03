@@ -1251,6 +1251,7 @@ impl EngineServices for Engine {
             Ok(Some(manifest.inline_json()))
         })
     }
+
     fn detail(&self, anilist_id: u32) -> BoxFuture<Result<Load<MediaDetail>, EngineError>> {
         let catalog = self.catalog.clone();
         Box::pin(async move { catalog.media(anilist_id).await.map_err(EngineError::from) })

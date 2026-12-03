@@ -5715,7 +5715,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn playground_exports_copies_and_loads_validated_json_without_secrets(cx: &mut TestAppContext) {
+    fn playground_exports_and_copies_validated_json_and_loads_drafts_without_secrets(
+        cx: &mut TestAppContext,
+    ) {
         use ui_state::test_support::ExtensionServices;
         let services = ExtensionServices::new(vec![extension_row("nyaa")]);
         let (shell, _runtime) = open_playground(cx, &services);
@@ -5738,7 +5740,13 @@ mod tests {
         let path = dir.path().join("scratch.json");
         shell.click(cx, "playground-export");
         assert!(cx.did_prompt_for_new_path());
-        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(
+                directory,
+                std::env::home_dir().unwrap_or_else(std::env::temp_dir)
+            );
+            Some(path.clone())
+        });
         wait_for_rendered_text(&shell, cx, "Exported JSON");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), clipboard);
 
@@ -5751,7 +5759,14 @@ mod tests {
         wait_for_rendered_text(&shell, cx, "Imported package");
         assert_eq!(services.calls(), []);
 
-        type_playground_package(&shell, cx, "broken JSON");
+        std::fs::write(&path, "broken JSON").unwrap();
+        shell.click(cx, "playground-load");
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        wait_for_rendered_text(&shell, cx, "Enter valid package JSON");
+        assert_eq!(
+            copy_editor_text(&shell, cx, "playground-editor"),
+            "broken JSON"
+        );
         let before = cx.read_from_clipboard().and_then(|item| item.text());
         shell.click(cx, "playground-copy");
         wait_for_rendered_text(&shell, cx, "expected value");
@@ -5759,6 +5774,41 @@ mod tests {
             cx.read_from_clipboard().and_then(|item| item.text()),
             before
         );
+    }
+
+    #[gpui_kit::test]
+    fn playground_choosing_the_keychain_clears_the_masked_input(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let id = ExtensionId::new("nyaa");
+        let services = ExtensionServices::new(vec![extension_row("nyaa")]);
+        services.set_playground_package(id.clone(), playground_package_with_secret());
+        let mut token = ui_state::SettingFieldView::new(
+            "token",
+            "Test token",
+            ui_state::SettingKindView::Secret,
+            ui_state::SettingValueView::Unset,
+        );
+        token.secret_set = true;
+        services.set_settings(
+            id,
+            ui_state::ExtensionSettingsView::new(vec![token], vec![], false),
+        );
+        let (shell, _, _runtime) = open_installed(cx, &services);
+        shell.act(cx, |window, _| window.activate_window());
+        shell.click(cx, "extension-more-nyaa");
+        shell.pick(cx, 1);
+        wait_for_rendered_text(&shell, cx, "Test token");
+
+        type_in_field(&shell, cx, "playground-setting-token", "obsolete-token");
+        shell.click(cx, "playground-keychain-token");
+        shell.click(cx, "playground-setting-token");
+        shell.input(cx, "secret-run-token");
+        type_in_field(&shell, cx, "playground-keyword", "keychain-check");
+        shell.click(cx, "playground-run");
+        wait_for_rendered_text(&shell, cx, "keychain-check from Scratch");
+        assert!(services.playground_received_test_secret());
     }
 
     #[gpui_kit::test]

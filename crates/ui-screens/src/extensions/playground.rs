@@ -1,6 +1,6 @@
 //! Scratch provider editing, run controls and telemetry for the Extensions screen.
 
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -215,7 +215,8 @@ fn file_actions(store: &Entity<PlaygroundStore>) -> [AnyElement; 3] {
         Button::new("playground-export")
             .label("Export JSON")
             .on_click(move |_, _, cx| {
-                let path = cx.prompt_for_new_path(Path::new("."), Some("extension.json"));
+                let directory = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
+                let path = cx.prompt_for_new_path(&directory, Some("extension.json"));
                 export.update(cx, |store, cx| {
                     store.export_json(
                         async move {
@@ -269,7 +270,7 @@ fn field_input(
     update: impl Fn(String, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
+) -> (AnyElement, Entity<InputState>) {
     let id = id.into();
     let label = label.into();
     let state_id = SharedString::from(format!("{id}-state-{revision}"));
@@ -299,14 +300,16 @@ fn field_input(
         }
         state.update(cx, |state, _| state.value = Some(value.to_owned()));
     }
-    div()
+    let focus = input.clone();
+    let element = div()
         .id(id)
         .test_support()
         .child(Input::new(&input).aria_label(label))
         .on_click(move |_, window, cx| {
-            input.update(cx, |input, cx| input.focus(window, cx));
+            focus.update(cx, |input, cx| input.focus(window, cx));
         })
-        .into_any_element()
+        .into_any_element();
+    (element, input)
 }
 
 fn query_input(
@@ -320,7 +323,7 @@ fn query_input(
     let mut query = store.read(cx).query().clone();
     let value = field(&mut query);
     let store = store.clone();
-    let input = field_input(
+    let (input, _) = field_input(
         id,
         label,
         Some(value),
@@ -575,7 +578,7 @@ fn setting_input(
                 SettingValueView::Number(value) => value.to_string(),
                 _ => String::new(),
             };
-            control = control.child(field_input(
+            let (input, _) = field_input(
                 id,
                 label,
                 Some(&value),
@@ -585,7 +588,8 @@ fn setting_input(
                 },
                 window,
                 cx,
-            ));
+            );
+            control = control.child(input);
         }
     }
     control.children(
@@ -608,7 +612,7 @@ fn secret_setting_input(
     let can_use = store.read(cx).can_use_installed_secret(field);
     let selected = store.read(cx).uses_installed_secret(&key);
     let revision = store.read(cx).package_revision();
-    let input = field_input(
+    let (input, secret) = field_input(
         id,
         label,
         None,
@@ -635,7 +639,8 @@ fn secret_setting_input(
                 } else {
                     "Use installed keychain secret"
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
+                    secret.update(cx, |input, cx| input.set_value("", window, cx));
                     store.update(cx, |store, cx| store.use_installed_secret(&key, cx));
                 })
         }))

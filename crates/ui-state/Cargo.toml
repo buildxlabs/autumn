@@ -26,7 +26,7 @@ search.workspace         = true
 serde_json.workspace     = true
 settings.workspace       = true
 thiserror.workspace      = true
-tokio                    = { features = [ "rt" ], workspace = true }
+tokio                    = { features = [ "rt", "sync" ], workspace = true }
 tracing.workspace        = true
 tracker.workspace        = true
 
