@@ -750,6 +750,8 @@ impl Repositories {
                 .repositories()
                 .record_install(&manifest.id, repository)
                 .await?;
+        } else {
+            self.db.repositories().forget_install(&manifest.id).await?;
         }
         Ok(manifest)
     }

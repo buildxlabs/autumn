@@ -247,6 +247,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_0026_drops_a_stale_repository_marker() {
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-0026.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::migrate!().run_to(25, &pool).await.unwrap();
+
+        // A manifest-URL install replaced a repository install without
+        // clearing the old marker. The slot must not inherit that repository.
+        let id = ExtensionId::new("stale-ext");
+        sqlx::query(
+            "INSERT INTO extensions (id, origin_url, version, type, runtime,
+                                     manifest_json, payload, installed_at, updated_at)
+             VALUES (?, ?, '1.0.0', 'torrent-provider', 'luau', '{}', '-- old', 1, 1)",
+        )
+        .bind(id.as_str())
+        .bind("https://manifest.example/m.json")
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO repository_installs (extension_id, repository_url) VALUES (?, ?)")
+            .bind(id.as_str())
+            .bind("https://repo.example/index.json")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let markers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM repository_installs WHERE extension_id = ?")
+                .bind(id.as_str())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(markers, 0, "the stale marker was dropped");
+        drop(pool);
+
+        let db = Db::open(&path).await.unwrap();
+        let mut next = package("2.0.0");
+        next.id = id.clone();
+        next.origin_url = "https://manifest.example/m.json".to_owned();
+        db.extension_updates()
+            .apply(
+                &next,
+                &BTreeMap::new(),
+                Rollback::Snapshot { repository: None },
+                at(3),
+            )
+            .await
+            .unwrap();
+        let slot_repository: Option<String> =
+            sqlx::query_scalar("SELECT rollback_repository_url FROM extensions WHERE id = ?")
+                .bind(id.as_str())
+                .fetch_optional(db.extension_updates().pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(
+            slot_repository, None,
+            "the slot has no repository provenance"
+        );
+    }
+
+    #[tokio::test]
     async fn an_update_snapshots_the_old_package_and_a_rollback_consumes_it() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("autumn.db")).await.unwrap();
@@ -323,6 +391,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            db.repositories().installs().await.unwrap().is_empty(),
+            "a manifest URL update clears the old repository marker"
+        );
         sqlx::query(
             "CREATE TRIGGER refuse_marker BEFORE INSERT ON repository_installs
              BEGIN SELECT RAISE(ABORT, 'refused'); END",
