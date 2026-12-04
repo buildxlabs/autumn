@@ -49,8 +49,11 @@ pub use entry_torrent::{
     EntryTorrentStore, IN_LIBRARY, TorrentEpisode, TorrentRowState, TorrentStage, WATCHED,
 };
 pub use extensions_store::{
-    ExtensionNotice, ExtensionSettingsView, ExtensionSummary, ExtensionsStore, RepositoryInfo,
-    SettingFieldView, SettingKindView, SettingValueView,
+    ExtensionNotice, ExtensionSettingsView, ExtensionSummary, ExtensionsStore, HostChanges,
+    InstallOrigin, InstallPreparation, InstallPreview, InstallSettingField, MarketplaceItem,
+    MarketplaceItemState, PayloadDiffView, PreparedPackage, RepositoryInfo, RepositoryVisibility,
+    ReviewedUpdateCandidate, SettingFieldView, SettingKindView, SettingValueView, SettingsChanges,
+    UpdateReviewView,
 };
 pub use incoming_store::{IncomingFile, IncomingReview, IncomingStore, ReviewState};
 pub use library_explorer::{ExplorerFilter, ExplorerRow, LibraryExplorerStore};

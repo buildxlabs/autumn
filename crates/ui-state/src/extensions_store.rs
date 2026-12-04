@@ -8,12 +8,18 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::SystemTime,
 };
 
 use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
-use engine::{EngineError, EngineServices};
-use futures::future::BoxFuture;
-use gpui_kit::{Context, EventEmitter, Task};
+use engine::{BoxFuture, EngineError, EngineServices};
+use extensions::{
+    EntryProblem, EntryState, HostDiff, InstallOutcome, InstallSource, InstallSummary,
+    MarketplaceEntry, RepositorySummary, SettingField, SettingKind, SettingsDiff, UpdateCheck,
+    UpdateError, UpdateReview, UpdateState,
+};
+use futures::channel::oneshot;
+use gpui_kit::{App, Context, EventEmitter, Task};
 
 use crate::{BadgeTone, entry_store::call};
 
@@ -58,6 +64,8 @@ pub struct ExtensionSummary {
     pub extension_type: String,
     /// Hosts the extension may contact, from `permissions.hosts`.
     pub declared_hosts: Vec<String>,
+    /// Previous version kept in the one-step rollback slot, if any.
+    pub rollback_version: Option<String>,
 }
 
 impl ExtensionSummary {
@@ -86,6 +94,7 @@ impl ExtensionSummary {
             license: None,
             extension_type: "torrent-provider".to_owned(),
             declared_hosts: Vec::new(),
+            rollback_version: None,
         }
     }
 
@@ -106,6 +115,7 @@ impl ExtensionSummary {
             license: row.license,
             extension_type: row.extension_type,
             declared_hosts: row.declared_hosts,
+            rollback_version: row.rollback_version,
         }
     }
 }
@@ -123,7 +133,7 @@ impl SettingsWrite {
         self,
         services: &dyn EngineServices,
         id: ExtensionId,
-    ) -> BoxFuture<'static, Result<(), EngineError>> {
+    ) -> BoxFuture<Result<(), EngineError>> {
         match self {
             Self::Setting(key, change) => services.save_extension_settings(id, vec![(key, change)]),
             Self::AddHost(host) => services.add_extension_lan_host(id, host),
@@ -137,18 +147,36 @@ struct SettingsWrites {
     _task: Task<()>,
 }
 
-/// The installed extensions, their health and their pending update offers.
+/// The installed extensions, their health, repositories, Marketplace
+/// listings and pending update offers.
 pub struct ExtensionsStore {
     services: Option<Arc<dyn EngineServices>>,
     installed: Vec<ExtensionSummary>,
     /// The offered version per extension with a compatible, unskipped
     /// update or replace waiting for review.
     offers: HashMap<ExtensionId, String>,
-    /// The added repositories' URLs and display names, for row origins and
-    /// the Repositories count.
+    /// Extensions whose latest remote version needs a newer Autumn (#316).
+    incompatible_offers: HashMap<ExtensionId, String>,
+    /// When the user last completed an update check, if known.
+    last_update_check: Option<SystemTime>,
+    /// Whether an explicit update check is currently running.
+    checking_updates: bool,
+    /// Active explicit update-check task.
+    update_check_task: Option<Task<()>>,
+    /// The added repositories' URLs, names, status and entry counts.
     repositories: Vec<RepositoryInfo>,
+    /// Listings from shown repositories.
+    marketplace: Vec<MarketplaceItem>,
+    marketplace_loading: bool,
+    marketplace_error: Option<String>,
+    marketplace_refresh_error: Option<String>,
+    marketplace_requested: bool,
+    marketplace_refresh: Option<Task<()>>,
     load: Option<Task<()>>,
+    snapshot_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     commands: HashMap<ExtensionId, Task<()>>,
+    confirmed: HashMap<ExtensionId, Task<()>>,
+    repo_commands: HashMap<String, Task<()>>,
     error: Option<String>,
     /// Health events received since the current refresh started.
     health_during_load: Option<HealthUpdates>,
@@ -162,13 +190,764 @@ pub struct ExtensionsStore {
     settings_errors: HashMap<ExtensionId, String>,
 }
 
-/// An added repository index, as shown on extension rows and the count.
+/// Whether a repository participates in Marketplace browsing and update checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepositoryVisibility {
+    /// Include the repository.
+    Shown,
+    /// Keep it added while excluding its listings.
+    Hidden,
+}
+
+/// An added repository index, as shown on extension rows and the
+/// Repositories tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepositoryInfo {
     /// The normalized index URL extensions were installed from.
     pub url: String,
     /// The index's `name`, once a fetch succeeded.
     pub name: Option<String>,
+    /// Whether its entries are hidden from the Marketplace and update checks.
+    pub hidden: bool,
+    /// When the cached index was last successfully refreshed, if known.
+    pub refreshed_at: Option<SystemTime>,
+    /// Why the last refresh failed; cached entries are then stale.
+    pub error: Option<String>,
+    /// How many entries the cached index lists.
+    pub entries: usize,
+}
+
+impl RepositoryInfo {
+    /// A visible, unrefreshed repository summary with no cached entries.
+    #[must_use]
+    pub fn new(url: impl Into<String>, name: Option<String>) -> Self {
+        Self {
+            url: url.into(),
+            name,
+            hidden: false,
+            refreshed_at: None,
+            error: None,
+            entries: 0,
+        }
+    }
+
+    /// Marks the repository as hidden from the Marketplace.
+    #[must_use]
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+
+    /// Sets the last refresh timestamp.
+    #[must_use]
+    pub fn with_refreshed_at(mut self, at: Option<SystemTime>) -> Self {
+        self.refreshed_at = at;
+        self
+    }
+
+    /// Sets the last refresh error.
+    #[must_use]
+    pub fn with_error(mut self, error: Option<String>) -> Self {
+        self.error = error;
+        self
+    }
+
+    /// Sets the cached entry count.
+    #[must_use]
+    pub fn with_entries(mut self, entries: usize) -> Self {
+        self.entries = entries;
+        self
+    }
+
+    fn from_engine(row: RepositorySummary) -> Self {
+        Self {
+            url: row.url,
+            name: row.name,
+            hidden: row.hidden,
+            refreshed_at: row.refreshed_at,
+            error: row.error,
+            entries: row.entries,
+        }
+    }
+}
+
+/// One Marketplace entry's state against what is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MarketplaceItemState {
+    /// Not installed; it can be installed.
+    Installable,
+    /// Installed from this repository at `version`.
+    Installed {
+        /// The installed version.
+        version: String,
+    },
+    /// Installed from this repository, which lists a newer version.
+    UpdateAvailable {
+        /// The installed version.
+        installed: String,
+    },
+    /// An extension with this id is installed from another origin.
+    OtherOrigin {
+        /// Where the installed extension came from.
+        origin: String,
+    },
+    /// This version of Autumn cannot run the extension.
+    Incompatible {
+        /// Why it cannot run.
+        reason: String,
+    },
+    /// The entry's manifest is invalid and stays hidden.
+    Invalid {
+        /// Why it is invalid.
+        reason: String,
+    },
+}
+
+/// One extension listed in the Marketplace tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MarketplaceItem {
+    /// The repository's normalized URL.
+    pub repository: String,
+    /// The repository's display name, if known.
+    pub repository_name: Option<String>,
+    /// The entry's `id`, when readable.
+    pub id: Option<String>,
+    /// The entry's `name`, when readable.
+    pub name: Option<String>,
+    /// The entry's `version`, when readable.
+    pub version: Option<String>,
+    /// The entry's `author`, when readable.
+    pub author: Option<String>,
+    /// The entry's `description`.
+    pub description: Option<String>,
+    /// The entry's `runtime`, when readable.
+    pub runtime: Option<String>,
+    /// Whether it can be installed, updated, replaced or is unavailable.
+    pub state: MarketplaceItemState,
+    /// Why the repository's last refresh failed, when cached listings are stale.
+    pub stale: Option<String>,
+}
+
+impl MarketplaceItem {
+    /// A Marketplace entry with optional metadata defaulted to `None`.
+    #[must_use]
+    pub fn new(
+        repository: impl Into<String>,
+        id: Option<String>,
+        name: Option<String>,
+        state: MarketplaceItemState,
+    ) -> Self {
+        Self {
+            repository: repository.into(),
+            repository_name: None,
+            id,
+            name,
+            version: None,
+            author: None,
+            description: None,
+            runtime: None,
+            state,
+            stale: None,
+        }
+    }
+
+    /// Sets the repository display name.
+    #[must_use]
+    pub fn with_repository_name(mut self, name: Option<String>) -> Self {
+        self.repository_name = name;
+        self
+    }
+
+    /// Sets the version string.
+    #[must_use]
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Sets the author name.
+    #[must_use]
+    pub fn with_author(mut self, author: Option<String>) -> Self {
+        self.author = author;
+        self
+    }
+
+    /// Sets the description.
+    #[must_use]
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
+    /// Sets the runtime label (`luau` or `declarative`).
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Option<String>) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Sets the stale error reason.
+    #[must_use]
+    pub fn with_stale(mut self, stale: Option<String>) -> Self {
+        self.stale = stale;
+        self
+    }
+
+    fn from_engine(entry: MarketplaceEntry) -> Self {
+        let state = match entry.state {
+            EntryState::Installable => MarketplaceItemState::Installable,
+            EntryState::Installed { version } => MarketplaceItemState::Installed { version },
+            EntryState::UpdateAvailable { installed } => {
+                MarketplaceItemState::UpdateAvailable { installed }
+            }
+            EntryState::OtherOrigin { origin } => MarketplaceItemState::OtherOrigin { origin },
+            EntryState::Unavailable(EntryProblem::Incompatible(reason)) => {
+                MarketplaceItemState::Incompatible { reason }
+            }
+            EntryState::Unavailable(EntryProblem::Invalid(reason)) => {
+                MarketplaceItemState::Invalid { reason }
+            }
+            _ => MarketplaceItemState::Invalid {
+                reason: "unsupported entry state".to_owned(),
+            },
+        };
+        Self {
+            repository: entry.repository,
+            repository_name: entry.repository_name,
+            id: entry.id,
+            name: entry.name,
+            version: entry.version,
+            author: entry.author,
+            description: entry.description,
+            runtime: entry.runtime,
+            state,
+            stale: entry.stale,
+        }
+    }
+}
+
+/// Where an install request comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InstallOrigin {
+    /// An entry of an added repository.
+    RepositoryEntry {
+        /// The repository's URL.
+        repository: String,
+        /// The entry's `id`.
+        id: String,
+    },
+    /// A direct HTTPS manifest URL.
+    ManifestUrl(String),
+}
+
+impl InstallOrigin {
+    /// Targets a repository entry by repository URL and extension id.
+    #[must_use]
+    pub fn repository_entry(repository: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::RepositoryEntry {
+            repository: repository.into(),
+            id: id.into(),
+        }
+    }
+
+    /// Targets a direct HTTPS manifest URL.
+    #[must_use]
+    pub fn manifest_url(url: impl Into<String>) -> Self {
+        Self::ManifestUrl(url.into())
+    }
+
+    fn into_engine(self) -> InstallSource {
+        match self {
+            Self::RepositoryEntry { repository, id } => InstallSource::Entry { repository, id },
+            Self::ManifestUrl(url) => InstallSource::ManifestUrl(url),
+        }
+    }
+}
+
+/// A setting field listed in the install summary dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InstallSettingField {
+    /// The setting key.
+    pub key: String,
+    /// The display label shown in the summary.
+    pub label: String,
+    /// Whether the extension requires this setting to run.
+    pub required: bool,
+    /// Whether the setting is a secret stored in the OS keychain.
+    pub secret: bool,
+}
+
+impl InstallSettingField {
+    /// Creates an optional, non-secret install-summary setting entry.
+    #[must_use]
+    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            required: false,
+            secret: false,
+        }
+    }
+
+    /// Marks the setting as required.
+    #[must_use]
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+
+    /// Marks the setting as a keychain-backed secret.
+    #[must_use]
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    fn from_engine(field: &SettingField) -> Self {
+        Self {
+            key: field.key.clone(),
+            label: field.label.clone(),
+            required: field.required,
+            secret: matches!(field.kind, SettingKind::Secret),
+        }
+    }
+}
+
+/// What the install confirmation dialog displays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InstallPreview {
+    /// The manifest slug.
+    pub id: ExtensionId,
+    /// The display name.
+    pub name: String,
+    /// The semantic version.
+    pub version: String,
+    /// The author.
+    pub author: String,
+    /// The repository index URL or manifest URL.
+    pub origin_url: String,
+    /// The repository's display name, when installed from a known repository.
+    pub repository_name: Option<String>,
+    /// What the extension provides, such as `torrent-provider`.
+    pub kind: String,
+    /// `luau` or `declarative`.
+    pub runtime: String,
+    /// Declared hosts the extension may contact.
+    pub hosts: Vec<String>,
+    /// Declared settings fields.
+    pub settings: Vec<InstallSettingField>,
+    /// Whether installing leaves at least one required setting unset.
+    pub needs_configuration: bool,
+}
+
+impl InstallPreview {
+    /// Builds an install preview for tests and UI previews.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "view model constructor mirrors all summary fields"
+    )]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        author: impl Into<String>,
+        origin_url: impl Into<String>,
+        repository_name: Option<String>,
+        kind: impl Into<String>,
+        runtime: impl Into<String>,
+        hosts: Vec<String>,
+        settings: Vec<InstallSettingField>,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            version: version.into(),
+            author: author.into(),
+            origin_url: origin_url.into(),
+            repository_name,
+            kind: kind.into(),
+            runtime: runtime.into(),
+            hosts,
+            settings,
+            needs_configuration: false,
+        }
+    }
+
+    /// Marks that installing this extension requires configuration before it runs.
+    #[must_use]
+    pub fn with_needs_configuration(mut self) -> Self {
+        self.needs_configuration = true;
+        self
+    }
+
+    fn from_engine(summary: &InstallSummary, repository_name: Option<String>) -> Self {
+        let needs_configuration = summary.settings.iter().any(requires_input);
+        Self {
+            id: summary.id.clone(),
+            name: summary.name.clone(),
+            version: summary.version.clone(),
+            author: summary.author.clone(),
+            origin_url: summary.origin_url.clone(),
+            repository_name,
+            kind: summary.kind.clone(),
+            runtime: summary.runtime.clone(),
+            hosts: summary.hosts.clone(),
+            settings: summary
+                .settings
+                .iter()
+                .map(InstallSettingField::from_engine)
+                .collect(),
+            needs_configuration,
+        }
+    }
+}
+
+fn requires_input(field: &SettingField) -> bool {
+    if !field.required {
+        return false;
+    }
+    match &field.kind {
+        SettingKind::Text { default } | SettingKind::Select { default, .. } => default.is_none(),
+        SettingKind::Number { default, .. } => default.is_none(),
+        SettingKind::Toggle { default } => default.is_none(),
+        _ => true,
+    }
+}
+
+/// A validated, loaded package ready to install once confirmed.
+#[derive(Debug, Clone)]
+pub struct PreparedPackage {
+    /// What the install summary dialog displays.
+    pub preview: InstallPreview,
+    inner: extensions::PreparedInstall,
+}
+
+/// What preparing an install produced.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum InstallPreparation {
+    /// Ready to install once the user confirms.
+    Ready(PreparedPackage),
+    /// An extension with this id is already installed from another origin.
+    NeedsReplace {
+        /// The package that would replace the existing extension.
+        package: PreparedPackage,
+        /// The currently installed extension's origin URL.
+        installed_origin: String,
+    },
+}
+
+/// The opaque handle a review sheet passes back to apply or skip a candidate.
+/// It carries the version, origin and digest the user actually reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedUpdateCandidate(engine::ReviewedCandidate);
+
+/// A bounded payload diff prepared with the review, off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PayloadDiffView {
+    /// A unified patch, empty when the payload exceeded the diff budget.
+    pub patch: String,
+    /// Lines added by the candidate.
+    pub additions: usize,
+    /// Lines removed by the installed version.
+    pub deletions: usize,
+    /// Whether the patch was skipped and a changed-line count is shown.
+    pub too_large: bool,
+}
+
+/// Host permission differences between an installed extension and an update.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HostChanges {
+    /// New host patterns added by the update.
+    pub added: Vec<String>,
+    /// Host patterns widened to a wildcard, as `(old, new)`.
+    pub widened: Vec<(String, String)>,
+    /// Host patterns removed by the update.
+    pub removed: Vec<String>,
+}
+
+impl HostChanges {
+    /// Creates host changes with explicit added, widened and removed lists.
+    #[must_use]
+    pub fn new(added: Vec<String>, widened: Vec<(String, String)>, removed: Vec<String>) -> Self {
+        Self {
+            added,
+            widened,
+            removed,
+        }
+    }
+
+    /// Whether there are no declared host changes at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.widened.is_empty() && self.removed.is_empty()
+    }
+
+    /// Whether any new or widened host requires fresh user consent.
+    #[must_use]
+    pub fn has_new_or_widened(&self) -> bool {
+        !self.added.is_empty() || !self.widened.is_empty()
+    }
+
+    fn from_engine(hosts: HostDiff) -> Self {
+        Self {
+            added: hosts.added,
+            widened: hosts.widened,
+            removed: hosts.removed,
+        }
+    }
+}
+
+/// Settings-schema differences shown in the update review sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SettingsChanges {
+    /// New `required` settings keys with no default.
+    pub added_required: Vec<String>,
+    /// Settings keys removed by the update.
+    pub removed: Vec<String>,
+    /// Settings keys whose type changed so values are cleared.
+    pub retyped: Vec<String>,
+    /// Secret keys whose keychain entries are cleared.
+    pub secrets_cleared: Vec<String>,
+}
+
+impl SettingsChanges {
+    /// Whether there are no settings-schema changes at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_required.is_empty()
+            && self.removed.is_empty()
+            && self.retyped.is_empty()
+            && self.secrets_cleared.is_empty()
+    }
+
+    /// Sets the `added_required` keys.
+    #[must_use]
+    pub fn with_added_required(mut self, keys: Vec<String>) -> Self {
+        self.added_required = keys;
+        self
+    }
+
+    /// Sets the `removed` keys.
+    #[must_use]
+    pub fn with_removed(mut self, keys: Vec<String>) -> Self {
+        self.removed = keys;
+        self
+    }
+
+    /// Sets the `retyped` keys.
+    #[must_use]
+    pub fn with_retyped(mut self, keys: Vec<String>) -> Self {
+        self.retyped = keys;
+        self
+    }
+
+    /// Sets the `secrets_cleared` keys.
+    #[must_use]
+    pub fn with_secrets_cleared(mut self, keys: Vec<String>) -> Self {
+        self.secrets_cleared = keys;
+        self
+    }
+
+    fn from_engine(settings: SettingsDiff) -> Self {
+        Self {
+            added_required: settings.added_required,
+            removed: settings.removed,
+            retyped: settings.retyped,
+            secrets_cleared: settings.secrets_cleared,
+        }
+    }
+}
+
+/// Everything the update or replace review sheet presents before applying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateReviewView {
+    /// The extension id.
+    pub id: ExtensionId,
+    /// Display name from the candidate manifest.
+    pub name: String,
+    /// Currently installed version.
+    pub from_version: String,
+    /// Candidate version to install.
+    pub to_version: String,
+    /// Candidate manifest `api_version`.
+    pub api_version: u32,
+    /// Candidate manifest runtime (`luau` or `declarative`).
+    pub runtime: String,
+    /// Candidate origin URL.
+    pub origin_url: String,
+    /// Display name of the repository carrying the update, when known.
+    pub repository: Option<String>,
+    /// Candidate release `notes`, if any.
+    pub notes: Option<String>,
+    /// Present for cross-origin replacements as `(old_origin, new_origin)`.
+    pub origin_change: Option<(String, String)>,
+    /// Host permission changes.
+    pub hosts: HostChanges,
+    /// Settings-schema changes.
+    pub settings: SettingsChanges,
+    /// Previous payload text (Luau source or declarative JSON).
+    pub old_payload: String,
+    /// New payload text (Luau source or declarative JSON).
+    pub new_payload: String,
+    /// The handle apply and skip must present at commit time.
+    pub candidate: ReviewedUpdateCandidate,
+    /// The bounded diff of the two payloads.
+    pub diff: PayloadDiffView,
+}
+
+impl UpdateReviewView {
+    /// Builds a clean review model for tests, defaulting unchanged fields.
+    #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        from_version: impl Into<String>,
+        to_version: impl Into<String>,
+    ) -> Self {
+        let to_version = to_version.into();
+        let candidate = ReviewedUpdateCandidate(
+            UpdateReview::for_test(&id, "", "", to_version.clone())
+                .candidate
+                .into(),
+        );
+        Self {
+            id,
+            name: name.into(),
+            from_version: from_version.into(),
+            to_version,
+            api_version: 1,
+            runtime: "luau".to_owned(),
+            origin_url: String::new(),
+            repository: None,
+            notes: None,
+            origin_change: None,
+            hosts: HostChanges::default(),
+            settings: SettingsChanges::default(),
+            old_payload: String::new(),
+            new_payload: String::new(),
+            candidate,
+            diff: PayloadDiffView::default(),
+        }
+    }
+
+    /// Sets the repository name and origin URL.
+    #[must_use]
+    pub fn with_origin(
+        mut self,
+        origin_url: impl Into<String>,
+        repository: Option<String>,
+    ) -> Self {
+        self.origin_url = origin_url.into();
+        self.repository = repository;
+        self
+    }
+
+    /// Sets `api_version`.
+    #[must_use]
+    pub fn with_api_version(mut self, api_version: u32) -> Self {
+        self.api_version = api_version;
+        self
+    }
+
+    /// Sets the runtime (`"luau"` or `"declarative"`).
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: impl Into<String>) -> Self {
+        self.runtime = runtime.into();
+        self
+    }
+
+    /// Sets release notes.
+    #[must_use]
+    pub fn with_notes(mut self, notes: Option<String>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    /// Sets the origin change banner `(old, new)`.
+    #[must_use]
+    pub fn with_origin_change(mut self, origin_change: Option<(String, String)>) -> Self {
+        self.origin_change = origin_change;
+        self
+    }
+
+    /// Sets host permission changes.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: HostChanges) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    /// Sets settings-schema changes.
+    #[must_use]
+    pub fn with_settings(mut self, settings: SettingsChanges) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Sets old and new payload text.
+    #[must_use]
+    pub fn with_payloads(
+        mut self,
+        old_payload: impl Into<String>,
+        new_payload: impl Into<String>,
+    ) -> Self {
+        self.old_payload = old_payload.into();
+        self.new_payload = new_payload.into();
+        self
+    }
+
+    /// Sets the reviewed candidate handle, for resolved offers and tests.
+    #[must_use]
+    pub fn with_candidate(mut self, candidate: ReviewedUpdateCandidate) -> Self {
+        self.candidate = candidate;
+        self
+    }
+
+    /// Sets a prepared payload diff, for precomputed reviews and tests.
+    #[must_use]
+    pub fn with_diff(mut self, diff: PayloadDiffView) -> Self {
+        self.diff = diff;
+        self
+    }
+
+    fn from_engine(review: UpdateReview) -> Self {
+        Self {
+            id: review.id,
+            name: review.name,
+            from_version: review.from_version,
+            to_version: review.to_version,
+            api_version: review.api_version,
+            runtime: review.runtime,
+            origin_url: review.origin_url,
+            repository: review.repository,
+            notes: review.notes,
+            origin_change: review.origin_change,
+            hosts: HostChanges::from_engine(review.hosts),
+            settings: SettingsChanges::from_engine(review.settings),
+            old_payload: review.old_payload,
+            new_payload: review.new_payload,
+            candidate: ReviewedUpdateCandidate(review.candidate.into()),
+            diff: PayloadDiffView {
+                patch: review.diff.patch,
+                additions: review.diff.additions,
+                deletions: review.diff.deletions,
+                too_large: review.diff.too_large,
+            },
+        }
+    }
 }
 
 /// What the screen needs to know happened, beyond the store's contents.
@@ -225,9 +1004,22 @@ impl ExtensionsStore {
             services: None,
             installed: Vec::new(),
             offers: HashMap::new(),
+            incompatible_offers: HashMap::new(),
+            last_update_check: None,
+            checking_updates: false,
+            update_check_task: None,
             repositories: Vec::new(),
+            marketplace: Vec::new(),
+            marketplace_loading: false,
+            marketplace_error: None,
+            marketplace_refresh_error: None,
+            marketplace_requested: false,
+            marketplace_refresh: None,
             load: None,
+            snapshot_waiters: Vec::new(),
             commands: HashMap::new(),
+            confirmed: HashMap::new(),
+            repo_commands: HashMap::new(),
             error: None,
             health_during_load: None,
             settings: HashMap::new(),
@@ -275,6 +1067,34 @@ impl ExtensionsStore {
     #[must_use]
     pub fn offer(&self, id: &ExtensionId) -> Option<&str> {
         self.offers.get(id).map(String::as_str)
+    }
+
+    /// Reason an available newer version cannot run on this Autumn build (#316).
+    #[must_use]
+    pub fn incompatible_offer(&self, id: &ExtensionId) -> Option<&str> {
+        self.incompatible_offers.get(id).map(String::as_str)
+    }
+
+    /// When update checks last finished, if checked in this session.
+    #[must_use]
+    pub fn last_update_check(&self) -> Option<SystemTime> {
+        self.last_update_check
+    }
+
+    /// Whether an update check is currently running.
+    #[must_use]
+    pub fn checking_updates(&self) -> bool {
+        self.checking_updates
+    }
+
+    /// Extension ids with pending compatible update offers, in screen order.
+    #[must_use]
+    pub fn sorted_offers(&self) -> Vec<ExtensionId> {
+        self.sorted_installed()
+            .into_iter()
+            .filter(|row| row.enabled && self.offers.contains_key(&row.id))
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     /// The added repositories, for the row origin line and the count.
@@ -343,20 +1163,30 @@ impl ExtensionsStore {
         (count, tone)
     }
 
-    /// Loads the installed list and the update offers. A newer load cancels
-    /// an older one.
+    /// Reloads extension and repository state. A newer snapshot supersedes an older one.
     pub fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
+        let load_marketplace = self.marketplace_requested;
+        self.marketplace_loading = load_marketplace;
         self.health_during_load = Some(HashMap::new());
+        cx.notify();
+
         self.load = Some(cx.spawn(async move |store, cx| {
+            let marketplace = if load_marketplace {
+                Some(call(cx, services.marketplace()).await)
+            } else {
+                None
+            };
             let installed = call(cx, services.installed_extensions()).await;
             let offers = call(cx, services.extension_update_offers()).await;
             let repositories = call(cx, services.repositories()).await;
             let _ = store.update(cx, |store, cx| {
                 let mut health = store.health_during_load.take().unwrap_or_default();
-                match installed.and_then(|installed| Ok((installed, offers?))) {
+                let snapshot = installed.and_then(|installed| Ok((installed, offers?)));
+                let outcome = snapshot.as_ref().map(|_| ()).map_err(Clone::clone);
+                match snapshot {
                     Ok((installed, offers)) => {
                         store.installed = installed
                             .into_iter()
@@ -377,15 +1207,301 @@ impl ExtensionsStore {
                 if let Ok(repositories) = repositories {
                     store.repositories = repositories
                         .into_iter()
-                        .map(|repo| RepositoryInfo {
-                            url: repo.url,
-                            name: repo.name,
-                        })
+                        .map(RepositoryInfo::from_engine)
                         .collect();
+                }
+                if let Some(items) = marketplace {
+                    store.marketplace_loading = false;
+                    match items {
+                        Ok(items) => {
+                            store.marketplace = items
+                                .into_iter()
+                                .map(MarketplaceItem::from_engine)
+                                .collect();
+                            store.marketplace_error = None;
+                        }
+                        Err(message) => store.marketplace_error = Some(message),
+                    }
+                }
+                for waiter in store.snapshot_waiters.drain(..) {
+                    let _ = waiter.send(outcome.clone());
                 }
                 cx.notify();
             });
         }));
+    }
+
+    // A superseding refresh inherits these waiters. Its snapshot is at
+    // least as recent as the refresh requested after the mutation.
+    fn refresh_after_mutation(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (send, receive) = oneshot::channel();
+        self.snapshot_waiters.push(send);
+        self.refresh(cx);
+        receive
+    }
+
+    /// Cached or refreshed Marketplace listings from all shown repositories.
+    #[must_use]
+    pub fn marketplace(&self) -> &[MarketplaceItem] {
+        &self.marketplace
+    }
+
+    /// Whether a Marketplace load or refresh is currently running.
+    #[must_use]
+    pub fn marketplace_loading(&self) -> bool {
+        self.marketplace_refresh.is_some() || self.marketplace_loading
+    }
+
+    /// The error from the last Marketplace load, if any.
+    #[must_use]
+    pub fn marketplace_error(&self) -> Option<&str> {
+        self.marketplace_refresh_error
+            .as_deref()
+            .or(self.marketplace_error.as_deref())
+    }
+
+    /// Loads Marketplace entries from shown repositories using the 15-minute cache.
+    pub fn load_marketplace(&mut self, cx: &mut Context<'_, Self>) {
+        self.marketplace_requested = true;
+        self.refresh(cx);
+    }
+
+    /// Refreshes every shown repository index now and reloads Marketplace entries.
+    pub fn refresh_marketplace(&mut self, cx: &mut Context<'_, Self>) {
+        if self.marketplace_refresh.is_some() {
+            return;
+        }
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.marketplace_requested = true;
+        self.marketplace_refresh = Some(cx.spawn(async move |store, cx| {
+            let mut failures = Vec::new();
+            match call(cx, services.repositories()).await {
+                Ok(repositories) => {
+                    for repo in repositories.into_iter().filter(|repo| !repo.hidden) {
+                        if let Err(message) = call(cx, services.refresh_repository(repo.url)).await
+                        {
+                            failures.push(message);
+                        }
+                    }
+                }
+                Err(message) => failures.push(message),
+            }
+            let _ = store.update(cx, |store, cx| {
+                store.marketplace_refresh = None;
+                store.marketplace_refresh_error =
+                    (!failures.is_empty()).then(|| failures.join("\n"));
+                store.refresh(cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Adds an HTTPS repository URL, fetches its index and reloads the
+    /// store's repositories and Marketplace listings on success.
+    pub fn add_repository(
+        &mut self,
+        url: String,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<RepositoryInfo, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("repository service is unavailable".to_owned()));
+        };
+        cx.spawn(async move |store, cx| {
+            let repo = call(cx, services.add_repository(url)).await?;
+            let info = RepositoryInfo::from_engine(repo);
+            let _ = store.update(cx, |store, cx| {
+                store.marketplace_requested = true;
+                store.refresh(cx);
+            });
+            Ok(info)
+        })
+    }
+
+    /// Re-adds `url` from the detail sheet, keeping the task alive until it
+    /// finishes so the clicked action cannot be cancelled by dropping it.
+    pub fn readd_repository(&mut self, url: String, cx: &mut Context<'_, Self>) {
+        if self.repo_commands.contains_key(&url) {
+            return;
+        }
+        let add = self.add_repository(url.clone(), cx);
+        let key = url.clone();
+        self.repo_commands.insert(
+            url,
+            cx.spawn(async move |store, cx| {
+                let _ = add.await;
+                let _ = store.update(cx, |store, _| {
+                    store.repo_commands.remove(&key);
+                });
+            }),
+        );
+    }
+
+    /// Removes a repository and its cached listings; installed extensions stay.
+    pub fn remove_repository(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        self.run_repo_command(url, cx, |services, url| services.remove_repository(url));
+    }
+
+    /// Shows or hides a repository's listings in the Marketplace.
+    pub fn set_repository_visibility(
+        &mut self,
+        url: &str,
+        visibility: RepositoryVisibility,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let visibility = match visibility {
+            RepositoryVisibility::Shown => db::Visibility::Shown,
+            RepositoryVisibility::Hidden => db::Visibility::Hidden,
+        };
+        self.run_repo_command(url, cx, move |services, url| {
+            services.set_repository_visibility(url, visibility)
+        });
+    }
+
+    /// Refreshes one repository's index now.
+    pub fn refresh_repository(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        self.run_repo_command(url, cx, |services, url| {
+            async_unit(services.refresh_repository(url))
+        });
+    }
+
+    /// Fetches, validates and load-checks a package before showing the
+    /// install summary dialog.
+    pub fn prepare_install(
+        &self,
+        source: InstallOrigin,
+        cx: &mut App,
+    ) -> Task<Result<InstallPreparation, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension install service is unavailable".to_owned()));
+        };
+        let repo_names: HashMap<String, String> = self
+            .repositories
+            .iter()
+            .filter_map(|repo| {
+                repo.name
+                    .as_ref()
+                    .map(|name| (repo.url.clone(), name.clone()))
+            })
+            .collect();
+        cx.spawn(async move |cx| {
+            let outcome =
+                call(cx, services.prepare_extension_install(source.into_engine())).await?;
+            Ok(match outcome {
+                InstallOutcome::Ready(prepared) => {
+                    let repo_name = repo_names.get(&prepared.summary.origin_url).cloned();
+                    InstallPreparation::Ready(PreparedPackage {
+                        preview: InstallPreview::from_engine(&prepared.summary, repo_name),
+                        inner: prepared,
+                    })
+                }
+                InstallOutcome::NeedsReplace {
+                    prepared,
+                    installed_origin,
+                } => {
+                    let repo_name = repo_names.get(&prepared.summary.origin_url).cloned();
+                    InstallPreparation::NeedsReplace {
+                        package: PreparedPackage {
+                            preview: InstallPreview::from_engine(&prepared.summary, repo_name),
+                            inner: prepared,
+                        },
+                        installed_origin,
+                    }
+                }
+                _ => {
+                    return Err("unsupported install preparation outcome".to_owned());
+                }
+            })
+        })
+    }
+
+    /// Starts a confirmed install and returns its result to the dialog.
+    /// The store owns the write, so closing the dialog leaves it running.
+    pub fn install_package(
+        &mut self,
+        package: PreparedPackage,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(ExtensionId, bool), String>> {
+        let id = package.preview.id.clone();
+        let fallback_needs_config = package.preview.needs_configuration;
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension service is unavailable".to_owned()));
+        };
+        if self.confirmed.contains_key(&id) || self.commands.contains_key(&id) {
+            return Task::ready(Err(
+                "An action for this extension is already running.".to_owned()
+            ));
+        }
+        self.error = None;
+        let (result_tx, result_rx) = oneshot::channel();
+        let target = id.clone();
+        let map_id = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result: Result<(ExtensionId, bool), String> = async {
+                call(cx, services.install_extension(package.inner)).await?;
+                let pending = store
+                    .update(cx, Self::refresh_after_mutation)
+                    .map_err(|error| error.to_string())?;
+                let _ = pending.await;
+                let needs_configuration = store
+                    .update(cx, |store, _| {
+                        store
+                            .extension(&id)
+                            .map_or(fallback_needs_config, |row| row.needs_configuration)
+                    })
+                    .unwrap_or(fallback_needs_config);
+                Ok((id, needs_configuration))
+            }
+            .await;
+            let _ = store.update(cx, |store, cx| {
+                store.confirmed.remove(&target);
+                if let Err(message) = &result {
+                    store.error = Some(message.clone());
+                    cx.notify();
+                }
+            });
+            let _ = result_tx.send(result);
+        });
+        self.confirmed.insert(map_id, task);
+        cx.background_executor().spawn(async move {
+            result_rx
+                .await
+                .map_err(|_| "The install ended without a result.".to_owned())?
+        })
+    }
+
+    fn run_repo_command(
+        &mut self,
+        url: &str,
+        cx: &mut Context<'_, Self>,
+        command: impl FnOnce(&dyn EngineServices, String) -> BoxFuture<Result<(), EngineError>>
+        + 'static,
+    ) {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let target = url.to_owned();
+        let key = target.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result = call(cx, command(services.as_ref(), target)).await;
+            let _ = store.update(cx, |store, cx| {
+                store.repo_commands.remove(&key);
+                match result {
+                    Ok(()) => {
+                        store.load_marketplace(cx);
+                    }
+                    Err(message) => {
+                        store.error = Some(message);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.repo_commands.insert(url.to_owned(), task);
     }
 
     /// Turns an installed extension on; its provider joins the next search.
@@ -413,18 +1529,186 @@ impl ExtensionsStore {
         self.run_command(id, cx, |services, id| services.uninstall_extension(id));
     }
 
+    /// Rolls back an extension to its previous snapshot (#316). The confirmed
+    /// write belongs to the store and survives the dialog closing.
+    pub fn rollback(
+        &mut self,
+        id: &ExtensionId,
+        expected_version: String,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let target = id.clone();
+        self.run_confirmed(target.clone(), cx, move |services| {
+            services.rollback_extension(target, expected_version)
+        })
+    }
+
+    /// Checks every installed extension's origin for updates now (#316).
+    pub fn check_updates(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.checking_updates = true;
+        cx.notify();
+        self.update_check_task = Some(cx.spawn(async move |store, cx| {
+            let checks = call(cx, services.check_extension_updates()).await;
+            let refresh = store.update(cx, |store, cx| {
+                match checks {
+                    Ok(checks) => {
+                        store.last_update_check = Some(SystemTime::now());
+                        store.apply_update_checks(&checks);
+                    }
+                    Err(message) => store.error = Some(message),
+                }
+                store.refresh_after_mutation(cx)
+            });
+            if let Ok(refresh) = refresh {
+                let _ = refresh.await;
+            }
+            let _ = store.update(cx, |store, cx| {
+                store.checking_updates = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_update_checks(&mut self, checks: &[UpdateCheck]) {
+        self.incompatible_offers.clear();
+        for check in checks {
+            if let UpdateState::Incompatible { reason, .. } = &check.state {
+                self.incompatible_offers
+                    .insert(check.id.clone(), reason.clone());
+            }
+        }
+    }
+
+    /// Fetches the diff, host changes and settings migration details for an
+    /// update offer (#316). Returns `None` when the offer has gone away.
+    pub fn review_update(
+        &self,
+        id: &ExtensionId,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<Option<UpdateReviewView>, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("update review service is unavailable".to_owned()));
+        };
+        let target = id.clone();
+        cx.spawn(async move |_, cx| {
+            call(
+                cx,
+                Box::pin(async move {
+                    match services.review_extension_update(target).await {
+                        Ok(review) => Ok(Some(UpdateReviewView::from_engine(review))),
+                        Err(EngineError::Update(UpdateError::NoOffer(_))) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                }),
+            )
+            .await
+        })
+    }
+
+    /// Stages a cross-origin replacement package for review (#316).
+    pub fn prepare_replace(
+        &self,
+        package: PreparedPackage,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<UpdateReviewView, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension replace service is unavailable".to_owned()));
+        };
+        cx.spawn(async move |_, cx| {
+            let review = call(cx, services.replace_extension(package.inner)).await?;
+            Ok(UpdateReviewView::from_engine(review))
+        })
+    }
+
+    /// Applies the reviewed update or staged replacement (#316). The store
+    /// owns the write once confirmed, so closing the sheet cannot cancel it.
+    pub fn apply_update(
+        &mut self,
+        candidate: ReviewedUpdateCandidate,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let engine = candidate.0;
+        let id = engine.id().clone();
+        self.run_confirmed(id, cx, move |services| {
+            services.apply_extension_update(engine.id().clone(), engine)
+        })
+    }
+
+    /// Records the reviewed version as skipped and clears its offer (#316).
+    pub fn skip_update(
+        &mut self,
+        candidate: ReviewedUpdateCandidate,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let engine = candidate.0;
+        let id = engine.id().clone();
+        self.run_confirmed(id, cx, move |services| {
+            services.skip_extension_update(engine.id().clone(), engine)
+        })
+    }
+
+    /// Keeps a confirmed mutation alive independently of its result listener.
+    fn run_confirmed(
+        &mut self,
+        id: ExtensionId,
+        cx: &mut Context<'_, Self>,
+        command: impl FnOnce(Arc<dyn EngineServices>) -> BoxFuture<Result<(), EngineError>> + 'static,
+    ) -> Task<Result<(), String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension service is unavailable".to_owned()));
+        };
+        if self.confirmed.contains_key(&id) || self.commands.contains_key(&id) {
+            return Task::ready(Err(
+                "An action for this extension is already running.".to_owned()
+            ));
+        }
+        self.error = None;
+        let (result_tx, result_rx) = oneshot::channel();
+        let target = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result = async {
+                call(cx, command(services)).await?;
+                let refresh = store
+                    .update(cx, Self::refresh_after_mutation)
+                    .map_err(|error| error.to_string())?;
+                refresh
+                    .await
+                    .map_err(|_| "The extension refresh ended without a result.".to_owned())?
+            }
+            .await;
+            let _ = store.update(cx, |store, cx| {
+                store.confirmed.remove(&target);
+                if let Err(message) = &result {
+                    store.error = Some(message.clone());
+                    store.refresh(cx);
+                }
+                cx.notify();
+            });
+            let _ = result_tx.send(result);
+        });
+        self.confirmed.insert(id, task);
+        cx.background_executor().spawn(async move {
+            result_rx
+                .await
+                .map_err(|_| "The extension action ended without a result.".to_owned())?
+        })
+    }
+
     /// Runs the mutation through the bridge. Only a command for the same
     /// extension can replace it. The store reloads when it finishes.
     fn run_command(
         &mut self,
         id: &ExtensionId,
         cx: &mut Context<'_, Self>,
-        command: impl FnOnce(
-            &dyn EngineServices,
-            ExtensionId,
-        ) -> BoxFuture<'static, Result<(), EngineError>>
+        command: impl FnOnce(&dyn EngineServices, ExtensionId) -> BoxFuture<Result<(), EngineError>>
         + 'static,
     ) {
+        if self.confirmed.contains_key(id) {
+            return;
+        }
         let Some(services) = self.services.as_ref().map(Arc::clone) else {
             return;
         };
@@ -473,6 +1757,11 @@ impl ExtensionsStore {
                 if let Some(events) = &mut self.health_during_load {
                     events.insert(id.clone(), (health.clone(), traceback.clone()));
                 }
+            }
+            AppEvent::ExtensionUpdateChecks { at, incompatible } => {
+                self.last_update_check = Some(*at);
+                self.incompatible_offers = incompatible.iter().cloned().collect();
+                cx.notify();
             }
             AppEvent::ExtensionUpdatesChanged { .. } => self.refresh(cx),
             AppEvent::ExtensionAutoDisabled { id, failure } => {
@@ -956,6 +2245,15 @@ pub(crate) fn to_engine_settings(view: ExtensionSettingsView) -> extensions::Set
         })
         .collect();
     extensions::SettingsView::new(fields, view.lan_hosts, view.needs_configuration)
+}
+
+fn async_unit<T: Send + 'static>(
+    fut: BoxFuture<Result<T, EngineError>>,
+) -> BoxFuture<Result<(), EngineError>> {
+    Box::pin(async move {
+        fut.await?;
+        Ok(())
+    })
 }
 
 #[cfg(test)]

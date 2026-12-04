@@ -832,15 +832,15 @@ fn source_section(
     colors: &gpui_kit::component::ThemeColor,
     cx: &Context<'_, AppShell>,
 ) -> impl IntoElement {
-    let store = store.read(cx);
+    let repo_view = store.read(cx);
     let origin_kind = if summary.removed_origin.is_some() {
         "origin repository removed · no update checks until re-added"
-    } else if store.has_repository(&summary.origin_url) {
+    } else if repo_view.has_repository(&summary.origin_url) {
         "repository"
     } else {
         "installed from manifest URL"
     };
-    div()
+    let mut section = div()
         .id("extension-sheet-source")
         .test_support()
         .flex()
@@ -856,7 +856,20 @@ fn source_section(
             Label::new(origin_kind)
                 .text_xs()
                 .text_color(colors.muted_foreground),
-        )
+        );
+    if let Some(url) = &summary.removed_origin {
+        let store = store.clone();
+        let url = url.clone();
+        section = section.child(
+            Button::new("extension-sheet-readd")
+                .label("Re-add repository")
+                .on_click(move |_, _, cx| {
+                    let (store, url) = (store.clone(), url.clone());
+                    store.update(cx, |store, cx| store.readd_repository(url, cx));
+                }),
+        );
+    }
+    section
 }
 
 /// The footer: Open in Playground · Remove… (destructive).
@@ -870,11 +883,31 @@ fn footer(
     let shell_pg = shell.clone();
     let id_pg = id.clone();
     let store_rm = store.clone();
+    let rollback_store = store.clone();
+    let id_rb = id.clone();
+    let name_rb = name.clone();
+    let current_rb = summary.version.clone();
+    let rollback = summary.rollback_version.clone().map(|prev| {
+        Button::new("extension-sheet-rollback")
+            .label(SharedString::from(format!("Roll back to {prev}")))
+            .on_click(move |_, window, cx| {
+                super::open_rollback_dialog(
+                    window,
+                    cx,
+                    rollback_store.clone(),
+                    id_rb.clone(),
+                    name_rb.clone(),
+                    current_rb.clone(),
+                    prev.clone(),
+                );
+            })
+    });
     div()
         .flex()
         .flex_row()
         .justify_end()
         .gap_2()
+        .children(rollback)
         .child(
             Button::new(SharedString::from(format!(
                 "extension-sheet-playground-{}",

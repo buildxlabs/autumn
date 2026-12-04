@@ -31,6 +31,8 @@ pub use manifest::{
 };
 pub use package::{Package, PackageError, Packages};
 pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent, ResultIssue};
+#[cfg(any(test, feature = "test-util"))]
+pub use repository::normalize_https_url;
 pub use repository::{
     EntryProblem, EntryState, INDEX_SCHEMA_VERSION, INDEX_TTL, InstallOutcome, InstallSource,
     InstallSummary, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES, MarketplaceEntry, Origin, PreparedInstall,
@@ -40,9 +42,11 @@ pub use scratch::{HttpTrace, LogLevel, LogLine, ScratchRedactor, ScratchRun};
 pub use settings::{
     ExtensionSettings, KEYCHAIN_SERVICE, KeychainError, MemoryKeychain, Migration, NoSettings,
     OsKeychain, SecretStore, SettingChange, SettingState, SettingValue, SettingsError,
-    SettingsSnapshot, SettingsSource, SettingsView, keychain_account, plan_migration, validate,
+    SettingsSnapshot, SettingsSource, SettingsView, keychain_account, needs_input, plan_migration,
+    validate,
 };
 pub use updates::{
-    CHECK_INTERVAL, FIRST_CHECK_DELAY, HostDiff, SettingsDiff, UpdateCheck, UpdateError,
-    UpdateReview, UpdateState, Updates, host_diff, is_newer, settings_diff,
+    CHECK_INTERVAL, FIRST_CHECK_DELAY, HostDiff, PayloadDiff, ReviewedCandidate, SettingsDiff,
+    UpdateCheck, UpdateError, UpdateReview, UpdateState, Updates, host_diff, is_newer,
+    payload_diff, settings_diff,
 };
