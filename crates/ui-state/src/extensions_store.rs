@@ -128,7 +128,7 @@ impl SettingsWrite {
         self,
         services: &dyn EngineServices,
         id: ExtensionId,
-    ) -> BoxFuture<'static, Result<(), EngineError>> {
+    ) -> BoxFuture<Result<(), EngineError>> {
         match self {
             Self::Setting(key, change) => services.save_extension_settings(id, vec![(key, change)]),
             Self::AddHost(host) => services.add_extension_lan_host(id, host),
