@@ -427,6 +427,7 @@ async fn a_replace_from_another_origin_updates_origin_url() {
             version: "3.0.0".to_owned(),
             author: "other".to_owned(),
             origin_url: "https://other.example/up.json".to_owned(),
+            kind: "torrent-provider".to_owned(),
             runtime: "luau".to_owned(),
             hosts: vec!["api.example.org".to_owned()],
             settings: Vec::new(),
