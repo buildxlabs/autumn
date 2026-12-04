@@ -133,7 +133,7 @@ impl SettingsWrite {
         self,
         services: &dyn EngineServices,
         id: ExtensionId,
-    ) -> BoxFuture<'static, Result<(), EngineError>> {
+    ) -> BoxFuture<Result<(), EngineError>> {
         match self {
             Self::Setting(key, change) => services.save_extension_settings(id, vec![(key, change)]),
             Self::AddHost(host) => services.add_extension_lan_host(id, host),
@@ -1315,10 +1315,30 @@ impl ExtensionsStore {
             let repo = call(cx, services.add_repository(url)).await?;
             let info = RepositoryInfo::from_engine(repo);
             let _ = store.update(cx, |store, cx| {
-                store.load_marketplace(cx);
+                store.marketplace_requested = true;
+                store.refresh(cx);
             });
             Ok(info)
         })
+    }
+
+    /// Re-adds `url` from the detail sheet, keeping the task alive until it
+    /// finishes so the clicked action cannot be cancelled by dropping it.
+    pub fn readd_repository(&mut self, url: String, cx: &mut Context<'_, Self>) {
+        if self.repo_commands.contains_key(&url) {
+            return;
+        }
+        let add = self.add_repository(url.clone(), cx);
+        let key = url.clone();
+        self.repo_commands.insert(
+            url,
+            cx.spawn(async move |store, cx| {
+                let _ = add.await;
+                let _ = store.update(cx, |store, _| {
+                    store.repo_commands.remove(&key);
+                });
+            }),
+        );
     }
 
     /// Removes a repository and its cached listings; installed extensions stay.

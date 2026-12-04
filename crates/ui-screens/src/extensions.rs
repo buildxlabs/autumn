@@ -96,6 +96,10 @@ const REMOVE_CONFIRM_ID: &str = "extension-remove-confirm";
 
 /// Renders the Extensions screen for `tab`; `shell` navigates between tabs.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composition root passes each owned screen entity once"
+)]
 pub(crate) fn render(
     store: &Entity<ExtensionsStore>,
     ui: &Entity<ExtensionsUi>,
@@ -185,18 +189,6 @@ fn error_banner(message: String, danger: Hsla) -> impl IntoElement {
                 .text_sm(),
         )
         .test_support()
-}
-
-/// A titled placeholder for a tab whose ticket hasn't landed.
-fn placeholder(title: &str, message: &str) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!(
-            "extensions-placeholder-{}",
-            title.to_lowercase()
-        )))
-        .p_4()
-        .child(Label::new(SharedString::from(title.to_owned())).text_lg())
-        .child(Label::new(SharedString::from(message.to_owned())))
 }
 
 /// The Installed · Marketplace · Repositories · Playground tab bar.
@@ -726,6 +718,7 @@ fn render_row_primary_action(
             )))
             .label("Re-enable")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let id = id.clone();
                 store.update(cx, |store, cx| store.reenable(&id, cx));
             })
@@ -741,6 +734,7 @@ fn render_row_primary_action(
             )))
             .label("Configure…")
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 let _ = shell.update(cx, |shell, cx| {
                     shell.navigate(
                         Route::Extensions {
@@ -764,6 +758,7 @@ fn render_row_primary_action(
             .label("Review update")
             .primary()
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 update_review::open_review(
                     window,
                     cx,
@@ -868,7 +863,7 @@ fn more_menu(
 }
 
 /// Confirmation before rolling back an extension to its previous snapshot (#316).
-fn open_rollback_dialog(
+pub(super) fn open_rollback_dialog(
     window: &mut Window,
     cx: &mut App,
     store: Entity<ExtensionsStore>,

@@ -6306,7 +6306,9 @@ mod tests {
         let repo_url = "https://repo.test/index.json";
         let neko_id = ExtensionId::new("nekoindex");
         let broken_id = ExtensionId::new("bad-hash");
-        let services = ExtensionServices::new(Vec::new())
+        let services = ExtensionServices::new(Vec::new());
+        services.set_settings(neko_id.clone(), sheet_settings_view());
+        let services = services
             .with_repositories(vec![
                 RepositoryInfo::new(repo_url, Some("Community Repo".to_owned())).with_entries(2),
             ])
@@ -6445,6 +6447,18 @@ mod tests {
                 extension: Some(neko_id),
             }
         );
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if shell.shows(cx, "extension-sheet-settings") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            shell.shows(cx, "extension-sheet-settings"),
+            "the detail sheet opens on Settings when required settings are missing"
+        );
+        shell.act(cx, |_, _| {});
     }
 
     #[gpui_kit::test]
@@ -7746,5 +7760,64 @@ mod tests {
                 .is_some_and(|row| row.version == "1.1.0")
         });
         assert_eq!(services.calls(), [(ExtensionCommand::ApplyUpdate, id)]);
+    }
+
+    #[gpui_kit::test]
+    fn an_orphan_sheet_readds_its_repository(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::{ExtensionServices, RepositoryCommand};
+
+        let url = "https://gone.example/index.json";
+        let id = ExtensionId::new("orphan");
+        let mut row = extension_row(id.as_str());
+        row.removed_origin = Some(url.to_owned());
+        row.origin_url = url.to_owned();
+        let services = ExtensionServices::new(vec![row]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, store, _runtime) = open_sheet(cx, &services, id);
+
+        assert!(shell.shows(cx, "extension-sheet-source"));
+        assert!(rendered_text(&shell, cx).contains("origin repository removed"));
+        assert!(shell.shows(cx, "extension-sheet-readd"));
+        cx.run_until_parked();
+        shell.act(cx, |_, _| {});
+
+        shell.click(cx, "extension-sheet-readd");
+        settle_extensions(cx, &store, |store| store.has_repository(url));
+        assert_eq!(
+            services.repo_calls(),
+            [RepositoryCommand::Add(url.to_owned())]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_sheet_footer_rolls_back_with_the_confirm_dialog(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::{ExtensionCommand, ExtensionServices};
+
+        let id = ExtensionId::new("rollback-sheet");
+        let mut row = extension_row(id.as_str());
+        row.version = "1.0.0".to_owned();
+        row.rollback_version = Some("0.9.0".to_owned());
+        let services = ExtensionServices::new(vec![row]);
+        services.set_settings(id.clone(), sheet_settings_view());
+        let (shell, store, _runtime) = open_sheet(cx, &services, id.clone());
+
+        assert!(shell.shows(cx, "extension-sheet-rollback"));
+        cx.run_until_parked();
+        shell.act(cx, |_, _| {});
+
+        shell.click(cx, "extension-sheet-rollback");
+        shell.act(cx, |window, cx| assert!(window.has_active_dialog(cx)));
+        assert!(rendered_text(&shell, cx).contains("Roll back rollback-sheet to 0.9.0?"));
+
+        shell.click(cx, "extension-rollback-confirm");
+        settle_extensions(cx, &store, |store| {
+            store
+                .extension(&id)
+                .is_some_and(|row| row.version == "0.9.0" && row.rollback_version.is_none())
+        });
+        shell.act(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
+        assert_eq!(services.calls(), [(ExtensionCommand::Rollback, id)]);
     }
 }

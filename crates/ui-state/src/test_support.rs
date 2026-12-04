@@ -2380,7 +2380,6 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
     }
 }
 
-
 fn review_to_engine(view: &UpdateReviewView) -> UpdateReview {
     let mut review = UpdateReview::for_test(
         &view.id,
