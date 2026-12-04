@@ -1787,29 +1787,6 @@ impl EngineServices for ExtensionServices {
             Ok(())
         })
     }
-}
-
-/// A release-list fixture for episode 1 of a catalog entry.
-#[must_use]
-pub fn release_list_context() -> crate::release_list::ReleaseListContext {
-    crate::release_list::ReleaseListContext {
-        media: MediaId::new(1),
-        anilist_id: 1,
-        episode: 1,
-        episode_title: None,
-        season: 1,
-        absolute_episode: None,
-        search: search::SearchRequest::new(vec!["Frieren".to_owned()], 1, 1),
-        target: search::EpisodeTarget::new(1, 1),
-        availability: search::Availability::default(),
-        media_title: "Frieren".to_owned(),
-        poster: None,
-        profile: settings::AutoSelectProfile::default(),
-        profiles: Vec::new(),
-        prefill_query: "Frieren".to_owned(),
-        failure_reason: None,
-    }
-}
 
     fn repositories(&self) -> BoxFuture<Result<Vec<RepositorySummary>, EngineError>> {
         let repos = self
@@ -2380,6 +2357,29 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
         Box::pin(async move { Ok(engine_review) })
     }
 }
+
+/// A release-list fixture for episode 1 of a catalog entry.
+#[must_use]
+pub fn release_list_context() -> crate::release_list::ReleaseListContext {
+    crate::release_list::ReleaseListContext {
+        media: MediaId::new(1),
+        anilist_id: 1,
+        episode: 1,
+        episode_title: None,
+        season: 1,
+        absolute_episode: None,
+        search: search::SearchRequest::new(vec!["Frieren".to_owned()], 1, 1),
+        target: search::EpisodeTarget::new(1, 1),
+        availability: search::Availability::default(),
+        media_title: "Frieren".to_owned(),
+        poster: None,
+        profile: settings::AutoSelectProfile::default(),
+        profiles: Vec::new(),
+        prefill_query: "Frieren".to_owned(),
+        failure_reason: None,
+    }
+}
+
 
 fn review_to_engine(view: &UpdateReviewView) -> UpdateReview {
     let mut review = UpdateReview::for_test(
