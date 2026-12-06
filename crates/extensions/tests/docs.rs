@@ -559,10 +559,12 @@ fn check_error_kinds() {
 }
 
 /// The files in `examples/` are complete packages or definitions, so each one
-/// must compile, and the SubsPlease manifest must carry the commented source
+/// must compile, and `subsplease.manifest.json` must carry the commented source
 /// and its digest.
 #[tokio::test]
 async fn every_example_file_compiles() {
+    use std::fmt::Write as _;
+
     use sha2::{Digest, Sha256};
 
     let mut definitions = 0;
@@ -599,8 +601,10 @@ async fn every_example_file_compiles() {
     );
     let digest = Sha256::digest(payload.as_bytes())
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
     assert_eq!(
         object.get("sha256").and_then(Value::as_str),
         Some(digest.as_str()),
