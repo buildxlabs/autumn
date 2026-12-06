@@ -40,6 +40,7 @@ cargo build --workspace   # `cargo run -p autumn` once Phase 0 lands
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): crates, dependency rules, runtime model.
 - [ROADMAP.md](ROADMAP.md): phases, decisions, feature coverage.
+- [Extension author guide](docs/extensions/README.md): write, test, publish and install a torrent-provider extension.
 - [AGENTS.md](AGENTS.md): conventions for contributors and coding agents.
 - [docs/research/](docs/research/): background research.
 

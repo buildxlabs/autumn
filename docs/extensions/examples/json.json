@@ -1,0 +1,22 @@
+{
+  "request": {
+    "url": "https://feed.example.org/search",
+    "query": { "q": "{{ request.keyword }}" },
+    "headers": { "Accept": "application/json" }
+  },
+  "response": { "type": "json", "rows": "torrents", "error": "error" },
+  "fields": {
+    "name": "title",
+    "magnet_url": "magnet",
+    "torrent_url": { "selector": "link", "filters": ["resolve_url"] },
+    "size": { "selector": "size", "filters": ["parse_size"] },
+    "seeders": { "selector": "seeders", "filters": ["parse_int"] },
+    "leechers": { "selector": "leechers", "filters": ["parse_int"] },
+    "downloads": { "selector": "downloads", "filters": ["parse_int"] },
+    "published": { "selector": "date", "filters": ["parse_date"] },
+    "is_batch": { "selector": "batch", "filters": ["parse_bool"] },
+    "anidb_aid": { "selector": "anidb_aid", "filters": ["parse_int"] },
+    "num_files": { "selector": "num_files", "filters": ["parse_int"] },
+    "files": { "selector": "files", "all": true }
+  }
+}

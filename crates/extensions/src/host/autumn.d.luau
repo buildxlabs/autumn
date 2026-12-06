@@ -123,6 +123,7 @@ export type ProviderTorrent = {
 -- (or `err.message` when the error is a table with a string `message`),
 -- cut to 1 KiB, and a traceback whose frames read `<extension id>:<line>`.
 export type Provider = {
+	-- Runs one search and returns an array of result rows.
 	search: (request: ProviderRequest) -> { ProviderTorrent },
 }
 
@@ -319,9 +320,13 @@ declare autumn: {
 		-- log at most 200 lines; later lines are dropped and one
 		-- "… N lines dropped" note is written when the call ends. Debug
 		-- lines are hidden from the log file by default.
+		-- Writes one debug line, hidden from the log file by default.
 		debug: (...any) -> (),
+		-- Writes one info line.
 		info: (...any) -> (),
+		-- Writes one warning line.
 		warn: (...any) -> (),
+		-- Writes one error line.
 		error: (...any) -> (),
 	},
 	settings: {
