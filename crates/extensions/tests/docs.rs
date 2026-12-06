@@ -557,3 +557,62 @@ fn check_error_kinds() {
         }
     }
 }
+
+/// The files in `examples/` are complete packages or definitions, so each one
+/// must compile, and the SubsPlease manifest must carry the commented source
+/// and its digest.
+#[tokio::test]
+async fn every_example_file_compiles() {
+    use sha2::{Digest, Sha256};
+
+    let mut definitions = 0;
+    for entry in fs::read_dir(docs_dir().join("examples")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+            || name.ends_with(".manifest.json")
+        {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        let manifest =
+            declarative_manifest(&source).unwrap_or_else(|error| panic!("{name}: {error}"));
+        if let Err(error) = Manifest::parse(&manifest) {
+            panic!("examples/{name}: {error}");
+        }
+        definitions += 1;
+    }
+    assert!(
+        definitions >= 4,
+        "expected a definition per feed type, got {definitions}"
+    );
+
+    let manifest = page("examples/subsplease.manifest.json");
+    let parsed = Manifest::parse(&manifest)
+        .unwrap_or_else(|error| panic!("subsplease.manifest.json: {error}"));
+    let object: Value = serde_json::from_str(&manifest).unwrap();
+    let payload = object.get("payload").and_then(Value::as_str).unwrap();
+    assert_eq!(
+        payload,
+        page("examples/subsplease.luau"),
+        "subsplease.manifest.json must inline subsplease.luau unchanged"
+    );
+    let digest = Sha256::digest(payload.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        object.get("sha256").and_then(Value::as_str),
+        Some(digest.as_str()),
+        "subsplease.manifest.json sha256 must match its payload"
+    );
+    let settings = SettingsSnapshot::defaults(&parsed.settings);
+    ExtensionHost::check_load(
+        ProviderSource::from(parsed.clone()),
+        &GuardedClient::new().unwrap(),
+        settings,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("subsplease.luau does not load: {error}"));
+    assert_eq!(parsed.id.as_str(), "subsplease");
+}
