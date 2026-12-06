@@ -10,7 +10,7 @@ publish                = false
 workspace = true
 
 [features]
-test-util = [  ]
+test-util = [ "extensions/test-util" ]
 
 [dependencies]
 db.workspace             = true
@@ -31,6 +31,7 @@ tracing.workspace        = true
 tracker.workspace        = true
 
 [dev-dependencies]
+extensions         = { features = [ "test-util" ], workspace = true }
 gpui-kit           = { features = [ "test-support" ], workspace = true }
 metadata.workspace = true
 net.workspace      = true

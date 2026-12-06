@@ -31,6 +31,8 @@ pub use manifest::{
 };
 pub use package::{Package, PackageError, Packages};
 pub use provider::{EpisodeQuery, ProviderRequest, ProviderTorrent, ResultIssue};
+#[cfg(any(test, feature = "test-util"))]
+pub use repository::normalize_https_url;
 pub use repository::{
     EntryProblem, EntryState, INDEX_SCHEMA_VERSION, INDEX_TTL, InstallOutcome, InstallSource,
     InstallSummary, MAX_INDEX_BYTES, MAX_MANIFEST_BYTES, MarketplaceEntry, Origin, PreparedInstall,

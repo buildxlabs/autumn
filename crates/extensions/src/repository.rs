@@ -218,8 +218,12 @@ pub struct MarketplaceEntry {
     pub name: Option<String>,
     /// The entry's `version`, when readable.
     pub version: Option<String>,
+    /// The entry's `author`, when readable.
+    pub author: Option<String>,
     /// The entry's `description`.
     pub description: Option<String>,
+    /// The entry's `runtime`, when readable.
+    pub runtime: Option<String>,
     /// Whether it can be installed.
     pub state: EntryState,
     /// Why the repository's last refresh failed, when the listing is stale.
@@ -255,6 +259,8 @@ pub struct InstallSummary {
     pub author: String,
     /// Where it is installed from: the repository or manifest URL.
     pub origin_url: String,
+    /// What the extension provides, such as `torrent-provider`.
+    pub kind: String,
     /// `luau` or `declarative`.
     pub runtime: String,
     /// The hosts it may contact.
@@ -270,6 +276,124 @@ pub struct PreparedInstall {
     pub summary: InstallSummary,
     pub(crate) manifest_json: String,
     pub(crate) repository: Option<String>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl PreparedInstall {
+    /// Builds a prepared install for UI and state test fakes.
+    #[must_use]
+    pub fn for_test(
+        summary: InstallSummary,
+        manifest_json: String,
+        repository: Option<String>,
+    ) -> Self {
+        Self {
+            summary,
+            manifest_json,
+            repository,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl RepositorySummary {
+    /// Builds a repository summary for UI and state test fakes.
+    #[must_use]
+    pub fn for_test(
+        url: String,
+        name: Option<String>,
+        visibility: Visibility,
+        refreshed_at: Option<SystemTime>,
+        error: Option<String>,
+        entries: usize,
+    ) -> Self {
+        Self {
+            url,
+            name,
+            hidden: matches!(visibility, Visibility::Hidden),
+            refreshed_at,
+            error,
+            entries,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl MarketplaceEntry {
+    /// Builds a Marketplace entry for UI and state test fakes.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test constructor mirrors all public fields"
+    )]
+    pub fn for_test(
+        repository: String,
+        repository_name: Option<String>,
+        id: Option<String>,
+        name: Option<String>,
+        version: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
+        runtime: Option<String>,
+        state: EntryState,
+        stale_reason: Option<String>,
+    ) -> Self {
+        Self {
+            repository,
+            repository_name,
+            id,
+            name,
+            version,
+            author,
+            description,
+            runtime,
+            state,
+            stale: stale_reason,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl InstallSummary {
+    /// Builds an install summary for UI and state test fakes.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test constructor mirrors all public fields"
+    )]
+    pub fn for_test(
+        id: ExtensionId,
+        name: String,
+        version: String,
+        author: String,
+        origin_url: String,
+        kind: String,
+        runtime: String,
+        hosts: Vec<String>,
+        settings: Vec<SettingField>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            version,
+            author,
+            origin_url,
+            kind,
+            runtime,
+            hosts,
+            settings,
+        }
+    }
+}
+
+/// Normalizes an HTTPS repository or manifest URL for test fakes.
+///
+/// # Errors
+///
+/// Returns [`RepositoryError::InvalidUrl`] or [`RepositoryError::NotHttps`].
+#[cfg(any(test, feature = "test-util"))]
+pub fn normalize_https_url(input: &str) -> Result<String, RepositoryError> {
+    normalize_url(input.trim(), Scheme::HttpsOnly).map(String::from)
 }
 
 /// What preparing an install found.
@@ -579,6 +703,7 @@ impl Repositories {
                 version: manifest.version.to_string(),
                 author: manifest.author.clone(),
                 origin_url: origin.clone(),
+                kind: manifest.kind.as_str().to_owned(),
                 runtime: manifest.payload.runtime().to_owned(),
                 hosts: manifest.hosts.iter().map(ToString::to_string).collect(),
                 settings: manifest.settings.clone(),
@@ -862,7 +987,9 @@ fn entry(
         id: text("id"),
         name: text("name"),
         version: text("version"),
+        author: text("author"),
         description: text("description"),
+        runtime: text("runtime"),
         state,
         stale: row.last_error.clone(),
     }

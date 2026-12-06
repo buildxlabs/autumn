@@ -4,20 +4,29 @@
 //! fakes live here with the stores rather than in `ui-screens`.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::SystemTime,
 };
 
-use db::{Continuity, LocalFile, ResumePoint, ScanSummary};
+use db::{Continuity, LocalFile, ResumePoint, ScanSummary, Visibility};
 use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
 use engine::{
     BoxFuture, EngineError, EngineServices, ExtensionSummary as EngineExtensionSummary,
     LibraryMediaInfo, ListedEntry, PlayRequest,
 };
+use extensions::{
+    EntryProblem, EntryState, InstallOutcome, InstallSource, InstallSummary, MarketplaceEntry,
+    PreparedInstall, RepositoryError, RepositorySummary, SettingField, SettingKind,
+    normalize_https_url,
+};
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
+
+use crate::{InstallOrigin, InstallPreview, MarketplaceItem, MarketplaceItemState, RepositoryInfo};
 
 /// The canned library snapshot a Home fake serves: files, media, resume
 /// points and the airing schedule.
@@ -885,16 +894,23 @@ impl EngineServices for EntryLibraryServices {
 /// Recorded `save_extension_settings` calls.
 type SavedSettings = Vec<(ExtensionId, Vec<(String, extensions::SettingChange)>)>;
 
-/// An engine fake that serves a canned installed-extension list and update
-/// offers (#312); the other calls stay pending. Clones share the canned
-/// state, so a test can change it after the store is built.
+/// An engine fake that serves a canned installed-extension list, update
+/// offers (#312), repositories, Marketplace listings and install flows (#315).
+/// Clones share the canned state, so a test can change it after the store is
+/// built.
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionServices {
     installed: Arc<Mutex<Vec<crate::ExtensionSummary>>>,
     installed_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
+    repositories: Arc<Mutex<Vec<RepositoryInfo>>>,
+    marketplace: Arc<Mutex<Vec<MarketplaceItem>>>,
+    prepare_results: Arc<Mutex<HashMap<String, Result<FakePrepareOutcome, String>>>>,
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
+    repo_calls: Arc<Mutex<Vec<RepositoryCommand>>>,
+    repository_refresh_errors: Arc<Mutex<HashMap<String, String>>>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    install_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     installed_fails: Arc<std::sync::atomic::AtomicBool>,
     release_lane_failure: Option<ExtensionId>,
     /// Settings forms served by `extension_settings`.
@@ -908,6 +924,15 @@ pub struct ExtensionServices {
     settings_writes_started: Arc<AtomicUsize>,
     /// Recorded `(id, host, added)` LAN host calls.
     lan: Arc<Mutex<Vec<(ExtensionId, String, bool)>>>,
+}
+
+#[derive(Debug, Clone)]
+enum FakePrepareOutcome {
+    Ready(InstallPreview),
+    NeedsReplace {
+        preview: InstallPreview,
+        installed_origin: String,
+    },
 }
 
 /// An extension lifecycle command a test can assert was called.
@@ -924,6 +949,22 @@ pub enum ExtensionCommand {
     ClearError,
     /// [`EngineServices::uninstall_extension`].
     Uninstall,
+    /// [`EngineServices::install_extension`].
+    Install,
+}
+
+/// A repository management command a test can assert was called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RepositoryCommand {
+    /// [`EngineServices::add_repository`].
+    Add(String),
+    /// [`EngineServices::remove_repository`].
+    Remove(String),
+    /// [`EngineServices::set_repository_visibility`].
+    SetVisibility(String, bool),
+    /// [`EngineServices::refresh_repository`].
+    Refresh(String),
 }
 
 impl ExtensionServices {
@@ -1074,10 +1115,32 @@ impl ExtensionServices {
         }
     }
 
+    /// Seeds the initial added repositories.
+    #[must_use]
+    pub fn with_repositories(self, repositories: Vec<RepositoryInfo>) -> Self {
+        self.set_repositories(repositories);
+        self
+    }
+
+    /// Seeds the initial Marketplace items.
+    #[must_use]
+    pub fn with_marketplace(self, items: Vec<MarketplaceItem>) -> Self {
+        self.set_marketplace(items);
+        self
+    }
+
     /// Every lifecycle command called, in order.
     #[must_use]
     pub fn calls(&self) -> Vec<(ExtensionCommand, ExtensionId)> {
         self.calls.lock().map_or_else(|_| Vec::new(), |c| c.clone())
+    }
+
+    /// Every repository command called, in order.
+    #[must_use]
+    pub fn repo_calls(&self) -> Vec<RepositoryCommand> {
+        self.repo_calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |c| c.clone())
     }
 
     /// Records `command` and returns success.
@@ -1087,11 +1150,38 @@ impl ExtensionServices {
         }
     }
 
-    #[cfg(test)]
+    fn record_repo(&self, command: RepositoryCommand) {
+        if let Ok(mut calls) = self.repo_calls.lock() {
+            calls.push(command);
+        }
+    }
+
+    /// Makes a repository refresh fail at the service boundary.
+    pub fn fail_repository_refresh(&self, url: &str, reason: &str) {
+        if let Ok(mut errors) = self.repository_refresh_errors.lock() {
+            errors.insert(url.to_owned(), reason.to_owned());
+        }
+    }
+
     /// Holds the next installed snapshot until the sender releases it.
-    pub(crate) fn pause_next_installed(&self) -> flume::Sender<()> {
+    pub fn pause_next_installed(&self) -> flume::Sender<()> {
         let (release, gate) = flume::bounded(1);
         if let Ok(mut slot) = self.installed_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
+    }
+
+    /// Whether the paused installed snapshot has been taken.
+    #[must_use]
+    pub fn installed_snapshot_started(&self) -> bool {
+        self.installed_gate.lock().is_ok_and(|gate| gate.is_none())
+    }
+
+    /// Holds the next install after it starts, before its write.
+    pub fn pause_next_install(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.install_gate.lock() {
             *slot = Some(gate);
         }
         release
@@ -1120,6 +1210,94 @@ impl ExtensionServices {
             *slot = offers;
         }
     }
+
+    /// Replaces the repositories the next load serves.
+    pub fn set_repositories(&self, repositories: Vec<RepositoryInfo>) {
+        if let Ok(mut slot) = self.repositories.lock() {
+            *slot = repositories;
+        }
+    }
+
+    /// Replaces the Marketplace items the next load serves.
+    pub fn set_marketplace(&self, items: Vec<MarketplaceItem>) {
+        if let Ok(mut slot) = self.marketplace.lock() {
+            *slot = items;
+        }
+    }
+
+    /// Sets the `prepare_extension_install` outcome for `source`.
+    pub fn set_prepare_result(
+        &self,
+        source: &InstallOrigin,
+        result: Result<InstallPreview, String>,
+    ) {
+        if let Ok(mut slot) = self.prepare_results.lock() {
+            slot.insert(source_key(source), result.map(FakePrepareOutcome::Ready));
+        }
+    }
+
+    /// Sets a `NeedsReplace` outcome for `source`.
+    pub fn set_prepare_replace(
+        &self,
+        source: &InstallOrigin,
+        preview: InstallPreview,
+        installed_origin: impl Into<String>,
+    ) {
+        if let Ok(mut slot) = self.prepare_results.lock() {
+            slot.insert(
+                source_key(source),
+                Ok(FakePrepareOutcome::NeedsReplace {
+                    preview,
+                    installed_origin: installed_origin.into(),
+                }),
+            );
+        }
+    }
+}
+
+fn source_key(source: &InstallOrigin) -> String {
+    match source {
+        InstallOrigin::RepositoryEntry { repository, id } => format!("entry:{repository}::{id}"),
+        InstallOrigin::ManifestUrl(url) => format!("url:{url}"),
+    }
+}
+
+fn engine_source_key(source: &InstallSource) -> String {
+    match source {
+        InstallSource::Entry { repository, id } => format!("entry:{repository}::{id}"),
+        InstallSource::ManifestUrl(url) => format!("url:{url}"),
+        _ => String::new(),
+    }
+}
+
+fn to_prepared_install(preview: &InstallPreview, repository: Option<String>) -> PreparedInstall {
+    let settings = preview
+        .settings
+        .iter()
+        .map(|field| SettingField {
+            key: field.key.clone(),
+            label: field.label.clone(),
+            description: None,
+            required: field.required,
+            kind: if field.secret {
+                SettingKind::Secret
+            } else {
+                SettingKind::Text { default: None }
+            },
+        })
+        .collect();
+    let summary = InstallSummary::for_test(
+        preview.id.clone(),
+        preview.name.clone(),
+        preview.version.clone(),
+        preview.author.clone(),
+        preview.origin_url.clone(),
+        preview.kind.clone(),
+        preview.runtime.clone(),
+        preview.hosts.clone(),
+        settings,
+    );
+    PreparedInstall::for_test(summary, "{}".to_owned(), repository)
 }
 
 struct FakeScratchReport(Option<tokio::sync::oneshot::Sender<engine::ScratchReport>>);
@@ -1505,8 +1683,325 @@ impl EngineServices for ExtensionServices {
             Ok(())
         })
     }
-}
 
+    fn repositories(&self) -> BoxFuture<Result<Vec<RepositorySummary>, EngineError>> {
+        let repos = self
+            .repositories
+            .lock()
+            .map_or_else(|_| Vec::new(), |repos| repos.clone());
+        Box::pin(async move {
+            Ok(repos
+                .into_iter()
+                .map(|repo| {
+                    RepositorySummary::for_test(
+                        repo.url,
+                        repo.name,
+                        if repo.hidden {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Shown
+                        },
+                        repo.refreshed_at,
+                        repo.error,
+                        repo.entries,
+                    )
+                })
+                .collect())
+        })
+    }
+
+    fn add_repository(&self, url: String) -> BoxFuture<Result<RepositorySummary, EngineError>> {
+        self.record_repo(RepositoryCommand::Add(url.clone()));
+        let normalized = match normalize_https_url(&url) {
+            Ok(url) => url,
+            Err(error) => return Box::pin(async move { Err(error.into()) }),
+        };
+        if let Ok(mut repos) = self.repositories.lock() {
+            if repos.iter().any(|repo| repo.url == normalized) {
+                return Box::pin(async move { Err(RepositoryError::Duplicate(normalized).into()) });
+            }
+            let summary = RepositoryInfo::new(normalized.clone(), Some(normalized))
+                .with_refreshed_at(Some(SystemTime::now()));
+            repos.push(summary.clone());
+            return Box::pin(async move {
+                Ok(RepositorySummary::for_test(
+                    summary.url,
+                    summary.name,
+                    if summary.hidden {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Shown
+                    },
+                    summary.refreshed_at,
+                    summary.error,
+                    summary.entries,
+                ))
+            });
+        }
+        Box::pin(async move { Err(RepositoryError::Package("lock poisoned".to_owned()).into()) })
+    }
+
+    fn remove_repository(&self, url: String) -> BoxFuture<Result<(), EngineError>> {
+        self.record_repo(RepositoryCommand::Remove(url.clone()));
+        if let Ok(mut repos) = self.repositories.lock() {
+            repos.retain(|repo| repo.url != url);
+        }
+        if let Ok(mut items) = self.marketplace.lock() {
+            items.retain(|item| item.repository != url);
+        }
+        if let Ok(mut installed) = self.installed.lock() {
+            for row in installed.iter_mut() {
+                if row.origin_url == url {
+                    row.removed_origin = Some(url.clone());
+                }
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_repository_visibility(
+        &self,
+        url: String,
+        visibility: Visibility,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let shown = matches!(visibility, Visibility::Shown);
+        self.record_repo(RepositoryCommand::SetVisibility(url.clone(), shown));
+        if let Ok(mut repos) = self.repositories.lock()
+            && let Some(repo) = repos.iter_mut().find(|repo| repo.url == url)
+        {
+            repo.hidden = !shown;
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn refresh_repository(&self, url: String) -> BoxFuture<Result<RepositorySummary, EngineError>> {
+        self.record_repo(RepositoryCommand::Refresh(url.clone()));
+        let error = self
+            .repository_refresh_errors
+            .lock()
+            .ok()
+            .and_then(|errors| errors.get(&url).cloned());
+        if let Some(reason) = error {
+            return Box::pin(async move { Err(RepositoryError::Fetch { url, reason }.into()) });
+        }
+        let found = self.repositories.lock().ok().and_then(|mut repos| {
+            let repo = repos.iter_mut().find(|repo| repo.url == url)?;
+            if repo.error.is_none() {
+                repo.refreshed_at = Some(SystemTime::now());
+            }
+            Some(repo.clone())
+        });
+        Box::pin(async move {
+            match found {
+                Some(repo) => Ok(RepositorySummary::for_test(
+                    repo.url,
+                    repo.name,
+                    if repo.hidden {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Shown
+                    },
+                    repo.refreshed_at,
+                    repo.error,
+                    repo.entries,
+                )),
+                None => Err(RepositoryError::UnknownRepository(url).into()),
+            }
+        })
+    }
+
+    fn marketplace(&self) -> BoxFuture<Result<Vec<MarketplaceEntry>, EngineError>> {
+        let hidden: Vec<String> = self.repositories.lock().map_or_else(
+            |_| Vec::new(),
+            |repos| {
+                repos
+                    .iter()
+                    .filter(|repo| repo.hidden)
+                    .map(|repo| repo.url.clone())
+                    .collect()
+            },
+        );
+        let items = self
+            .marketplace
+            .lock()
+            .map_or_else(|_| Vec::new(), |items| items.clone());
+        Box::pin(async move {
+            Ok(items
+                .into_iter()
+                .filter(|item| !hidden.contains(&item.repository))
+                .map(|item| {
+                    let state = match item.state {
+                        MarketplaceItemState::Installable => EntryState::Installable,
+                        MarketplaceItemState::Installed { version } => {
+                            EntryState::Installed { version }
+                        }
+                        MarketplaceItemState::UpdateAvailable { installed } => {
+                            EntryState::UpdateAvailable { installed }
+                        }
+                        MarketplaceItemState::OtherOrigin { origin } => {
+                            EntryState::OtherOrigin { origin }
+                        }
+                        MarketplaceItemState::Incompatible { reason } => {
+                            EntryState::Unavailable(EntryProblem::Incompatible(reason))
+                        }
+                        MarketplaceItemState::Invalid { reason } => {
+                            EntryState::Unavailable(EntryProblem::Invalid(reason))
+                        }
+                    };
+                    MarketplaceEntry::for_test(
+                        item.repository,
+                        item.repository_name,
+                        item.id,
+                        item.name,
+                        item.version,
+                        item.author,
+                        item.description,
+                        item.runtime,
+                        state,
+                        item.stale,
+                    )
+                })
+                .collect())
+        })
+    }
+
+    fn prepare_extension_install(
+        &self,
+        source: InstallSource,
+    ) -> BoxFuture<Result<InstallOutcome, EngineError>> {
+        let key = engine_source_key(&source);
+        if let Ok(results) = self.prepare_results.lock()
+            && let Some(outcome) = results.get(&key).cloned()
+        {
+            let repo = match &source {
+                InstallSource::Entry { repository, .. } => Some(repository.clone()),
+                _ => None,
+            };
+            return Box::pin(async move {
+                match outcome {
+                    Ok(FakePrepareOutcome::Ready(preview)) => {
+                        Ok(InstallOutcome::Ready(to_prepared_install(&preview, repo)))
+                    }
+                    Ok(FakePrepareOutcome::NeedsReplace {
+                        preview,
+                        installed_origin,
+                    }) => Ok(InstallOutcome::NeedsReplace {
+                        prepared: to_prepared_install(&preview, repo),
+                        installed_origin,
+                    }),
+                    Err(message) => Err(RepositoryError::Package(message).into()),
+                }
+            });
+        }
+        match source {
+            InstallSource::Entry { repository, id } => {
+                let item = self.marketplace.lock().ok().and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| {
+                            item.repository == repository && item.id.as_deref() == Some(id.as_str())
+                        })
+                        .cloned()
+                });
+                let installed_origin = self.installed.lock().ok().and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.id.as_str() == id)
+                        .map(|row| row.origin_url.clone())
+                });
+                Box::pin(async move {
+                    let Some(item) = item else {
+                        return Err(RepositoryError::UnknownEntry { repository, id }.into());
+                    };
+                    let preview = InstallPreview::new(
+                        ExtensionId::new(id),
+                        item.name.unwrap_or_else(|| "Extension".to_owned()),
+                        item.version.unwrap_or_else(|| "1.0.0".to_owned()),
+                        item.author.unwrap_or_else(|| "unknown".to_owned()),
+                        repository.clone(),
+                        item.repository_name,
+                        "torrent-provider",
+                        item.runtime.unwrap_or_else(|| "luau".to_owned()),
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                    let prepared = to_prepared_install(&preview, Some(repository.clone()));
+                    match installed_origin {
+                        Some(origin) if origin == repository => {
+                            Err(RepositoryError::AlreadyInstalled(preview.id).into())
+                        }
+                        Some(origin) => Ok(InstallOutcome::NeedsReplace {
+                            prepared,
+                            installed_origin: origin,
+                        }),
+                        None => Ok(InstallOutcome::Ready(prepared)),
+                    }
+                })
+            }
+            InstallSource::ManifestUrl(url) => {
+                if let Err(error) = normalize_https_url(&url) {
+                    return Box::pin(async move { Err(error.into()) });
+                }
+                Box::pin(async move {
+                    Err(RepositoryError::Fetch {
+                        url,
+                        reason: "no test fixture registered for URL".to_owned(),
+                    }
+                    .into())
+                })
+            }
+            _ => Box::pin(async {
+                Err(RepositoryError::Package("unsupported install source".to_owned()).into())
+            }),
+        }
+    }
+
+    fn install_extension(&self, prepared: PreparedInstall) -> BoxFuture<Result<(), EngineError>> {
+        let gate = self
+            .install_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take());
+        let services = self.clone();
+        Box::pin(async move {
+            let summary = prepared.summary;
+            services.record(ExtensionCommand::Install, &summary.id);
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            let missing: Vec<String> = summary
+                .settings
+                .iter()
+                .filter(|field| field.required)
+                .map(|field| field.label.clone())
+                .collect();
+            let mut row = crate::ExtensionSummary::new(
+                summary.id.clone(),
+                summary.name.clone(),
+                summary.version.clone(),
+                summary.runtime.clone(),
+            );
+            row.origin_url.clone_from(&summary.origin_url);
+            row.needs_configuration = !missing.is_empty();
+            row.missing_settings = missing;
+            if let Ok(mut installed) = services.installed.lock() {
+                installed.retain(|existing| existing.id != row.id);
+                installed.push(row);
+            }
+            if let Ok(mut items) = services.marketplace.lock() {
+                for item in items.iter_mut() {
+                    if item.id.as_deref() == Some(summary.id.as_str())
+                        && item.repository == summary.origin_url
+                    {
+                        item.state = MarketplaceItemState::Installed {
+                            version: summary.version.clone(),
+                        };
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
 /// A release-list fixture for episode 1 of a catalog entry.
 #[must_use]
 pub fn release_list_context() -> crate::release_list::ReleaseListContext {

@@ -4,7 +4,7 @@
 //! Rows are one ungrouped list, so a confirmed `IndexPath` is a row number.
 
 use db::Db;
-use domain::{ListStatus, MediaKind};
+use domain::{ExtensionId, ListStatus, MediaKind};
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, Styled, Task, TestSupportExt, Window,
@@ -17,7 +17,10 @@ use gpui_kit::{
     div,
 };
 use metadata::{AniList, MediaSummary, PageRequest, SearchFilters};
-use ui_state::{ListTab, PlatformGateway, Route, actions::COMMAND_PALETTE, bridge};
+use ui_state::{
+    ExtensionSummary, ExtensionsStore, ExtensionsTab, ListTab, PlatformGateway, Route,
+    actions::COMMAND_PALETTE, bridge,
+};
 
 use crate::{
     palette_search::{
@@ -74,16 +77,19 @@ pub(crate) enum Mode {
     Magnet,
     /// `/droptorrent`: open a `.torrent`-filtered native picker (#223, #209 Q1).
     DropTorrent,
+    /// `/extensions`: extension commands and installed extensions (#315).
+    Extensions,
 }
 
 impl Mode {
     /// The modes a slash command selects, in the order they are listed.
-    const SLASH: [Self; 5] = [
+    const SLASH: [Self; 6] = [
         Self::Search,
         Self::Anime,
         Self::Library,
         Self::Magnet,
         Self::DropTorrent,
+        Self::Extensions,
     ];
 
     /// The slash command that selects this mode; empty for [`Self::Navigate`].
@@ -95,6 +101,7 @@ impl Mode {
             Self::Library => "/library",
             Self::Magnet => "/magnet",
             Self::DropTorrent => "/droptorrent",
+            Self::Extensions => "/extensions",
         }
     }
 
@@ -104,14 +111,20 @@ impl Mode {
             Self::Navigate => SharedString::default(),
             Self::Library => "/library scan ".into(),
             Self::DropTorrent => self.command().into(),
-            Self::Search | Self::Anime | Self::Magnet => format!("{} ", self.command()).into(),
+            Self::Search | Self::Anime | Self::Magnet | Self::Extensions => {
+                format!("{} ", self.command()).into()
+            }
         }
     }
 
     /// The media kinds this mode lists, or none for navigation.
     fn kinds(self) -> &'static [MediaKind] {
         match self {
-            Self::Navigate | Self::Library | Self::Magnet | Self::DropTorrent => &[],
+            Self::Navigate
+            | Self::Library
+            | Self::Magnet
+            | Self::DropTorrent
+            | Self::Extensions => &[],
             Self::Anime | Self::Search => &[MediaKind::Anime],
         }
     }
@@ -120,7 +133,11 @@ impl Mode {
     fn kind(self) -> Option<MediaKind> {
         match self {
             Self::Anime | Self::Search => Some(MediaKind::Anime),
-            Self::Navigate | Self::Library | Self::Magnet | Self::DropTorrent => None,
+            Self::Navigate
+            | Self::Library
+            | Self::Magnet
+            | Self::DropTorrent
+            | Self::Extensions => None,
         }
     }
 
@@ -156,6 +173,21 @@ enum Entry {
     IncomingMagnet(String),
     /// Open a `.torrent`-filtered native file picker (#223).
     DropTorrent,
+    /// Check all installed extensions for updates (#315).
+    CheckExtensionUpdates,
+    /// Open the Add repository dialog (#315).
+    AddExtensionRepository,
+    /// Open the Install from URL dialog (#315).
+    InstallExtensionFromUrl,
+    /// Open the Extension playground tab (#315).
+    ExtensionPlayground,
+    /// Open one installed extension's detail sheet (#315).
+    ExtensionDetail {
+        /// The extension id.
+        id: ExtensionId,
+        /// The extension display name.
+        name: String,
+    },
 }
 
 impl Entry {
@@ -183,6 +215,21 @@ impl Entry {
             Self::DropTorrent => CommandItem::new()
                 .label("/droptorrent")
                 .icon(IconName::Search),
+            Self::CheckExtensionUpdates => CommandItem::new()
+                .label("Check for extension updates")
+                .icon(IconName::RefreshCw),
+            Self::AddExtensionRepository => CommandItem::new()
+                .label("Add extension repository…")
+                .icon(IconName::Puzzle),
+            Self::InstallExtensionFromUrl => CommandItem::new()
+                .label("Install extension from URL…")
+                .icon(IconName::Puzzle),
+            Self::ExtensionPlayground => CommandItem::new()
+                .label("Extension playground")
+                .icon(IconName::Puzzle),
+            Self::ExtensionDetail { name, .. } => {
+                CommandItem::new().label(name).icon(IconName::Puzzle)
+            }
         }
     }
 }
@@ -195,6 +242,7 @@ fn entries_for(
     local: &[MediaSummary],
     remote: Option<&[MediaSummary]>,
     history: &[String],
+    extensions: &[ExtensionSummary],
 ) -> (Mode, Vec<Entry>) {
     let (mode, text) = Mode::parse(query);
     let rows = match mode {
@@ -216,6 +264,36 @@ fn entries_for(
             }
         }
         Mode::DropTorrent => vec![Entry::DropTorrent],
+        Mode::Extensions => {
+            let filter = text.trim().to_lowercase();
+            let mut rows = Vec::new();
+            let commands = [
+                ("check for extension updates", Entry::CheckExtensionUpdates),
+                ("add extension repository…", Entry::AddExtensionRepository),
+                (
+                    "install extension from url…",
+                    Entry::InstallExtensionFromUrl,
+                ),
+                ("extension playground", Entry::ExtensionPlayground),
+            ];
+            for (label, entry) in commands {
+                if filter.is_empty() || label.contains(&filter) {
+                    rows.push(entry);
+                }
+            }
+            for ext in extensions {
+                if filter.is_empty()
+                    || ext.name.to_lowercase().contains(&filter)
+                    || ext.id.as_str().to_lowercase().contains(&filter)
+                {
+                    rows.push(Entry::ExtensionDetail {
+                        id: ext.id.clone(),
+                        name: ext.name.clone(),
+                    });
+                }
+            }
+            rows
+        }
         Mode::Search | Mode::Anime => {
             let kinds = mode.kinds();
             let local: Vec<MediaSummary> = local
@@ -248,6 +326,12 @@ pub(crate) enum PaletteEvent {
     IncomingMagnet(String),
     /// The user picked `/droptorrent`; the host opens a `.torrent` picker (#223).
     DropTorrent,
+    /// The user picked `Check for extension updates` (#315).
+    CheckExtensionUpdates,
+    /// The user picked `Add extension repository…` (#315).
+    AddExtensionRepository,
+    /// The user picked `Install extension from URL…` (#315).
+    InstallExtensionFromUrl,
 }
 
 /// The palette's view, kept alive between openings by the shell.
@@ -261,6 +345,7 @@ pub(crate) struct CommandPalette {
     db: Option<Db>,
     gateway: Option<PlatformGateway>,
     anilist: Option<AniList>,
+    extensions: Option<Entity<ExtensionsStore>>,
     /// Local platform entries of both kinds, loaded when the palette opens.
     local: Vec<MediaSummary>,
     /// Remote rows for the current query; `None` while offline or waiting.
@@ -282,6 +367,7 @@ impl CommandPalette {
             db: None,
             gateway: None,
             anilist: None,
+            extensions: None,
             local: Vec::new(),
             remote: None,
             search: None,
@@ -295,6 +381,11 @@ impl CommandPalette {
         self.db = Some(db);
         self.anilist = Some(anilist);
         self.gateway = Some(gateway);
+    }
+
+    /// Gives the palette access to installed extensions for `/extensions` mode.
+    pub(crate) fn attach_extensions(&mut self, store: Entity<ExtensionsStore>) {
+        self.extensions = Some(store);
     }
 
     /// Opens in `mode`, replaces the query with `query`, focuses it (#223).
@@ -352,7 +443,8 @@ impl CommandPalette {
         let text = text.to_owned();
         self.search = None;
         self.remote = None;
-        if matches!(mode, Mode::Navigate | Mode::Library) || !needs_remote(&text) {
+        if matches!(mode, Mode::Navigate | Mode::Library | Mode::Extensions) || !needs_remote(&text)
+        {
             cx.notify();
             return;
         }
@@ -420,6 +512,19 @@ impl CommandPalette {
             Entry::OpenExplorer => cx.emit(PaletteEvent::OpenExplorer),
             Entry::IncomingMagnet(text) => cx.emit(PaletteEvent::IncomingMagnet(text)),
             Entry::DropTorrent => cx.emit(PaletteEvent::DropTorrent),
+            Entry::CheckExtensionUpdates => cx.emit(PaletteEvent::CheckExtensionUpdates),
+            Entry::AddExtensionRepository => cx.emit(PaletteEvent::AddExtensionRepository),
+            Entry::InstallExtensionFromUrl => cx.emit(PaletteEvent::InstallExtensionFromUrl),
+            Entry::ExtensionPlayground => cx.emit(PaletteEvent::Navigate(Route::Extensions {
+                tab: Some(ExtensionsTab::Playground),
+                extension: None,
+            })),
+            Entry::ExtensionDetail { id, .. } => {
+                cx.emit(PaletteEvent::Navigate(Route::Extensions {
+                    tab: None,
+                    extension: Some(id),
+                }));
+            }
         }
     }
 
@@ -430,7 +535,8 @@ impl CommandPalette {
     /// dialog when the query is empty and clears it otherwise.
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<'_, Self>) {
         let query = self.state.read(cx).query(cx);
-        if let (Mode::Search | Mode::Anime | Mode::Library | Mode::Magnet, "") = Mode::parse(&query)
+        if let (Mode::Search | Mode::Anime | Mode::Library | Mode::Magnet | Mode::Extensions, "") =
+            Mode::parse(&query)
         {
             self.state
                 .update(cx, |state, cx| state.set_query("", window, cx));
@@ -441,7 +547,17 @@ impl CommandPalette {
 impl Render for CommandPalette {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let query = self.state.read(cx).query(cx);
-        let (mode, rows) = entries_for(&query, &self.local, self.remote.as_deref(), &self.history);
+        let extensions: Vec<ExtensionSummary> = self
+            .extensions
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.read(cx).installed().to_vec());
+        let (mode, rows) = entries_for(
+            &query,
+            &self.local,
+            self.remote.as_deref(),
+            &self.history,
+            &extensions,
+        );
         let on_query = cx.entity().downgrade();
         let on_confirm = cx.entity().downgrade();
         // The rows on screen, so a pick never lands in a newer query's list.
@@ -480,6 +596,7 @@ fn empty_state(mode: Mode, cx: &App) -> impl IntoElement + use<> {
         Mode::Library => "No library command matches",
         Mode::Magnet => "Paste a magnet: link",
         Mode::DropTorrent => "Open a .torrent file",
+        Mode::Extensions => "No extension command or installed extension matches",
     };
     div()
         .id("palette-empty")
@@ -529,9 +646,10 @@ mod tests {
                 Mode::Anime,
                 Mode::Library,
                 Mode::Magnet,
-                Mode::DropTorrent
+                Mode::DropTorrent,
+                Mode::Extensions,
             ],
-            "manga stays hidden; library, magnet and droptorrent commands follow"
+            "manga stays hidden; library, magnet, droptorrent and extensions commands follow"
         );
     }
 

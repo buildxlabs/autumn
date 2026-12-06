@@ -1,10 +1,13 @@
-//! The Extensions screen (#313): tab bar plus the Installed tab.
+//! The Extensions screen (#313, #315): tab bar, Installed, Marketplace and
+//! Repositories tabs.
 //!
 //! Rows list every installed extension with health, a toggle and actions;
 //! rows needing action sort first. `render()` does no I/O; commands go
 //! through [`ExtensionsStore`], and navigation through [`AppShell::navigate`].
-//! Marketplace, Repositories and Playground are placeholders until their
-//! tickets land.
+
+pub(crate) mod install;
+mod marketplace;
+pub(crate) mod repositories;
 
 pub(crate) mod detail;
 mod playground;
@@ -18,13 +21,15 @@ use domain::{ExtensionFailure, ExtensionHealth, ExtensionId, FailureKind};
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, TestSupportExt, WeakEntity, Window,
+    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Styled, Subscription, TestSupportExt, WeakEntity,
+    Window,
     assets::IconName,
     component::{
         ActiveTheme, Icon, WindowExt,
         button::{Button, ButtonVariants},
         dialog::Dialog,
+        input::{InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
         notification::Notification,
@@ -35,6 +40,51 @@ use gpui_kit::{
 use ui_state::{ExtensionNotice, ExtensionSummary, ExtensionsStore, ExtensionsTab, Route};
 
 use crate::AppShell;
+
+/// UI-only state for the Extensions screen tabs (search input, repo filter).
+pub(crate) struct ExtensionsUi {
+    /// Search input on the Marketplace tab.
+    pub(crate) marketplace_search: Entity<InputState>,
+    /// Selected repository filter URL, or `None` for all shown repositories.
+    pub(crate) marketplace_repo_filter: Option<String>,
+    _search_events: Subscription,
+}
+
+impl std::fmt::Debug for ExtensionsUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionsUi")
+            .field("marketplace_repo_filter", &self.marketplace_repo_filter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtensionsUi {
+    /// Builds the Extensions UI state entity for one window.
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        let marketplace_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search extensions…"));
+        let search_events = cx.subscribe(&marketplace_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self {
+            marketplace_search,
+            marketplace_repo_filter: None,
+            _search_events: search_events,
+        }
+    }
+
+    /// Selects the repository whose Marketplace entries are shown.
+    pub(crate) fn set_marketplace_filter(
+        &mut self,
+        repo: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.marketplace_repo_filter = repo;
+        cx.notify();
+    }
+}
 
 /// The `⋯` menu button id prefix.
 const MORE_ID: &str = "extension-more";
@@ -47,6 +97,7 @@ const REMOVE_CONFIRM_ID: &str = "extension-remove-confirm";
 #[must_use]
 pub(crate) fn render(
     store: &Entity<ExtensionsStore>,
+    ui: &Entity<ExtensionsUi>,
     expanded: &HashSet<ExtensionId>,
     tab: Option<ExtensionsTab>,
     shell: &WeakEntity<AppShell>,
@@ -59,30 +110,32 @@ pub(crate) fn render(
 
     let body = match tab {
         ExtensionsTab::Installed => render_installed(store, expanded, shell, cx).into_any_element(),
-        ExtensionsTab::Marketplace => {
-            placeholder("Marketplace", "Browse and install extensions; coming soon.")
-                .into_any_element()
-        }
-        ExtensionsTab::Repositories => placeholder(
-            "Repositories",
-            "Manage extension repositories; coming soon.",
-        )
-        .into_any_element(),
+        ExtensionsTab::Marketplace => marketplace::render(store, ui, shell, cx).into_any_element(),
+        ExtensionsTab::Repositories => repositories::render(store, cx).into_any_element(),
         ExtensionsTab::Playground => playground::render(playground, window, cx).into_any_element(),
     };
 
     let header_meta = {
         let count = store.read(cx).repositories().len();
-        if count == 0 {
-            String::new()
-        } else {
-            format!("{count} repositories")
+        match count {
+            0 => String::new(),
+            1 => "1 repository".to_owned(),
+            _ => format!("{count} repositories"),
         }
     };
 
     let danger = colors.danger;
     let error = store.read(cx).error().map(str::to_owned);
     let tabs = tab_bar(tab, store, shell, cx);
+    let install_url_btn = (tab == ExtensionsTab::Installed).then(|| {
+        let store = store.clone();
+        let shell = shell.clone();
+        Button::new("extensions-install-url")
+            .label("Install from URL…")
+            .on_click(move |_, window, cx| {
+                install::open_from_url(window, cx, store.clone(), shell.clone());
+            })
+    });
 
     div()
         .id("extensions-screen")
@@ -108,7 +161,8 @@ pub(crate) fn render(
                     Label::new(SharedString::from(header_meta))
                         .text_color(colors.muted_foreground)
                         .text_sm(),
-                ),
+                )
+                .children(install_url_btn),
         )
         .child(tabs)
         .children(error.map(|message| error_banner(message, danger)))
@@ -777,11 +831,7 @@ fn render_inline_error(
 /// `<type> · <runtime> · <repository name | installed from manifest URL>`.
 fn meta_line(store: &ExtensionsStore, summary: &ExtensionSummary) -> String {
     let kind = "Torrent provider";
-    let runtime = match summary.runtime.as_str() {
-        "luau" => "Luau",
-        "declarative" => "Declarative",
-        other => other,
-    };
+    let runtime = runtime_label(&summary.runtime);
     let origin = if summary.removed_origin.is_some() {
         "no update checks until the repository is re-added".to_owned()
     } else if store.has_repository(&summary.origin_url) {
@@ -794,10 +844,23 @@ fn meta_line(store: &ExtensionsStore, summary: &ExtensionSummary) -> String {
     format!("{kind} · {runtime} · {origin}")
 }
 
+/// Display label for an extension runtime (`luau` or `declarative`).
+pub(crate) fn runtime_label(runtime: &str) -> &str {
+    match runtime {
+        "luau" => "Luau",
+        "declarative" => "Declarative",
+        other => other,
+    }
+}
+
 /// A small pill.
-fn pill(id: &'static str, text: &str, color: Hsla) -> impl IntoElement {
+pub(crate) fn pill(
+    id: impl Into<gpui_kit::ElementId>,
+    text: &str,
+    color: Hsla,
+) -> impl IntoElement {
     div()
-        .id(id)
+        .id(id.into())
         .px_2()
         .rounded_full()
         .border_1()
@@ -856,7 +919,7 @@ fn strike_toast_kind(kind: FailureKind) -> &'static str {
 }
 
 /// A short relative time, e.g. `3 min ago`.
-fn ago(at: SystemTime) -> String {
+pub(crate) fn ago(at: SystemTime) -> String {
     let secs = SystemTime::now()
         .duration_since(at)
         .unwrap_or(Duration::ZERO)
