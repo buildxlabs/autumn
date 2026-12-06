@@ -2,6 +2,8 @@
 
 mod account;
 mod auto_select;
+#[cfg(debug_assertions)]
+mod diagnostics;
 mod fetch_status;
 mod general;
 mod http_client;

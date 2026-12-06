@@ -1,5 +1,5 @@
-//! What runs before the window opens: app dirs, logging. The database,
-//! settings and shared client open through the engine (#58).
+//! What runs before the window opens: app dirs, logging and dev diagnostics.
+//! The database, settings and shared client open through the engine (#58).
 
 use anyhow::Context as _;
 use settings::AppPaths;
@@ -20,7 +20,7 @@ pub(crate) fn run() -> anyhow::Result<Startup> {
     paths
         .create_dirs()
         .context("could not create the app directories")?;
-    crate::logging::init(&paths.log_dir())?;
+    crate::logging::init(&paths.log_dir(), paths.data_dir())?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         config = %paths.config_dir().display(),

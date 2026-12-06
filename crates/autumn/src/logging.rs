@@ -1,5 +1,6 @@
 //! The `tracing` setup: daily log files under `<data>/logs/` plus stderr
-//! (ARCHITECTURE §7).
+//! (ARCHITECTURE §7). Debug builds also record ERROR events in the local
+//! diagnostics directory; nothing in here sends logs off the machine.
 
 use std::{fs, path::Path};
 
@@ -26,11 +27,24 @@ const MAX_LOG_FILES: usize = 7;
 /// `RUST_LOG`, when set, is the filter for both the file and stderr.
 /// Otherwise the file gets INFO and stderr gets WARN. HTTP transport
 /// diagnostics below INFO are excluded from disk regardless of `RUST_LOG`.
-pub(crate) fn init(log_dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn init(log_dir: &Path, data_dir: &Path) -> anyhow::Result<()> {
     let rust_log = std::env::var("RUST_LOG").ok();
-    subscriber(log_dir, rust_log.as_deref())?
-        .try_init()
-        .context("a global logger was already installed")
+    let subscriber = subscriber(log_dir, rust_log.as_deref())?;
+    #[cfg(debug_assertions)]
+    {
+        let diagnostics = crate::diagnostics::init(data_dir)?;
+        subscriber
+            .with(diagnostics)
+            .try_init()
+            .context("a global logger was already installed")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = data_dir;
+        subscriber
+            .try_init()
+            .context("a global logger was already installed")
+    }
 }
 
 /// Builds the file + stderr subscriber without installing it.
@@ -80,7 +94,7 @@ impl<S: Subscriber> Filter<S> for FilePrivacy {
     }
 }
 
-fn file_allows(metadata: &Metadata<'_>) -> bool {
+pub(crate) fn file_allows(metadata: &Metadata<'_>) -> bool {
     *metadata.level() <= Level::INFO
         || !matches!(
             metadata.target().split("::").next(),
