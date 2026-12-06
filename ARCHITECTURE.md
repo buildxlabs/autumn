@@ -180,6 +180,7 @@ GPUI runs its own executor on the main thread. `reqwest`, `librqbit`, `sqlx` and
 - **Provider contract (#268).** A torrent provider's chunk returns `{ search = fn }`. `search(request)` gets a `ProviderRequest` and returns `ProviderTorrent` rows; both types live in `extensions`, and `search` validates the rows and maps them to `Torrent` (ADR 0011).
 - **Network (ADR 0015).** Extension HTTP goes only through `net`'s outbound guard: a pre-send URL check, a validating DNS resolver and guarded redirects, limited to the manifest's declared hosts plus any LAN host exceptions the user approves. Requests are stateless, capped (4 MiB responses, 1 MiB requests) and rate-limited per extension. There is no filesystem access.
 - **Repositories (ADR 0013).** User-added HTTPS JSON indexes, or a direct HTTPS manifest URL. Updates are checked only against the extension's origin URL and always go through the update review; one previous version is kept for rollback. The binary ships no repository URL.
+- **Author guide.** [docs/extensions/](docs/extensions/README.md) documents the manifest, provider contract, host API, declarative sources, limits, network policy, settings, publishing and Playground for extension authors.
 
 **Security.** Loopback endpoints bind `127.0.0.1` only and put a random per-session token in every path, so other local processes can't use them. Logs redact tokens and paths on export. The updater verifies signatures before applying.
 

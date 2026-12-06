@@ -1,0 +1,28 @@
+{
+  "request": {
+    "url": "https://torznab.example.org/api",
+    "query": {
+      "t": "search",
+      "q": "{{ request.keyword }}",
+      "apikey": "{{ settings.api_key }}"
+    }
+  },
+  "response": { "type": "xml", "rows": "rss > channel > item" },
+  "fields": {
+    "name": "title",
+    "infohash": { "selector": "torznab:attr[name=infohash]", "attr": "value" },
+    "torrent_url": { "selector": "enclosure", "attr": "url" },
+    "size": { "selector": "enclosure", "attr": "length", "filters": ["parse_int"] },
+    "seeders": {
+      "selector": "torznab:attr[name=seeders]",
+      "attr": "value",
+      "filters": ["parse_int"]
+    },
+    "leechers": {
+      "selector": "torznab:attr[name=leechers]",
+      "attr": "value",
+      "filters": ["parse_int"]
+    },
+    "published": { "selector": "pubDate", "filters": ["parse_date"] }
+  }
+}

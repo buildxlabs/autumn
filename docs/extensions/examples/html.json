@@ -1,0 +1,24 @@
+{
+  "request": {
+    "url": "https://listing.example.org/?q={{ request.keyword | urlencode }}"
+  },
+  "response": { "type": "html", "rows": "table.torrent-list tbody tr" },
+  "fields": {
+    "name": { "selector": "td:nth-child(2) a", "attr": "title" },
+    "magnet_url": { "selector": "a[href^='magnet:']", "attr": "href" },
+    "torrent_url": {
+      "selector": "a[href$='.torrent']",
+      "attr": "href",
+      "filters": ["resolve_url"]
+    },
+    "size": { "selector": "td:nth-child(4)", "filters": ["parse_size"] },
+    "seeders": { "selector": "td:nth-child(6)", "filters": ["parse_int"] },
+    "leechers": { "selector": "td:nth-child(7)", "filters": ["parse_int"] },
+    "downloads": {
+      "selector": "td:nth-child(8)",
+      "filters": [{ "name": "regex_replace", "args": ["\\D", ""] }, "parse_int"]
+    },
+    "published": { "selector": "td:nth-child(5)", "filters": ["parse_date"] },
+    "files": { "selector": "td:nth-child(2) a", "all": true }
+  }
+}

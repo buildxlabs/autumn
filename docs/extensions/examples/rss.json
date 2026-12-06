@@ -1,0 +1,13 @@
+{
+  "request": { "url": "https://rss.example.org/feed" },
+  "response": { "type": "xml", "rows": "rss > channel > item" },
+  "fields": {
+    "name": "title",
+    "infohash": ["nyaa:infoHash", { "selector": "link", "filters": ["infohash_from_magnet"] }],
+    "torrent_url": "link",
+    "size": { "selector": "nyaa:size", "filters": ["parse_size"] },
+    "seeders": { "selector": "nyaa:seeders", "filters": ["parse_int"] },
+    "leechers": { "selector": "nyaa:leechers", "filters": ["parse_int"] },
+    "published": { "selector": "pubDate", "filters": ["parse_date"] }
+  }
+}
