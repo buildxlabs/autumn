@@ -823,7 +823,14 @@ impl SettingsSource for ExtensionSettings {
 /// Whether a field the form shows as `state` leaves the extension needing
 /// configuration.
 fn unset(field: &SettingField, state: &SettingState) -> bool {
-    field.required && matches!(state, SettingState::Unset) && default(&field.kind).is_none()
+    matches!(state, SettingState::Unset) && needs_input(field)
+}
+
+/// Whether a required field still needs input from the user: a valid default
+/// on the field counts as input until it is overridden (#265 §3).
+#[must_use]
+pub fn needs_input(field: &SettingField) -> bool {
+    field.required && default(&field.kind).is_none()
 }
 
 /// The value an unset field reads as.

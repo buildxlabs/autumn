@@ -141,6 +141,14 @@ pub enum AppEvent {
         /// How many updates or replaces wait for review.
         pending: usize,
     },
+    /// An automatic or manual update check finished. The store records the
+    /// time and incompatible results for both paths (#311/#316).
+    ExtensionUpdateChecks {
+        /// When the check finished.
+        at: SystemTime,
+        /// `(extension id, reason)` for every incompatible offer found.
+        incompatible: Vec<(ExtensionId, String)>,
+    },
     /// Three CPU or memory kills in a row auto-disabled an extension. Sent
     /// once, for the error toast; an [`Self::ExtensionHealthChanged`] to
     /// `AutoDisabled` is sent with it.

@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::SystemTime,
@@ -17,16 +17,19 @@ use db::{Continuity, LocalFile, ResumePoint, ScanSummary, Visibility};
 use domain::{ExtensionId, ExternalId, ListEntry, MediaId, MediaKind, PlaybackControl};
 use engine::{
     BoxFuture, EngineError, EngineServices, ExtensionSummary as EngineExtensionSummary,
-    LibraryMediaInfo, ListedEntry, PlayRequest,
+    LibraryMediaInfo, ListedEntry, PlayRequest, ReviewedCandidate,
 };
 use extensions::{
     EntryProblem, EntryState, InstallOutcome, InstallSource, InstallSummary, MarketplaceEntry,
-    PreparedInstall, RepositoryError, RepositorySummary, SettingField, SettingKind,
-    normalize_https_url,
+    PayloadDiff, PreparedInstall, RepositoryError, RepositorySummary, SettingField, SettingKind,
+    UpdateCheck, UpdateError, UpdateReview, UpdateState, normalize_https_url,
 };
 use metadata::{AiringEpisode, Cached, HomeLoad, Load, MediaDetail};
 
-use crate::{InstallOrigin, InstallPreview, MarketplaceItem, MarketplaceItemState, RepositoryInfo};
+use crate::{
+    InstallOrigin, InstallPreview, MarketplaceItem, MarketplaceItemState, RepositoryInfo,
+    UpdateReviewView,
+};
 
 /// The canned library snapshot a Home fake serves: files, media, resume
 /// points and the airing schedule.
@@ -903,14 +906,19 @@ pub struct ExtensionServices {
     installed: Arc<Mutex<Vec<crate::ExtensionSummary>>>,
     installed_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     offers: Arc<Mutex<Vec<(ExtensionId, String)>>>,
+    update_checks: Arc<Mutex<Vec<(ExtensionId, String, FakeUpdateState)>>>,
+    reviews: Arc<Mutex<HashMap<ExtensionId, Result<UpdateReviewView, String>>>>,
+    pending_replaces: Arc<Mutex<HashMap<ExtensionId, FakeReplacement>>>,
     repositories: Arc<Mutex<Vec<RepositoryInfo>>>,
     marketplace: Arc<Mutex<Vec<MarketplaceItem>>>,
     prepare_results: Arc<Mutex<HashMap<String, Result<FakePrepareOutcome, String>>>>,
     calls: Arc<Mutex<Vec<(ExtensionCommand, ExtensionId)>>>,
     repo_calls: Arc<Mutex<Vec<RepositoryCommand>>>,
     repository_refresh_errors: Arc<Mutex<HashMap<String, String>>>,
+    check_updates_calls: Arc<AtomicUsize>,
     disable_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     install_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
+    apply_gate: Arc<Mutex<Option<flume::Receiver<()>>>>,
     installed_fails: Arc<std::sync::atomic::AtomicBool>,
     release_lane_failure: Option<ExtensionId>,
     /// Settings forms served by `extension_settings`.
@@ -924,6 +932,18 @@ pub struct ExtensionServices {
     settings_writes_started: Arc<AtomicUsize>,
     /// Recorded `(id, host, added)` LAN host calls.
     lan: Arc<Mutex<Vec<(ExtensionId, String, bool)>>>,
+}
+
+#[derive(Debug, Clone)]
+enum FakeUpdateState {
+    Offered(String),
+    Incompatible { version: String, reason: String },
+}
+
+#[derive(Debug)]
+struct FakeReplacement {
+    review: UpdateReviewView,
+    lease: Weak<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -951,6 +971,12 @@ pub enum ExtensionCommand {
     Uninstall,
     /// [`EngineServices::install_extension`].
     Install,
+    /// [`EngineServices::apply_extension_update`].
+    ApplyUpdate,
+    /// [`EngineServices::skip_extension_update`].
+    SkipUpdate,
+    /// [`EngineServices::rollback_extension`].
+    Rollback,
 }
 
 /// A repository management command a test can assert was called.
@@ -1143,6 +1169,64 @@ impl ExtensionServices {
             .map_or_else(|_| Vec::new(), |c| c.clone())
     }
 
+    /// How many times `check_extension_updates` was called.
+    #[must_use]
+    pub fn check_updates_calls(&self) -> usize {
+        self.check_updates_calls.load(Ordering::Relaxed)
+    }
+
+    /// Registers a canned `UpdateReviewView` returned by `review_extension_update`
+    /// and `replace_extension`.
+    #[must_use]
+    pub fn with_review(self, review: UpdateReviewView) -> Self {
+        self.set_review(review);
+        self
+    }
+
+    /// Sets the `UpdateReviewView` returned for `review.id`.
+    pub fn set_review(&self, review: UpdateReviewView) {
+        if let Ok(mut slot) = self.reviews.lock() {
+            slot.insert(review.id.clone(), Ok(review));
+        }
+    }
+
+    /// Records a compatible update offer check result returned by
+    /// `check_extension_updates`.
+    pub fn set_offered_check(
+        &self,
+        id: ExtensionId,
+        installed: impl Into<String>,
+        offered: impl Into<String>,
+    ) {
+        if let Ok(mut checks) = self.update_checks.lock() {
+            checks.retain(|(existing, _, _)| existing != &id);
+            checks.push((
+                id,
+                installed.into(),
+                FakeUpdateState::Offered(offered.into()),
+            ));
+        }
+    }
+
+    /// Records an incompatible newer version found during update checks (#316).
+    pub fn set_incompatible_check(
+        &self,
+        id: ExtensionId,
+        installed: impl Into<String>,
+        version: impl Into<String>,
+    ) {
+        let version = version.into();
+        let reason = format!("{version} needs a newer Autumn");
+        if let Ok(mut checks) = self.update_checks.lock() {
+            checks.retain(|(existing, _, _)| existing != &id);
+            checks.push((
+                id,
+                installed.into(),
+                FakeUpdateState::Incompatible { version, reason },
+            ));
+        }
+    }
+
     /// Records `command` and returns success.
     fn record(&self, command: ExtensionCommand, id: &ExtensionId) {
         if let Ok(mut calls) = self.calls.lock() {
@@ -1176,6 +1260,15 @@ impl ExtensionServices {
     #[must_use]
     pub fn installed_snapshot_started(&self) -> bool {
         self.installed_gate.lock().is_ok_and(|gate| gate.is_none())
+    }
+
+    /// Holds the next apply after it starts, before its write.
+    pub fn pause_next_apply(&self) -> flume::Sender<()> {
+        let (release, gate) = flume::bounded(1);
+        if let Ok(mut slot) = self.apply_gate.lock() {
+            *slot = Some(gate);
+        }
+        release
     }
 
     /// Holds the next install after it starts, before its write.
@@ -1234,6 +1327,16 @@ impl ExtensionServices {
         if let Ok(mut slot) = self.prepare_results.lock() {
             slot.insert(source_key(source), result.map(FakePrepareOutcome::Ready));
         }
+    }
+
+    /// Whether a replacement is staged for `id`.
+    #[must_use]
+    pub fn has_pending_replace(&self, id: &ExtensionId) -> bool {
+        self.pending_replaces.lock().is_ok_and(|pending| {
+            pending
+                .get(id)
+                .is_some_and(|stage| stage.lease.strong_count() > 0)
+        })
     }
 
     /// Sets a `NeedsReplace` outcome for `source`.
@@ -1428,6 +1531,7 @@ impl EngineServices for ExtensionServices {
                     summary.license = row.license;
                     summary.extension_type = row.extension_type;
                     summary.declared_hosts = row.declared_hosts;
+                    summary.rollback_version = row.rollback_version;
                     summary
                 })
                 .collect())
@@ -2001,7 +2105,259 @@ impl EngineServices for ExtensionServices {
             Ok(())
         })
     }
+
+    fn check_extension_updates(&self) -> BoxFuture<Result<Vec<UpdateCheck>, EngineError>> {
+        self.check_updates_calls.fetch_add(1, Ordering::Relaxed);
+        let checks = self
+            .update_checks
+            .lock()
+            .map_or_else(|_| Vec::new(), |c| c.clone());
+        if let Ok(mut offers) = self.offers.lock() {
+            for (id, _, state) in &checks {
+                match state {
+                    FakeUpdateState::Offered(version) => {
+                        offers.retain(|(existing, _)| existing != id);
+                        offers.push((id.clone(), version.clone()));
+                    }
+                    FakeUpdateState::Incompatible { .. } => {
+                        offers.retain(|(existing, _)| existing != id);
+                    }
+                }
+            }
+        }
+        Box::pin(async move {
+            Ok(checks
+                .into_iter()
+                .map(|(id, installed, state)| {
+                    let state = match state {
+                        FakeUpdateState::Offered(version) => UpdateState::Offered { version },
+                        FakeUpdateState::Incompatible { version, reason } => {
+                            UpdateState::Incompatible { version, reason }
+                        }
+                    };
+                    UpdateCheck::for_test(id, installed, state)
+                })
+                .collect())
+        })
+    }
+
+    fn review_extension_update(
+        &self,
+        id: ExtensionId,
+    ) -> BoxFuture<Result<UpdateReview, EngineError>> {
+        let configured = self
+            .reviews
+            .lock()
+            .ok()
+            .and_then(|reviews| reviews.get(&id).cloned());
+        let offer_version = self.offers.lock().ok().and_then(|offers| {
+            offers
+                .iter()
+                .find(|(existing, _)| existing == &id)
+                .map(|(_, version)| version.clone())
+        });
+        let installed_row = self
+            .installed
+            .lock()
+            .ok()
+            .and_then(|rows| rows.iter().find(|row| row.id == id).cloned());
+        Box::pin(async move {
+            match configured {
+                Some(Ok(view)) => Ok(review_to_engine(&view)),
+                Some(Err(reason)) => Err(UpdateError::Package(reason).into()),
+                None => {
+                    let Some(row) = installed_row else {
+                        return Err(UpdateError::NoOffer(id).into());
+                    };
+                    let Some(to_version) = offer_version else {
+                        return Err(UpdateError::NoOffer(id).into());
+                    };
+                    let mut review = UpdateReview::for_test(&id, row.name, row.version, to_version);
+                    review.runtime = row.runtime;
+                    review.origin_url = row.origin_url;
+                    Ok(review)
+                }
+            }
+        })
+    }
+
+    fn apply_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            let review =
+                if candidate.is_replacement() {
+                    services.pending_replaces.lock().ok().and_then(|pending| {
+                        let stage = pending.get(&id)?;
+                        (stage.lease.strong_count() > 0).then(|| stage.review.clone())
+                    })
+                } else {
+                    services.reviews.lock().ok().and_then(|reviews| {
+                        reviews.get(&id).and_then(|res| res.as_ref().ok()).cloned()
+                    })
+                };
+            let offered_version = services.offers.lock().ok().and_then(|offers| {
+                offers
+                    .iter()
+                    .find(|(existing, _)| existing == &id)
+                    .map(|(_, v)| v.clone())
+            });
+            let current = if candidate.is_replacement() {
+                review.as_ref().map(|review| review.to_version.as_str())
+            } else {
+                offered_version.as_deref()
+            };
+            if current != Some(candidate.version()) {
+                return Err(UpdateError::OfferChanged(id).into());
+            }
+            let gate = services
+                .apply_gate
+                .lock()
+                .ok()
+                .and_then(|mut gate| gate.take());
+            services.record(ExtensionCommand::ApplyUpdate, &id);
+            if let Some(gate) = gate {
+                let _ = gate.recv_async().await;
+            }
+            if let Ok(mut offers) = services.offers.lock() {
+                offers.retain(|(existing, _)| existing != &id);
+            }
+            if let Ok(mut pending) = services.pending_replaces.lock() {
+                pending.remove(&id);
+            }
+            let next_version = review
+                .as_ref()
+                .map(|r| r.to_version.clone())
+                .or(offered_version);
+            if let Some(next_version) = &next_version {
+                if let Ok(mut installed) = services.installed.lock()
+                    && let Some(row) = installed.iter_mut().find(|row| row.id == id)
+                {
+                    row.rollback_version = Some(row.version.clone());
+                    row.version.clone_from(next_version);
+                    if let Some(rev) = &review {
+                        if !rev.origin_url.is_empty() {
+                            row.origin_url.clone_from(&rev.origin_url);
+                            row.removed_origin = None;
+                        }
+                        if !rev.settings.added_required.is_empty() {
+                            row.needs_configuration = true;
+                            for key in &rev.settings.added_required {
+                                if !row.missing_settings.contains(key) {
+                                    row.missing_settings.push(key.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut items) = services.marketplace.lock() {
+                    for item in items.iter_mut() {
+                        if item.id.as_deref() == Some(id.as_str()) {
+                            item.state = MarketplaceItemState::Installed {
+                                version: next_version.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn skip_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let current = self.offers.lock().ok().and_then(|offers| {
+            offers
+                .iter()
+                .find(|(existing, _)| *existing == id)
+                .map(|(_, v)| v.clone())
+        });
+        if current.as_deref() != Some(candidate.version()) || candidate.is_replacement() {
+            return Box::pin(async move { Err(UpdateError::OfferChanged(id).into()) });
+        }
+        self.record(ExtensionCommand::SkipUpdate, &id);
+        if let Ok(mut offers) = self.offers.lock() {
+            offers.retain(|(existing, _)| existing != &id);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn rollback_extension(
+        &self,
+        id: ExtensionId,
+        expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        let services = self.clone();
+        Box::pin(async move {
+            let mut installed = services
+                .installed
+                .lock()
+                .map_err(|error| UpdateError::Package(error.to_string()))?;
+            let row = installed
+                .iter_mut()
+                .find(|row| row.id == id)
+                .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+            let prev = row
+                .rollback_version
+                .as_deref()
+                .ok_or_else(|| UpdateError::NoRollback(id.clone()))?;
+            if prev != expected_version {
+                return Err(UpdateError::RollbackChanged(id).into());
+            }
+            row.version = expected_version;
+            row.rollback_version = None;
+            services.record(ExtensionCommand::Rollback, &id);
+            Ok(())
+        })
+    }
+
+    fn replace_extension(
+        &self,
+        prepared: PreparedInstall,
+    ) -> BoxFuture<Result<UpdateReview, EngineError>> {
+        let summary = prepared.summary;
+        let id = summary.id.clone();
+        let configured = self
+            .reviews
+            .lock()
+            .ok()
+            .and_then(|reviews| reviews.get(&id).and_then(|res| res.as_ref().ok()).cloned());
+        let installed_row = self
+            .installed
+            .lock()
+            .ok()
+            .and_then(|rows| rows.iter().find(|row| row.id == id).cloned());
+        let view = configured.unwrap_or_else(|| {
+            let (from_version, old_origin) = installed_row.map_or_else(
+                || ("0.0.0".to_owned(), String::new()),
+                |row| (row.version, row.origin_url),
+            );
+            UpdateReviewView::new(id.clone(), summary.name, from_version, summary.version)
+                .with_origin(summary.origin_url.clone(), None)
+                .with_runtime(summary.runtime)
+                .with_origin_change(Some((old_origin, summary.origin_url)))
+        });
+        let mut engine_review = review_to_engine(&view);
+        let lease = engine_review.candidate.stage_for_test();
+        if let Ok(mut pending) = self.pending_replaces.lock() {
+            pending.insert(
+                id,
+                FakeReplacement {
+                    review: view,
+                    lease,
+                },
+            );
+        }
+        Box::pin(async move { Ok(engine_review) })
+    }
 }
+
 /// A release-list fixture for episode 1 of a catalog entry.
 #[must_use]
 pub fn release_list_context() -> crate::release_list::ReleaseListContext {
@@ -2022,4 +2378,41 @@ pub fn release_list_context() -> crate::release_list::ReleaseListContext {
         prefill_query: "Frieren".to_owned(),
         failure_reason: None,
     }
+}
+
+fn review_to_engine(view: &UpdateReviewView) -> UpdateReview {
+    let mut review = UpdateReview::for_test(
+        &view.id,
+        view.name.clone(),
+        view.from_version.clone(),
+        view.to_version.clone(),
+    );
+    review.api_version = view.api_version;
+    review.runtime.clone_from(&view.runtime);
+    review.origin_url.clone_from(&view.origin_url);
+    review.repository.clone_from(&view.repository);
+    review.notes.clone_from(&view.notes);
+    review.origin_change.clone_from(&view.origin_change);
+    review.hosts.added.clone_from(&view.hosts.added);
+    review.hosts.widened.clone_from(&view.hosts.widened);
+    review.hosts.removed.clone_from(&view.hosts.removed);
+    review
+        .settings
+        .added_required
+        .clone_from(&view.settings.added_required);
+    review.settings.removed.clone_from(&view.settings.removed);
+    review.settings.retyped.clone_from(&view.settings.retyped);
+    review
+        .settings
+        .secrets_cleared
+        .clone_from(&view.settings.secrets_cleared);
+    review.old_payload.clone_from(&view.old_payload);
+    review.new_payload.clone_from(&view.new_payload);
+    review.diff = PayloadDiff {
+        patch: view.diff.patch.clone(),
+        additions: view.diff.additions,
+        deletions: view.diff.deletions,
+        too_large: view.diff.too_large,
+    };
+    review
 }

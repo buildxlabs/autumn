@@ -14,8 +14,9 @@ use std::{
 use domain::{AppEvent, ExtensionHealth, ExtensionId, FailureKind};
 use engine::{BoxFuture, EngineError, EngineServices};
 use extensions::{
-    EntryProblem, EntryState, InstallOutcome, InstallSource, InstallSummary, MarketplaceEntry,
-    RepositorySummary, SettingField, SettingKind,
+    EntryProblem, EntryState, HostDiff, InstallOutcome, InstallSource, InstallSummary,
+    MarketplaceEntry, RepositorySummary, SettingField, SettingKind, SettingsDiff, UpdateCheck,
+    UpdateError, UpdateReview, UpdateState,
 };
 use futures::channel::oneshot;
 use gpui_kit::{App, Context, EventEmitter, Task};
@@ -63,6 +64,8 @@ pub struct ExtensionSummary {
     pub extension_type: String,
     /// Hosts the extension may contact, from `permissions.hosts`.
     pub declared_hosts: Vec<String>,
+    /// Previous version kept in the one-step rollback slot, if any.
+    pub rollback_version: Option<String>,
 }
 
 impl ExtensionSummary {
@@ -91,6 +94,7 @@ impl ExtensionSummary {
             license: None,
             extension_type: "torrent-provider".to_owned(),
             declared_hosts: Vec::new(),
+            rollback_version: None,
         }
     }
 
@@ -111,6 +115,7 @@ impl ExtensionSummary {
             license: row.license,
             extension_type: row.extension_type,
             declared_hosts: row.declared_hosts,
+            rollback_version: row.rollback_version,
         }
     }
 }
@@ -150,6 +155,14 @@ pub struct ExtensionsStore {
     /// The offered version per extension with a compatible, unskipped
     /// update or replace waiting for review.
     offers: HashMap<ExtensionId, String>,
+    /// Extensions whose latest remote version needs a newer Autumn (#316).
+    incompatible_offers: HashMap<ExtensionId, String>,
+    /// When the user last completed an update check, if known.
+    last_update_check: Option<SystemTime>,
+    /// Whether an explicit update check is currently running.
+    checking_updates: bool,
+    /// Active explicit update-check task.
+    update_check_task: Option<Task<()>>,
     /// The added repositories' URLs, names, status and entry counts.
     repositories: Vec<RepositoryInfo>,
     /// Listings from shown repositories.
@@ -632,6 +645,311 @@ pub enum InstallPreparation {
     },
 }
 
+/// The opaque handle a review sheet passes back to apply or skip a candidate.
+/// It carries the version, origin and digest the user actually reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedUpdateCandidate(engine::ReviewedCandidate);
+
+/// A bounded payload diff prepared with the review, off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PayloadDiffView {
+    /// A unified patch, empty when the payload exceeded the diff budget.
+    pub patch: String,
+    /// Lines added by the candidate.
+    pub additions: usize,
+    /// Lines removed by the installed version.
+    pub deletions: usize,
+    /// Whether the patch was skipped and a changed-line count is shown.
+    pub too_large: bool,
+}
+
+/// Host permission differences between an installed extension and an update.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HostChanges {
+    /// New host patterns added by the update.
+    pub added: Vec<String>,
+    /// Host patterns widened to a wildcard, as `(old, new)`.
+    pub widened: Vec<(String, String)>,
+    /// Host patterns removed by the update.
+    pub removed: Vec<String>,
+}
+
+impl HostChanges {
+    /// Creates host changes with explicit added, widened and removed lists.
+    #[must_use]
+    pub fn new(added: Vec<String>, widened: Vec<(String, String)>, removed: Vec<String>) -> Self {
+        Self {
+            added,
+            widened,
+            removed,
+        }
+    }
+
+    /// Whether there are no declared host changes at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.widened.is_empty() && self.removed.is_empty()
+    }
+
+    /// Whether any new or widened host requires fresh user consent.
+    #[must_use]
+    pub fn has_new_or_widened(&self) -> bool {
+        !self.added.is_empty() || !self.widened.is_empty()
+    }
+
+    fn from_engine(hosts: HostDiff) -> Self {
+        Self {
+            added: hosts.added,
+            widened: hosts.widened,
+            removed: hosts.removed,
+        }
+    }
+}
+
+/// Settings-schema differences shown in the update review sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SettingsChanges {
+    /// New `required` settings keys with no default.
+    pub added_required: Vec<String>,
+    /// Settings keys removed by the update.
+    pub removed: Vec<String>,
+    /// Settings keys whose type changed so values are cleared.
+    pub retyped: Vec<String>,
+    /// Secret keys whose keychain entries are cleared.
+    pub secrets_cleared: Vec<String>,
+}
+
+impl SettingsChanges {
+    /// Whether there are no settings-schema changes at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.added_required.is_empty()
+            && self.removed.is_empty()
+            && self.retyped.is_empty()
+            && self.secrets_cleared.is_empty()
+    }
+
+    /// Sets the `added_required` keys.
+    #[must_use]
+    pub fn with_added_required(mut self, keys: Vec<String>) -> Self {
+        self.added_required = keys;
+        self
+    }
+
+    /// Sets the `removed` keys.
+    #[must_use]
+    pub fn with_removed(mut self, keys: Vec<String>) -> Self {
+        self.removed = keys;
+        self
+    }
+
+    /// Sets the `retyped` keys.
+    #[must_use]
+    pub fn with_retyped(mut self, keys: Vec<String>) -> Self {
+        self.retyped = keys;
+        self
+    }
+
+    /// Sets the `secrets_cleared` keys.
+    #[must_use]
+    pub fn with_secrets_cleared(mut self, keys: Vec<String>) -> Self {
+        self.secrets_cleared = keys;
+        self
+    }
+
+    fn from_engine(settings: SettingsDiff) -> Self {
+        Self {
+            added_required: settings.added_required,
+            removed: settings.removed,
+            retyped: settings.retyped,
+            secrets_cleared: settings.secrets_cleared,
+        }
+    }
+}
+
+/// Everything the update or replace review sheet presents before applying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateReviewView {
+    /// The extension id.
+    pub id: ExtensionId,
+    /// Display name from the candidate manifest.
+    pub name: String,
+    /// Currently installed version.
+    pub from_version: String,
+    /// Candidate version to install.
+    pub to_version: String,
+    /// Candidate manifest `api_version`.
+    pub api_version: u32,
+    /// Candidate manifest runtime (`luau` or `declarative`).
+    pub runtime: String,
+    /// Candidate origin URL.
+    pub origin_url: String,
+    /// Display name of the repository carrying the update, when known.
+    pub repository: Option<String>,
+    /// Candidate release `notes`, if any.
+    pub notes: Option<String>,
+    /// Present for cross-origin replacements as `(old_origin, new_origin)`.
+    pub origin_change: Option<(String, String)>,
+    /// Host permission changes.
+    pub hosts: HostChanges,
+    /// Settings-schema changes.
+    pub settings: SettingsChanges,
+    /// Previous payload text (Luau source or declarative JSON).
+    pub old_payload: String,
+    /// New payload text (Luau source or declarative JSON).
+    pub new_payload: String,
+    /// The handle apply and skip must present at commit time.
+    pub candidate: ReviewedUpdateCandidate,
+    /// The bounded diff of the two payloads.
+    pub diff: PayloadDiffView,
+}
+
+impl UpdateReviewView {
+    /// Builds a clean review model for tests, defaulting unchanged fields.
+    #[must_use]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new(
+        id: ExtensionId,
+        name: impl Into<String>,
+        from_version: impl Into<String>,
+        to_version: impl Into<String>,
+    ) -> Self {
+        let to_version = to_version.into();
+        let candidate = ReviewedUpdateCandidate(
+            UpdateReview::for_test(&id, "", "", to_version.clone())
+                .candidate
+                .into(),
+        );
+        Self {
+            id,
+            name: name.into(),
+            from_version: from_version.into(),
+            to_version,
+            api_version: 1,
+            runtime: "luau".to_owned(),
+            origin_url: String::new(),
+            repository: None,
+            notes: None,
+            origin_change: None,
+            hosts: HostChanges::default(),
+            settings: SettingsChanges::default(),
+            old_payload: String::new(),
+            new_payload: String::new(),
+            candidate,
+            diff: PayloadDiffView::default(),
+        }
+    }
+
+    /// Sets the repository name and origin URL.
+    #[must_use]
+    pub fn with_origin(
+        mut self,
+        origin_url: impl Into<String>,
+        repository: Option<String>,
+    ) -> Self {
+        self.origin_url = origin_url.into();
+        self.repository = repository;
+        self
+    }
+
+    /// Sets `api_version`.
+    #[must_use]
+    pub fn with_api_version(mut self, api_version: u32) -> Self {
+        self.api_version = api_version;
+        self
+    }
+
+    /// Sets the runtime (`"luau"` or `"declarative"`).
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: impl Into<String>) -> Self {
+        self.runtime = runtime.into();
+        self
+    }
+
+    /// Sets release notes.
+    #[must_use]
+    pub fn with_notes(mut self, notes: Option<String>) -> Self {
+        self.notes = notes;
+        self
+    }
+
+    /// Sets the origin change banner `(old, new)`.
+    #[must_use]
+    pub fn with_origin_change(mut self, origin_change: Option<(String, String)>) -> Self {
+        self.origin_change = origin_change;
+        self
+    }
+
+    /// Sets host permission changes.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: HostChanges) -> Self {
+        self.hosts = hosts;
+        self
+    }
+
+    /// Sets settings-schema changes.
+    #[must_use]
+    pub fn with_settings(mut self, settings: SettingsChanges) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Sets old and new payload text.
+    #[must_use]
+    pub fn with_payloads(
+        mut self,
+        old_payload: impl Into<String>,
+        new_payload: impl Into<String>,
+    ) -> Self {
+        self.old_payload = old_payload.into();
+        self.new_payload = new_payload.into();
+        self
+    }
+
+    /// Sets the reviewed candidate handle, for resolved offers and tests.
+    #[must_use]
+    pub fn with_candidate(mut self, candidate: ReviewedUpdateCandidate) -> Self {
+        self.candidate = candidate;
+        self
+    }
+
+    /// Sets a prepared payload diff, for precomputed reviews and tests.
+    #[must_use]
+    pub fn with_diff(mut self, diff: PayloadDiffView) -> Self {
+        self.diff = diff;
+        self
+    }
+
+    fn from_engine(review: UpdateReview) -> Self {
+        Self {
+            id: review.id,
+            name: review.name,
+            from_version: review.from_version,
+            to_version: review.to_version,
+            api_version: review.api_version,
+            runtime: review.runtime,
+            origin_url: review.origin_url,
+            repository: review.repository,
+            notes: review.notes,
+            origin_change: review.origin_change,
+            hosts: HostChanges::from_engine(review.hosts),
+            settings: SettingsChanges::from_engine(review.settings),
+            old_payload: review.old_payload,
+            new_payload: review.new_payload,
+            candidate: ReviewedUpdateCandidate(review.candidate.into()),
+            diff: PayloadDiffView {
+                patch: review.diff.patch,
+                additions: review.diff.additions,
+                deletions: review.diff.deletions,
+                too_large: review.diff.too_large,
+            },
+        }
+    }
+}
+
 /// What the screen needs to know happened, beyond the store's contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -686,6 +1004,10 @@ impl ExtensionsStore {
             services: None,
             installed: Vec::new(),
             offers: HashMap::new(),
+            incompatible_offers: HashMap::new(),
+            last_update_check: None,
+            checking_updates: false,
+            update_check_task: None,
             repositories: Vec::new(),
             marketplace: Vec::new(),
             marketplace_loading: false,
@@ -745,6 +1067,34 @@ impl ExtensionsStore {
     #[must_use]
     pub fn offer(&self, id: &ExtensionId) -> Option<&str> {
         self.offers.get(id).map(String::as_str)
+    }
+
+    /// Reason an available newer version cannot run on this Autumn build (#316).
+    #[must_use]
+    pub fn incompatible_offer(&self, id: &ExtensionId) -> Option<&str> {
+        self.incompatible_offers.get(id).map(String::as_str)
+    }
+
+    /// When update checks last finished, if checked in this session.
+    #[must_use]
+    pub fn last_update_check(&self) -> Option<SystemTime> {
+        self.last_update_check
+    }
+
+    /// Whether an update check is currently running.
+    #[must_use]
+    pub fn checking_updates(&self) -> bool {
+        self.checking_updates
+    }
+
+    /// Extension ids with pending compatible update offers, in screen order.
+    #[must_use]
+    pub fn sorted_offers(&self) -> Vec<ExtensionId> {
+        self.sorted_installed()
+            .into_iter()
+            .filter(|row| row.enabled && self.offers.contains_key(&row.id))
+            .map(|row| row.id.clone())
+            .collect()
     }
 
     /// The added repositories, for the row origin line and the count.
@@ -965,10 +1315,30 @@ impl ExtensionsStore {
             let repo = call(cx, services.add_repository(url)).await?;
             let info = RepositoryInfo::from_engine(repo);
             let _ = store.update(cx, |store, cx| {
-                store.load_marketplace(cx);
+                store.marketplace_requested = true;
+                store.refresh(cx);
             });
             Ok(info)
         })
+    }
+
+    /// Re-adds `url` from the detail sheet, keeping the task alive until it
+    /// finishes so the clicked action cannot be cancelled by dropping it.
+    pub fn readd_repository(&mut self, url: String, cx: &mut Context<'_, Self>) {
+        if self.repo_commands.contains_key(&url) {
+            return;
+        }
+        let add = self.add_repository(url.clone(), cx);
+        let key = url.clone();
+        self.repo_commands.insert(
+            url,
+            cx.spawn(async move |store, cx| {
+                let _ = add.await;
+                let _ = store.update(cx, |store, _| {
+                    store.repo_commands.remove(&key);
+                });
+            }),
+        );
     }
 
     /// Removes a repository and its cached listings; installed extensions stay.
@@ -1159,6 +1529,174 @@ impl ExtensionsStore {
         self.run_command(id, cx, |services, id| services.uninstall_extension(id));
     }
 
+    /// Rolls back an extension to its previous snapshot (#316). The confirmed
+    /// write belongs to the store and survives the dialog closing.
+    pub fn rollback(
+        &mut self,
+        id: &ExtensionId,
+        expected_version: String,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let target = id.clone();
+        self.run_confirmed(target.clone(), cx, move |services| {
+            services.rollback_extension(target, expected_version)
+        })
+    }
+
+    /// Checks every installed extension's origin for updates now (#316).
+    pub fn check_updates(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.checking_updates = true;
+        cx.notify();
+        self.update_check_task = Some(cx.spawn(async move |store, cx| {
+            let checks = call(cx, services.check_extension_updates()).await;
+            let refresh = store.update(cx, |store, cx| {
+                match checks {
+                    Ok(checks) => {
+                        store.last_update_check = Some(SystemTime::now());
+                        store.apply_update_checks(&checks);
+                    }
+                    Err(message) => store.error = Some(message),
+                }
+                store.refresh_after_mutation(cx)
+            });
+            if let Ok(refresh) = refresh {
+                let _ = refresh.await;
+            }
+            let _ = store.update(cx, |store, cx| {
+                store.checking_updates = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_update_checks(&mut self, checks: &[UpdateCheck]) {
+        self.incompatible_offers.clear();
+        for check in checks {
+            if let UpdateState::Incompatible { reason, .. } = &check.state {
+                self.incompatible_offers
+                    .insert(check.id.clone(), reason.clone());
+            }
+        }
+    }
+
+    /// Fetches the diff, host changes and settings migration details for an
+    /// update offer (#316). Returns `None` when the offer has gone away.
+    pub fn review_update(
+        &self,
+        id: &ExtensionId,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<Option<UpdateReviewView>, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("update review service is unavailable".to_owned()));
+        };
+        let target = id.clone();
+        cx.spawn(async move |_, cx| {
+            call(
+                cx,
+                Box::pin(async move {
+                    match services.review_extension_update(target).await {
+                        Ok(review) => Ok(Some(UpdateReviewView::from_engine(review))),
+                        Err(EngineError::Update(UpdateError::NoOffer(_))) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                }),
+            )
+            .await
+        })
+    }
+
+    /// Stages a cross-origin replacement package for review (#316).
+    pub fn prepare_replace(
+        &self,
+        package: PreparedPackage,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<UpdateReviewView, String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension replace service is unavailable".to_owned()));
+        };
+        cx.spawn(async move |_, cx| {
+            let review = call(cx, services.replace_extension(package.inner)).await?;
+            Ok(UpdateReviewView::from_engine(review))
+        })
+    }
+
+    /// Applies the reviewed update or staged replacement (#316). The store
+    /// owns the write once confirmed, so closing the sheet cannot cancel it.
+    pub fn apply_update(
+        &mut self,
+        candidate: ReviewedUpdateCandidate,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let engine = candidate.0;
+        let id = engine.id().clone();
+        self.run_confirmed(id, cx, move |services| {
+            services.apply_extension_update(engine.id().clone(), engine)
+        })
+    }
+
+    /// Records the reviewed version as skipped and clears its offer (#316).
+    pub fn skip_update(
+        &mut self,
+        candidate: ReviewedUpdateCandidate,
+        cx: &mut Context<'_, Self>,
+    ) -> Task<Result<(), String>> {
+        let engine = candidate.0;
+        let id = engine.id().clone();
+        self.run_confirmed(id, cx, move |services| {
+            services.skip_extension_update(engine.id().clone(), engine)
+        })
+    }
+
+    /// Keeps a confirmed mutation alive independently of its result listener.
+    fn run_confirmed(
+        &mut self,
+        id: ExtensionId,
+        cx: &mut Context<'_, Self>,
+        command: impl FnOnce(Arc<dyn EngineServices>) -> BoxFuture<Result<(), EngineError>> + 'static,
+    ) -> Task<Result<(), String>> {
+        let Some(services) = self.services.as_ref().map(Arc::clone) else {
+            return Task::ready(Err("extension service is unavailable".to_owned()));
+        };
+        if self.confirmed.contains_key(&id) || self.commands.contains_key(&id) {
+            return Task::ready(Err(
+                "An action for this extension is already running.".to_owned()
+            ));
+        }
+        self.error = None;
+        let (result_tx, result_rx) = oneshot::channel();
+        let target = id.clone();
+        let task = cx.spawn(async move |store, cx| {
+            let result = async {
+                call(cx, command(services)).await?;
+                let refresh = store
+                    .update(cx, Self::refresh_after_mutation)
+                    .map_err(|error| error.to_string())?;
+                refresh
+                    .await
+                    .map_err(|_| "The extension refresh ended without a result.".to_owned())?
+            }
+            .await;
+            let _ = store.update(cx, |store, cx| {
+                store.confirmed.remove(&target);
+                if let Err(message) = &result {
+                    store.error = Some(message.clone());
+                    store.refresh(cx);
+                }
+                cx.notify();
+            });
+            let _ = result_tx.send(result);
+        });
+        self.confirmed.insert(id, task);
+        cx.background_executor().spawn(async move {
+            result_rx
+                .await
+                .map_err(|_| "The extension action ended without a result.".to_owned())?
+        })
+    }
+
     /// Runs the mutation through the bridge. Only a command for the same
     /// extension can replace it. The store reloads when it finishes.
     fn run_command(
@@ -1219,6 +1757,11 @@ impl ExtensionsStore {
                 if let Some(events) = &mut self.health_during_load {
                     events.insert(id.clone(), (health.clone(), traceback.clone()));
                 }
+            }
+            AppEvent::ExtensionUpdateChecks { at, incompatible } => {
+                self.last_update_check = Some(*at);
+                self.incompatible_offers = incompatible.iter().cloned().collect();
+                cx.notify();
             }
             AppEvent::ExtensionUpdatesChanged { .. } => self.refresh(cx),
             AppEvent::ExtensionAutoDisabled { id, failure } => {

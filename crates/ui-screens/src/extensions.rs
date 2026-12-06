@@ -8,6 +8,7 @@
 pub(crate) mod install;
 mod marketplace;
 pub(crate) mod repositories;
+pub(crate) mod update_review;
 
 pub(crate) mod detail;
 mod playground;
@@ -26,7 +27,7 @@ use gpui_kit::{
     Window,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, WindowExt,
+        ActiveTheme, Disableable, Icon, WindowExt,
         button::{Button, ButtonVariants},
         dialog::Dialog,
         input::{InputEvent, InputState},
@@ -95,6 +96,10 @@ const REMOVE_CONFIRM_ID: &str = "extension-remove-confirm";
 
 /// Renders the Extensions screen for `tab`; `shell` navigates between tabs.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "composition root passes each owned screen entity once"
+)]
 pub(crate) fn render(
     store: &Entity<ExtensionsStore>,
     ui: &Entity<ExtensionsUi>,
@@ -186,18 +191,6 @@ fn error_banner(message: String, danger: Hsla) -> impl IntoElement {
         .test_support()
 }
 
-/// A titled placeholder for a tab whose ticket hasn't landed.
-fn placeholder(title: &str, message: &str) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!(
-            "extensions-placeholder-{}",
-            title.to_lowercase()
-        )))
-        .p_4()
-        .child(Label::new(SharedString::from(title.to_owned())).text_lg())
-        .child(Label::new(SharedString::from(message.to_owned())))
-}
-
 /// The Installed · Marketplace · Repositories · Playground tab bar.
 fn tab_bar(
     active: ExtensionsTab,
@@ -286,17 +279,29 @@ fn tab_key(tab: ExtensionsTab) -> &'static str {
     }
 }
 
-/// The Installed tab: sorted rows, or an empty state.
+/// The Installed tab: update toolbar, offer banner and sorted rows, or an
+/// empty state.
 fn render_installed(
     store: &Entity<ExtensionsStore>,
     expanded: &HashSet<ExtensionId>,
     shell: &WeakEntity<AppShell>,
     cx: &mut Context<'_, AppShell>,
 ) -> impl IntoElement {
+    let colors = cx.theme().colors;
     let installed_len;
+    let last_check;
+    let checking;
+    let offers;
     {
         let data = store.read(cx);
         installed_len = data.installed().len();
+        last_check = data.last_update_check();
+        checking = if data.checking_updates() {
+            UpdateCheckState::Checking
+        } else {
+            UpdateCheckState::Idle
+        };
+        offers = data.sorted_offers();
     }
     if installed_len == 0 {
         return empty_state(store, shell, cx).into_any_element();
@@ -311,7 +316,16 @@ fn render_installed(
             .collect()
     };
 
-    let mut list = div().flex().flex_col().gap_2();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(render_updates_toolbar(store, last_check, checking, &colors));
+
+    if !offers.is_empty() {
+        list = list.child(render_updates_banner(store, offers, &colors));
+    }
+
     for id in ordered {
         let summary = {
             let data = store.read(cx);
@@ -322,6 +336,87 @@ fn render_installed(
         }
     }
     list.into_any_element()
+}
+
+#[derive(Clone, Copy)]
+enum UpdateCheckState {
+    Idle,
+    Checking,
+}
+
+fn render_updates_toolbar(
+    store: &Entity<ExtensionsStore>,
+    last_check: Option<SystemTime>,
+    state: UpdateCheckState,
+    colors: &gpui_kit::component::ThemeColor,
+) -> impl IntoElement {
+    let checking = matches!(state, UpdateCheckState::Checking);
+    let checked_label = match last_check {
+        Some(at) => format!("Checked for updates {}", ago(at)),
+        None => "Updates not checked yet".to_owned(),
+    };
+    let store_check = store.clone();
+    div()
+        .id("extensions-updates-toolbar")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            Label::new(SharedString::from(checked_label))
+                .text_xs()
+                .text_color(colors.muted_foreground),
+        )
+        .child(div().flex_1())
+        .child(
+            Button::new("extensions-check-updates")
+                .label(if checking {
+                    "Checking…"
+                } else {
+                    "↻ Check for updates"
+                })
+                .ghost()
+                .disabled(checking)
+                .on_click(move |_, _, cx| {
+                    store_check.update(cx, ExtensionsStore::check_updates);
+                }),
+        )
+        .test_support()
+}
+
+fn render_updates_banner(
+    store: &Entity<ExtensionsStore>,
+    offers: Vec<ExtensionId>,
+    colors: &gpui_kit::component::ThemeColor,
+) -> impl IntoElement {
+    let count = offers.len();
+    let copy = if count == 1 {
+        "1 update ready to review. Updates never install without review.".to_owned()
+    } else {
+        format!("{count} updates ready to review. Updates never install without review.")
+    };
+    let store_banner = store.clone();
+    div()
+        .id("extensions-updates-banner")
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(colors.primary)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(Label::new(SharedString::from(copy)).text_sm().flex_1())
+        .child(
+            Button::new("extensions-review-updates")
+                .label("Review updates")
+                .primary()
+                .on_click(move |_, window, cx| {
+                    update_review::open_review(window, cx, store_banner.clone(), offers.clone());
+                }),
+        )
+        .test_support()
 }
 
 /// Empty Installed state. With no repository, point at Add repository
@@ -415,11 +510,19 @@ fn render_title(
             colors.muted_foreground,
         ));
     }
-    if let Some(offered) = store.read(cx).offer(&summary.id).map(str::to_owned) {
+    let store_ref = store.read(cx);
+    if let Some(offered) = store_ref.offer(&summary.id).map(str::to_owned) {
         title = title.child(pill(
             "extension-pill-update",
             &format!("Update {offered}"),
             colors.primary,
+        ));
+    } else if let Some(incompatible) = store_ref.incompatible_offer(&summary.id).map(str::to_owned)
+    {
+        title = title.child(pill(
+            "extension-pill-incompatible",
+            &incompatible,
+            colors.muted_foreground,
         ));
     }
     title
@@ -562,6 +665,10 @@ fn render_row(
         );
     }
 
+    if let Some(action) = render_row_primary_action(store, summary, shell, cx) {
+        row = row.child(action);
+    }
+
     // Enabled toggle.
     {
         let store = store.clone();
@@ -593,6 +700,79 @@ fn render_row(
     .test_support()
 }
 
+fn render_row_primary_action(
+    store: &Entity<ExtensionsStore>,
+    summary: &ExtensionSummary,
+    shell: &WeakEntity<AppShell>,
+    cx: &Context<'_, AppShell>,
+) -> Option<gpui_kit::AnyElement> {
+    let id = &summary.id;
+    let auto_disabled = matches!(summary.health, ExtensionHealth::AutoDisabled(_));
+    if auto_disabled {
+        let store = store.clone();
+        let id = id.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "extension-reenable-{}",
+                id.as_str()
+            )))
+            .label("Re-enable")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let id = id.clone();
+                store.update(cx, |store, cx| store.reenable(&id, cx));
+            })
+            .into_any_element(),
+        )
+    } else if summary.needs_configuration && summary.enabled {
+        let shell = shell.clone();
+        let id = id.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "extension-configure-{}",
+                id.as_str()
+            )))
+            .label("Configure…")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.navigate(
+                        Route::Extensions {
+                            tab: None,
+                            extension: Some(id.clone()),
+                        },
+                        cx,
+                    );
+                });
+            })
+            .into_any_element(),
+        )
+    } else if store.read(cx).offer(id).is_some() {
+        let store_review = store.clone();
+        let id_review = id.clone();
+        Some(
+            Button::new(SharedString::from(format!(
+                "extension-review-update-{}",
+                id_review.as_str()
+            )))
+            .label("Review update")
+            .primary()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                update_review::open_review(
+                    window,
+                    cx,
+                    store_review.clone(),
+                    vec![id_review.clone()],
+                );
+            })
+            .into_any_element(),
+        )
+    } else {
+        None
+    }
+}
+
 /// The `⋯` dropdown.
 fn more_menu(
     store: &Entity<ExtensionsStore>,
@@ -601,6 +781,8 @@ fn more_menu(
 ) -> impl IntoElement {
     let id = summary.id.clone();
     let name = summary.name.clone();
+    let current_version = summary.version.clone();
+    let rollback_version = summary.rollback_version.clone();
     let store = store.clone();
     let shell_settings = shell.clone();
     let shell_playground = shell.clone();
@@ -615,33 +797,58 @@ fn more_menu(
             let id_settings = id_settings.clone();
             let id_playground = id_playground.clone();
             let name = name.clone();
+            let current_version = current_version.clone();
+            let rollback_version = rollback_version.clone();
             let store_remove = store.clone();
+            let store_rollback = store.clone();
             let id_remove = id.clone();
-            menu.item(PopupMenuItem::new("Settings…").on_click(move |_, _, cx| {
-                let _ = shell_settings.update(cx, |shell, cx| {
-                    shell.navigate(
-                        Route::Extensions {
-                            tab: None,
-                            extension: Some(id_settings.clone()),
-                        },
-                        cx,
-                    );
-                });
-            }))
-            .item(
-                PopupMenuItem::new("Open in Playground").on_click(move |_, _, cx| {
-                    let _ = shell_playground.update(cx, |shell, cx| {
+            let id_rollback = id.clone();
+            let menu = menu
+                .item(PopupMenuItem::new("Settings…").on_click(move |_, _, cx| {
+                    let _ = shell_settings.update(cx, |shell, cx| {
                         shell.navigate(
                             Route::Extensions {
-                                tab: Some(ExtensionsTab::Playground),
-                                extension: Some(id_playground.clone()),
+                                tab: None,
+                                extension: Some(id_settings.clone()),
                             },
                             cx,
                         );
                     });
-                }),
-            )
-            .item(
+                }))
+                .item(
+                    PopupMenuItem::new("Open in Playground").on_click(move |_, _, cx| {
+                        let _ = shell_playground.update(cx, |shell, cx| {
+                            shell.navigate(
+                                Route::Extensions {
+                                    tab: Some(ExtensionsTab::Playground),
+                                    extension: Some(id_playground.clone()),
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+                );
+            let menu = if let Some(prev) = rollback_version {
+                let name_rb = name.clone();
+                let current_rb = current_version;
+                let prev_label = format!("Roll back to {prev}");
+                menu.item(
+                    PopupMenuItem::new(prev_label).on_click(move |_, window, cx| {
+                        open_rollback_dialog(
+                            window,
+                            cx,
+                            store_rollback.clone(),
+                            id_rollback.clone(),
+                            name_rb.clone(),
+                            current_rb.clone(),
+                            prev.clone(),
+                        );
+                    }),
+                )
+            } else {
+                menu
+            };
+            menu.item(
                 PopupMenuItem::new("Remove…").on_click(move |_, window, cx| {
                     open_remove_dialog(
                         window,
@@ -653,6 +860,55 @@ fn more_menu(
                 }),
             )
         })
+}
+
+/// Confirmation before rolling back an extension to its previous snapshot (#316).
+pub(super) fn open_rollback_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    store: Entity<ExtensionsStore>,
+    id: ExtensionId,
+    name: String,
+    current_version: String,
+    prev_version: String,
+) {
+    window.open_dialog(cx, move |dialog: Dialog, _, _| {
+        let store = store.clone();
+        let id = id.clone();
+        let expected_version = prev_version.clone();
+        dialog
+            .title(Label::new(SharedString::from(format!(
+                "Roll back {name} to {prev_version}?"
+            ))))
+            .child(Label::new(SharedString::from(format!(
+                "{current_version} is replaced by the copy kept on update. Settings migrate the same way as an update; you may need to re-enter a secret."
+            ))))
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("extension-rollback-cancel")
+                            .label("Cancel")
+                            .ghost()
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("extension-rollback-confirm")
+                            .label("Roll back")
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                std::mem::drop(store.update(cx, |store, cx| store.rollback(&id, expected_version.clone(), cx)));
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
 }
 
 /// Confirmation before removing an extension.

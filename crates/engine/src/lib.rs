@@ -167,6 +167,36 @@ pub enum EngineError {
     Update(#[from] extensions::UpdateError),
 }
 
+/// The candidate an extension review authorized for a later mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewedCandidate(extensions::ReviewedCandidate);
+
+impl From<extensions::ReviewedCandidate> for ReviewedCandidate {
+    fn from(candidate: extensions::ReviewedCandidate) -> Self {
+        Self(candidate)
+    }
+}
+
+impl ReviewedCandidate {
+    /// Identifies the extension to mutate.
+    #[must_use]
+    pub fn id(&self) -> &ExtensionId {
+        self.0.id()
+    }
+
+    /// The candidate's version shown to the user.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        self.0.version()
+    }
+
+    /// Whether the candidate is a staged cross-origin replacement.
+    #[must_use]
+    pub fn is_replacement(&self) -> bool {
+        self.0.is_replacement()
+    }
+}
+
 /// The engine's services: what the Anime Entry and Home screens call through
 /// [`bridge::run`]. Boxed futures make the trait object-safe: stores hold
 /// `Arc<dyn EngineServices>`, and tests fake it.
@@ -678,19 +708,31 @@ pub trait EngineServices: Send + Sync + 'static {
 
     /// Applies `id`'s reviewed update or replace. The default is a no-op for
     /// fakes.
-    fn apply_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn apply_extension_update(
+        &self,
+        _id: ExtensionId,
+        _candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Skips `id`'s offered version until a newer one. The default is a no-op
+    /// Skips `id`'s reviewed version until a newer one. The default is a no-op
     /// for fakes.
-    fn skip_extension_update(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn skip_extension_update(
+        &self,
+        _id: ExtensionId,
+        _candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Restores the version `id`'s last update replaced, with no review. The
+    /// Restores the expected version if it is still in the rollback slot. The
     /// default is a no-op for fakes.
-    fn rollback_extension(&self, _id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn rollback_extension(
+        &self,
+        _id: ExtensionId,
+        _expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -1141,7 +1183,7 @@ impl Engine {
     }
 
     /// Runs an update step for `id`, then drops its cached search rows. The
-    /// cache is purged even when the step failed, since the lanes restarted.
+    /// cache is purged so subsequent searches reread the extension state.
     fn run_update(&self, id: ExtensionId, step: UpdateStep) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
         let auto_select = Arc::clone(&self.auto_select);
@@ -1818,7 +1860,7 @@ impl EngineServices for Engine {
 
     fn remove_repository(&self, url: String) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move { Ok(extensions.repositories().remove(&url).await?) })
+        Box::pin(async move { Ok(extensions.remove_repository(&url).await?) })
     }
 
     fn set_repository_visibility(
@@ -1829,8 +1871,7 @@ impl EngineServices for Engine {
         let extensions = Arc::clone(&self.extensions);
         Box::pin(async move {
             Ok(extensions
-                .repositories()
-                .set_visibility(&url, visibility)
+                .set_repository_visibility(&url, visibility)
                 .await?)
         })
     }
@@ -1901,17 +1942,29 @@ impl EngineServices for Engine {
         Box::pin(async move { Ok(extensions.review_update(&id).await?) })
     }
 
-    fn apply_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        self.run_update(id, UpdateStep::Apply)
+    fn apply_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Apply(candidate.0))
     }
 
-    fn skip_extension_update(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
+    fn skip_extension_update(
+        &self,
+        id: ExtensionId,
+        candidate: ReviewedCandidate,
+    ) -> BoxFuture<Result<(), EngineError>> {
         let extensions = Arc::clone(&self.extensions);
-        Box::pin(async move { Ok(extensions.skip_update(&id).await?) })
+        Box::pin(async move { Ok(extensions.skip_update(&id, &candidate.0).await?) })
     }
 
-    fn rollback_extension(&self, id: ExtensionId) -> BoxFuture<Result<(), EngineError>> {
-        self.run_update(id, UpdateStep::Rollback)
+    fn rollback_extension(
+        &self,
+        id: ExtensionId,
+        expected_version: String,
+    ) -> BoxFuture<Result<(), EngineError>> {
+        self.run_update(id, UpdateStep::Rollback(expected_version))
     }
 
     fn replace_extension(
