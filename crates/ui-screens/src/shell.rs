@@ -2499,7 +2499,7 @@ pub(crate) fn title(route: &Route) -> SharedString {
         Route::Lists { .. } => "My Lists",
         Route::Search(_) => "Advanced Search",
         Route::Schedule => "Schedule",
-        Route::Torrents => "Torrents",
+        Route::Torrents => "Downloads",
         Route::ScanSummaries => "Scan Summaries",
         Route::Extensions { .. } => "Extensions",
         Route::Sync => "Offline / Sync",
@@ -4015,6 +4015,25 @@ mod tests {
 
         shell.click(cx, "rail-home");
         assert_eq!(shell.route(cx), Route::Home, "back home");
+    }
+
+    #[gpui_kit::test]
+    fn the_torrents_route_is_labelled_downloads(cx: &mut TestAppContext) {
+        assert_eq!(
+            super::title(&Route::Torrents),
+            "Downloads",
+            "the sidebar and palette use the new label"
+        );
+        let shell = Shell::open(cx);
+        shell.click(cx, "rail-torrents");
+        assert_eq!(shell.route(cx), Route::Torrents, "the rail still opens it");
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "No downloads"),
+                "the empty state uses the new label"
+            );
+            assert!(!has_text(window, "No torrents"), "the old label is gone");
+        });
     }
 
     /// The placeholder route shows every episode-card state in both layouts.

@@ -42,9 +42,9 @@ pub(crate) fn render(
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(Label::new("No torrents").text_color(colors.foreground))
+                .child(Label::new("No downloads").text_color(colors.foreground))
                 .child(
-                    Label::new("Torrents you stream or preload appear here while Autumn runs.")
+                    Label::new("Downloads you stream or preload appear here while Autumn runs.")
                         .text_color(colors.muted_foreground),
                 ),
         );
