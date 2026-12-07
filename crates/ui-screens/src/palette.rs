@@ -144,13 +144,22 @@ impl Mode {
     /// Splits a query into its mode and the text searched in that mode.
     ///
     /// A slash command counts only as a whole first word, so `/animes` stays
-    /// a navigation query.
+    /// a navigation query. Any other plain text searches anime by default
+    /// (#355): the app is anime-only, so `frieren` is the same query as
+    /// `/anime frieren`. An unknown prefix keeps its own meaning.
     fn parse(query: &str) -> (Self, &str) {
-        let (word, rest) = query.split_once(' ').unwrap_or((query, ""));
-        Self::SLASH
+        let trimmed = query.trim();
+        let (word, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+        if let Some(mode) = Self::SLASH
             .into_iter()
-            .find(|mode| mode.command() == word)
-            .map_or((Self::Navigate, query), |mode| (mode, rest.trim_start()))
+            .find(|mode| mode.command().eq_ignore_ascii_case(word))
+        {
+            return (mode, rest.trim());
+        }
+        if trimmed.is_empty() || trimmed.starts_with('/') {
+            return (Self::Navigate, trimmed);
+        }
+        (Self::Anime, trimmed)
     }
 }
 
@@ -651,6 +660,56 @@ mod tests {
             ],
             "manga stays hidden; library, magnet, droptorrent and extensions commands follow"
         );
+    }
+
+    #[test]
+    fn a_plain_query_searches_anime_by_default() {
+        assert_eq!(Mode::parse("frieren"), (Mode::Anime, "frieren"));
+    }
+
+    #[test]
+    fn an_explicit_anime_prefix_keeps_the_text() {
+        assert_eq!(Mode::parse("/anime naruto"), (Mode::Anime, "naruto"));
+    }
+
+    #[test]
+    fn the_anime_prefix_is_case_insensitive_and_tolerates_extra_spaces() {
+        assert_eq!(Mode::parse("/ANIME   Frieren"), (Mode::Anime, "Frieren"));
+        assert_eq!(Mode::parse("/Anime naruto"), (Mode::Anime, "naruto"));
+        assert_eq!(Mode::parse("  /anime   naruto  "), (Mode::Anime, "naruto"));
+    }
+
+    #[test]
+    fn an_unrelated_prefix_is_not_an_anime_search() {
+        assert_eq!(Mode::parse("/torrent abc").0, Mode::Navigate);
+        assert_eq!(Mode::parse("/manga").0, Mode::Navigate);
+    }
+
+    #[test]
+    fn a_plain_query_and_the_anime_prefix_return_the_same_rows() {
+        let local = [
+            local_summary(MediaKind::Anime, &[domain::ExternalId::AniList(1)]),
+            local_summary(MediaKind::Anime, &[domain::ExternalId::AniList(2)]),
+        ];
+        let (plain_mode, plain) = entries_for("frieren", &local, None, &[], &[]);
+        let (prefixed_mode, prefixed) = entries_for("/anime frieren", &local, None, &[], &[]);
+        assert_eq!(plain_mode, Mode::Anime);
+        assert_eq!(prefixed_mode, Mode::Anime);
+        let ids = |rows: Vec<Entry>| {
+            rows.into_iter()
+                .filter_map(|row| match row {
+                    Entry::Media(media) => Some(media.anilist_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain_ids = ids(plain);
+        let prefixed_ids = ids(prefixed);
+        assert_eq!(
+            plain_ids, prefixed_ids,
+            "plain text and the prefix search the same media"
+        );
+        assert!(!prefixed_ids.is_empty(), "the fixture has matching rows");
     }
 
     #[tokio::test]
