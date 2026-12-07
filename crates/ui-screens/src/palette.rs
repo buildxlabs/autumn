@@ -6,8 +6,8 @@
 use db::Db;
 use domain::{ExtensionId, ListStatus, MediaKind};
 use gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Task, TestSupportExt, Window,
+    App, AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, Styled, Task, TestSupportExt, Window,
     assets::IconName,
     component::{
         ActiveTheme,
@@ -426,6 +426,22 @@ impl CommandPalette {
         self.remote = None;
         self.start_local_load(cx);
         cx.notify();
+    }
+
+    /// Focuses the query field without replacing its text (#354).
+    pub(crate) fn focus_query(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Whether the query field itself has focus, so a shortcut only acts on
+    /// the palette and never steals focus from another open dialog (#354).
+    pub(crate) fn query_focused(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let handle = self.state.read(cx).focus_handle(cx);
+        window.focused(cx).is_some_and(|focused| focused == handle)
     }
 
     /// Loads the Local platform's list entries through the bridge. AniList

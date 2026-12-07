@@ -12,7 +12,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants},
-        input::InputState,
+        input::{InputState, SelectAll},
         label::Label,
         notification::Notification,
         slider::{SliderEvent, SliderState, SliderValue},
@@ -1341,6 +1341,16 @@ impl AppShell {
     /// Opens the command palette in `mode`, unless a dialog is already up.
     fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<'_, Self>) {
         if window.has_active_dialog(cx) {
+            // Only the palette itself may reselect its text: another open
+            // dialog must keep its own focus (#354).
+            let focused = self
+                .palette
+                .update(cx, |palette, cx| palette.query_focused(window, cx));
+            if focused {
+                self.palette
+                    .update(cx, |palette, cx| palette.focus_query(window, cx));
+                window.dispatch_action(Box::new(SelectAll), cx);
+            }
             return;
         }
         let palette = self.palette.clone();
@@ -2609,6 +2619,15 @@ mod tests {
     const PALETTE_KEY: &str = "cmd-j";
     #[cfg(not(target_os = "macos"))]
     const PALETTE_KEY: &str = "ctrl-j";
+    // Must match `SEARCH_KEYS` in ui-state's actions.rs (#354).
+    #[cfg(target_os = "macos")]
+    const SEARCH_KEY: &str = "cmd-k";
+    #[cfg(not(target_os = "macos"))]
+    const SEARCH_KEY: &str = "ctrl-k";
+    #[cfg(target_os = "macos")]
+    const SEARCH_ALIAS_KEY: &str = "cmd-p";
+    #[cfg(not(target_os = "macos"))]
+    const SEARCH_ALIAS_KEY: &str = "ctrl-p";
 
     const COLLAPSED: Pixels = px(64.);
     const EXPANDED: Pixels = px(260.);
@@ -4124,6 +4143,40 @@ mod tests {
 
         shell.press(cx, "escape");
         assert!(!shell.palette_open(cx), "escape closes it");
+    }
+
+    #[gpui_kit::test]
+    fn search_shortcuts_open_focus_type_and_close(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        assert!(!shell.palette_open(cx), "closed at start");
+
+        for key in [SEARCH_KEY, SEARCH_ALIAS_KEY] {
+            shell.press(cx, key);
+            assert!(shell.palette_open(cx), "{key} opens the palette");
+            assert_eq!(shell.query(cx), "/search ", "the field is ready for typing");
+
+            shell.input(cx, "frieren");
+            assert_eq!(
+                shell.query(cx),
+                "/search frieren",
+                "typing goes into the field"
+            );
+
+            // Pressing the shortcut again selects the field's text instead
+            // of stacking another popup, so the query is not replaced.
+            shell.press(cx, key);
+            assert!(shell.palette_open(cx), "{key} keeps one palette open");
+            assert_eq!(
+                shell.query(cx),
+                "/search frieren",
+                "re-pressing selects the field instead of stacking a popup"
+            );
+
+            shell.press(cx, "escape");
+            assert!(shell.palette_open(cx), "the first escape clears the query");
+            shell.press(cx, "escape");
+            assert!(!shell.palette_open(cx), "the second escape closes it");
+        }
     }
 
     #[gpui_kit::test]
