@@ -256,6 +256,9 @@ fn main() -> ExitCode {
             })
             .detach();
             ui_state::actions::bind_keys(cx);
+            // A global listener still receives Quit while a sheet, dialog or
+            // text input has focus, so the shortcut always reaches cx.quit().
+            cx.on_action(|_: &ui_state::actions::Quit, cx| cx.quit());
             if let Err(err) = open_main_window(
                 prefs,
                 playback,
