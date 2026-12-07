@@ -29,7 +29,9 @@ actions!(
         /// Starts one manual library scan.
         ScanLibrary,
         /// Opens the Library Explorer sheet.
-        OpenLibraryExplorer
+        OpenLibraryExplorer,
+        /// Quits the application from any key context, including overlays.
+        Quit
     ]
 );
 
@@ -86,6 +88,12 @@ const SCAN_KEY: &str = "ctrl-shift-s";
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 const ALT_NAVIGATION_KEYS: (&str, &str) = ("alt-left", "alt-right");
 
+/// Quit: `cmd-q` on macOS, `ctrl-q` elsewhere.
+#[cfg(target_os = "macos")]
+const QUIT_KEY: &str = "cmd-q";
+#[cfg(not(target_os = "macos"))]
+const QUIT_KEY: &str = "ctrl-q";
+
 /// Registers the workspace key bindings. Call it once at boot.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -114,4 +122,66 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(ALT_NAVIGATION_KEYS.0, GoBack, Some(WORKSPACE)),
         KeyBinding::new(ALT_NAVIGATION_KEYS.1, GoForward, Some(WORKSPACE)),
     ]);
+    // No context predicate: a focused sheet, dialog or text input must not
+    // swallow the quit shortcut. The app-wide handler lives in the binary.
+    cx.bind_keys([KeyBinding::new(QUIT_KEY, Quit, None)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui_kit::{
+        AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, Render, Styled,
+        TestAppContext, Window, WindowBounds, WindowOptions, div, point, px, size,
+    };
+
+    use super::{QUIT_KEY, Quit, bind_keys};
+
+    /// A sheet-like root whose key context is not the workspace's, so a
+    /// workspace-scoped binding would not fire while it has focus.
+    struct Overlay {
+        focus: FocusHandle,
+    }
+
+    impl Render for Overlay {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            div()
+                .id("overlay")
+                .key_context("Sheet")
+                .track_focus(&self.focus)
+                .size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn quit_key_dispatches_while_an_overlay_has_focus(cx: &mut TestAppContext) {
+        let seen = Rc::new(Cell::new(0));
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+            let seen = Rc::clone(&seen);
+            cx.on_action(move |_: &Quit, _| seen.set(seen.get() + 1));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(400.), px(300.)),
+                })),
+                ..WindowOptions::default()
+            };
+            cx.open_window(options, |_, cx| {
+                cx.new(|cx| Overlay {
+                    focus: cx.focus_handle(),
+                })
+            })
+            .expect("a headless window opens")
+        });
+
+        window
+            .update(cx, |overlay, window, cx| window.focus(&overlay.focus, cx))
+            .expect("the overlay can take focus");
+        cx.simulate_keystrokes(window.into(), QUIT_KEY);
+
+        assert_eq!(seen.get(), 1, "quit must dispatch from an overlay context");
+    }
 }
