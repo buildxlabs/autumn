@@ -911,7 +911,33 @@ mod tests {
                     "{section:?} is unaffected by the catalog failure"
                 );
             }
-            // The show on the Local list leads Home, and opens its Entry.
+            assert!(
+                window.try_find("home-my-lists-carousel-card-0").is_some(),
+                "the list rail draws its poster card"
+            );
+            // A plain click on a rail card opens its Entry, as the menu does.
+            window.click("home-my-lists-carousel-card-0", cx);
+        })
+        .expect("the rendered Home");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |shell, _| shell.route()),
+            Route::Entry {
+                id: WATCHED,
+                tab: None
+            },
+            "clicking a Home rail card opens its Entry"
+        );
+
+        view.update(cx, AppShell::back);
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |shell, _| shell.route()),
+            Route::Home,
+            "Back returns to Home"
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
             window.click("home-continue-open", cx);
         })
         .expect("the rendered Home");

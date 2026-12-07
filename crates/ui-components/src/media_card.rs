@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, Div, ElementId, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, RenderOnce, Resource, SharedString, Styled, StyledImage, TestSupportExt, Window,
+    Pixels, RenderOnce, Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    TestSupportExt, Window,
     component::{
         ActiveTheme, Sizable as _,
         hover_card::HoverCard,
@@ -185,9 +186,21 @@ impl RenderOnce for MediaCard {
             .flex_none()
             .h(px(20.))
             .text_color(colors.foreground);
+        // A plain click opens the detail view, and the card is focusable so
+        // Enter/Space reach the same callback through GPUI's button-like
+        // activation. The context menu keeps its Open item as well.
+        let open = on_open.clone();
         let card = div()
             .id(id.clone())
             .test_support()
+            .focusable()
+            .tab_stop(true)
+            .on_click(move |_, window, cx| {
+                if let Some(on_open) = &open {
+                    on_open(window, cx);
+                }
+            })
+            .focus_visible(|style| style.border_1().border_color(colors.accent))
             .flex_col()
             .gap_1()
             .w(width)
@@ -277,7 +290,11 @@ fn badge_elements(view: &MediaCardView) -> Vec<Div> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Context, IntoElement, Render, TestAppContext, Window};
+    use std::{cell::Cell, rc::Rc};
+
+    use gpui_kit::{
+        Context, IntoElement, Render, TestAppContext, Window, test::TestWindowExt as _,
+    };
 
     use super::*;
 
@@ -297,11 +314,16 @@ mod tests {
     struct CardView {
         view: MediaCardView,
         id: &'static str,
+        on_open: Option<CardAction>,
     }
 
     impl Render for CardView {
         fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
-            MediaCard::new(self.view.clone(), self.id).width(px(160.))
+            let mut card = MediaCard::new(self.view.clone(), self.id).width(px(160.));
+            if let Some(on_open) = self.on_open.clone() {
+                card = card.on_open(move |window, cx| on_open(window, cx));
+            }
+            card
         }
     }
 
@@ -311,6 +333,7 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |_, _| CardView {
             view: view(),
             id: "media-card-test",
+            on_open: None,
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -345,6 +368,7 @@ mod tests {
                 ..view()
             },
             id: "media-card-skeleton-test",
+            on_open: None,
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -360,5 +384,43 @@ mod tests {
             cx.debug_bounds("media-card-poster").is_none(),
             "no poster area draws without a poster"
         );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_card_opens_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let opens = Rc::new(Cell::new(0));
+        let opened = Rc::clone(&opens);
+        let (_root, cx) = cx.add_window_view(move |_, _| CardView {
+            view: view(),
+            id: "media-card-click-test",
+            on_open: Some(Rc::new(move |_, _| opened.set(opened.get() + 1))),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.update(|window, cx| window.click("media-card-click-test", cx));
+
+        assert_eq!(opens.get(), 1, "a plain click runs Open");
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_on_a_focused_card_open_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let opens = Rc::new(Cell::new(0));
+        let opened = Rc::clone(&opens);
+        let (_root, cx) = cx.add_window_view(move |_, _| CardView {
+            view: view(),
+            id: "media-card-key-test",
+            on_open: Some(Rc::new(move |_, _| opened.set(opened.get() + 1))),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Clicking focuses the card, as a pointer press does in the app.
+        cx.update(|window, cx| window.click("media-card-key-test", cx));
+        assert_eq!(opens.get(), 1, "the focusing click opened the card once");
+
+        for key in ["enter", "space"] {
+            cx.update(|window, cx| window.press(key, cx));
+        }
+        assert_eq!(opens.get(), 3, "Enter and Space each open the card once");
     }
 }
