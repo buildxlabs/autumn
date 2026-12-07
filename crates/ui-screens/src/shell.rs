@@ -4136,7 +4136,9 @@ mod tests {
         });
         assert!(shell.palette_open(cx), "the action opens it");
 
-        shell.input(cx, "disc");
+        // Plain text now searches anime, so pick a route from the empty
+        // palette's route list instead (#355).
+        shell.press(cx, "down");
         shell.press(cx, "enter");
         cx.run_until_parked();
 
@@ -4163,6 +4165,35 @@ mod tests {
         shell.press(cx, "escape");
         assert!(shell.palette_open(cx), "still open");
         assert_eq!(shell.query(cx), "", "query cleared");
+
+        shell.input(cx, "frieren");
+        assert_eq!(shell.mode(cx), Mode::Anime, "plain text searches anime");
+        assert_eq!(shell.query(cx), "frieren", "the plain text is the search");
+        shell.press(cx, "escape");
+        assert!(shell.palette_open(cx), "still open");
+        assert_eq!(shell.query(cx), "", "escape clears the plain text");
+
+        shell.input(cx, "/ANIME  Frieren");
+        assert_eq!(
+            shell.mode(cx),
+            Mode::Anime,
+            "the prefix is case-insensitive"
+        );
+        assert_eq!(
+            shell.query(cx),
+            "/ANIME  Frieren",
+            "the typed prefix is kept"
+        );
+        shell.press(cx, "escape");
+        assert!(shell.palette_open(cx), "still open");
+        assert_eq!(shell.query(cx), "", "escape clears the prefix");
+
+        shell.input(cx, "/torrent abc");
+        assert_eq!(
+            shell.mode(cx),
+            Mode::Navigate,
+            "an unrelated prefix is not anime"
+        );
 
         shell.input(cx, "/manga");
         assert_eq!(shell.mode(cx), Mode::Navigate, "/manga is not a mode");
