@@ -77,6 +77,13 @@ const PALETTE_KEY: &str = "cmd-j";
 #[cfg(not(target_os = "macos"))]
 const PALETTE_KEY: &str = "ctrl-j";
 
+/// The search shortcuts: `cmd-k` and `cmd-p` on macOS, `ctrl-k` and
+/// `ctrl-p` elsewhere. Both open the same search palette (#354).
+#[cfg(target_os = "macos")]
+const SEARCH_KEYS: (&str, &str) = ("cmd-k", "cmd-p");
+#[cfg(not(target_os = "macos"))]
+const SEARCH_KEYS: (&str, &str) = ("ctrl-k", "ctrl-p");
+
 /// The manual scan shortcut: `cmd-shift-s` on macOS, `ctrl-shift-s` elsewhere.
 #[cfg(target_os = "macos")]
 const SCAN_KEY: &str = "cmd-shift-s";
@@ -121,6 +128,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(ALT_NAVIGATION_KEYS.0, GoBack, Some(WORKSPACE)),
         KeyBinding::new(ALT_NAVIGATION_KEYS.1, GoForward, Some(WORKSPACE)),
+    ]);
+    // No context predicate: the search shortcuts work from anywhere,
+    // including while the palette is open, where they select its text (#354).
+    cx.bind_keys([
+        KeyBinding::new(SEARCH_KEYS.0, OpenSearch, None),
+        KeyBinding::new(SEARCH_KEYS.1, OpenSearch, None),
     ]);
     // No context predicate: a focused sheet, dialog or text input must not
     // swallow the quit shortcut. The app-wide handler lives in the binary.
