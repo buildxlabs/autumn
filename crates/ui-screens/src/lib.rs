@@ -18,6 +18,7 @@ mod palette_search;
 mod placeholder;
 mod release_list;
 mod scan_summaries;
+mod schedule;
 mod search;
 mod search_catalog;
 mod shell;

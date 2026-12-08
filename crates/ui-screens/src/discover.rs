@@ -644,6 +644,37 @@ pub struct DiscoverView {
     on_open: Option<CardAction>,
 }
 
+impl DiscoverView {
+    /// The loaded sections, so other routes can read the airing schedule.
+    pub(crate) fn sections(&self) -> &[Section] {
+        self.store.sections()
+    }
+
+    /// Replaces just the airing section, for the Schedule route's tests.
+    #[cfg(test)]
+    pub(crate) fn set_schedule_for_test(
+        &mut self,
+        entries: Vec<AiringEpisode>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(section) = self
+            .store
+            .sections
+            .iter_mut()
+            .find(|section| section.kind == DiscoverSection::AiringSchedule)
+        {
+            section.entries = SectionEntries::Schedule(entries);
+        } else {
+            self.store.sections.push(Section::new(
+                DiscoverSection::AiringSchedule,
+                SectionEntries::Schedule(entries),
+                SectionFetch::Ready,
+            ));
+        }
+        cx.notify();
+    }
+}
+
 impl std::fmt::Debug for DiscoverView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DiscoverView")
