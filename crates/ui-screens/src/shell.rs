@@ -174,7 +174,7 @@ pub struct AppShell {
     /// The Entry's Library tab: local files as episode cards (#132).
     entry_library: Entity<EntryLibraryStore>,
     /// The Entry Torrents tab's store (#220).
-    entry_torrents: Entity<ui_state::EntryTorrentStore>,
+    pub(crate) entry_torrents: Entity<ui_state::EntryTorrentStore>,
     /// The release-list sheet store (#221).
     release_list: Entity<ui_state::ReleaseListStore>,
     /// The AniList search behind the Library tab's Re-match (#133), built
@@ -278,8 +278,10 @@ pub struct AppShell {
     /// The Playground tab's scratch store (#318).
     playground: Entity<ui_state::PlaygroundStore>,
     /// The installed extensions behind the Extensions screen and its badge
-    /// (#312).
-    extensions: Entity<ExtensionsStore>,
+    /// (#312). Read by the detail page to decide whether a source exists.
+    pub(crate) extensions: Entity<ExtensionsStore>,
+    /// Whether the detail page's "no sources yet" panel was dismissed (#357).
+    pub(crate) source_prompt_dismissed: bool,
     extensions_ui: Entity<crate::extensions::ExtensionsUi>,
     extension_details: HashSet<ExtensionId>,
     /// Incoming-torrent match review (#223).
@@ -721,6 +723,7 @@ impl AppShell {
             badges,
             torrent_store: cx.new(|_| TorrentStore::inert()),
             extensions: cx.new(|_| ExtensionsStore::inert()),
+            source_prompt_dismissed: false,
             playground: cx.new(|_| ui_state::PlaygroundStore::inert()),
             extensions_ui: cx.new(|cx| crate::extensions::ExtensionsUi::new(window, cx)),
             extension_details: HashSet::new(),
@@ -2191,6 +2194,8 @@ impl AppShell {
                         playback: &self.playback_store,
                         torrents: &self.entry_torrents,
                         cache: &self.banner_cache,
+                        extensions: &self.extensions,
+                        source_prompt_dismissed: self.source_prompt_dismissed,
                     },
                     *id,
                     *tab,
