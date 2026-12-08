@@ -71,8 +71,9 @@ use crate::{
     library_explorer::LibraryExplorerScreen,
     lists::{ListsEvent, ListsScreen},
     palette::{CommandPalette, Mode, PaletteEvent},
-    placeholder::{episode_gallery, mock_media_views, placeholder},
+    placeholder::{mock_media_views, placeholder},
     scan_summaries::{MediaSearchDialog, MediaSearchEvent, ScanSummariesScreen},
+    schedule::{ScheduleUi, render as render_schedule},
     search::{SearchEvent, SearchScreen},
     torrents::render as render_torrents,
 };
@@ -292,6 +293,8 @@ pub struct AppShell {
     lists_events: Option<Subscription>,
     /// The Discover screen, loaded stale-first when that route is shown.
     discover_view: Entity<DiscoverView>,
+    /// The Schedule route's selected day and entry action (#360).
+    schedule_ui: Entity<ScheduleUi>,
     /// Shared decoded-image cache for the Entry banner and carousels.
     banner_cache: Entity<LruImageCache>,
     search: Option<Entity<SearchScreen>>,
@@ -609,6 +612,14 @@ impl AppShell {
                 });
             });
         });
+        let schedule_shell = cx.entity().downgrade();
+        let schedule_ui = cx.new(|_| {
+            ScheduleUi::new(move |id, _, cx| {
+                let _ = schedule_shell.update(cx, |shell, cx| {
+                    shell.navigate(Route::Entry { id, tab: None }, cx);
+                });
+            })
+        });
         // Missed Sequels reads the signed-in account's collection, so a new
         // account replaces the old data instead of showing it under a new name.
         cx.observe(&account, |shell, account, cx| {
@@ -719,6 +730,7 @@ impl AppShell {
             lists: None,
             lists_events: None,
             discover_view,
+            schedule_ui,
             banner_cache,
             search: None,
             search_events: None,
@@ -1550,6 +1562,11 @@ impl AppShell {
             Route::Home => {
                 self.home_store.update(cx, HomeStore::open);
             }
+            Route::Schedule => {
+                // The week view reads the Airing Schedule section; load it
+                // here so a fresh visit does not depend on Discover (#360).
+                self.discover_view.update(cx, DiscoverView::load);
+            }
             Route::Torrents => {
                 self.torrent_store.update(cx, TorrentStore::open);
             }
@@ -2161,7 +2178,7 @@ impl AppShell {
             Route::Schedule => route_view
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
-                .child(episode_gallery(&self.banner_cache))
+                .child(render_schedule(&self.schedule_ui, &self.discover_view, cx))
                 .into_any_element(),
             Route::Entry { id, tab } => route_view
                 .overflow_y_scroll()
@@ -4057,27 +4074,50 @@ mod tests {
 
     /// The placeholder route shows every episode-card state in both layouts.
     #[gpui_kit::test]
-    fn schedule_placeholder_shows_the_episode_gallery(cx: &mut TestAppContext) {
+    fn schedule_shows_empty_days_and_navigates_days(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-schedule");
         assert_eq!(shell.route(cx), Route::Schedule);
+        shell.act(cx, |window, _| {
+            assert!(has_text(window, "Nothing airing on this day."), "empty day");
+            assert!(!has_text(window, "Mock Series"), "no fixture data");
+            assert!(!has_text(window, "Episode cards"), "no component gallery");
+        });
 
-        for id in [
-            "mock-episode-card-0",
-            "mock-episode-card-1",
-            "mock-episode-card-2",
-            "mock-episode-card-3",
-            "mock-episode-card-4",
-            "mock-episode-card-5",
-            "mock-episode-row-0",
-            "mock-episode-row-1",
-            "mock-episode-row-2",
-            "mock-episode-row-3",
-            "mock-episode-row-4",
-            "mock-episode-row-5",
-        ] {
-            assert!(shell.shows(cx, id), "{id} is drawn on the Schedule route");
-        }
+        shell.click(cx, "schedule-day-3");
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "Nothing airing on this day."),
+                "the selected day is still empty"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_schedule_entry_navigates_to_its_anime(cx: &mut TestAppContext) {
+        use metadata::AiringEpisode;
+
+        let shell = Shell::open(cx);
+        let now =
+            i32::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or_default();
+        let media = crate::discover::test_media("Airing show");
+        let id = media.anilist_id;
+        shell.view.update(cx, |app, cx| {
+            app.discover_view.update(cx, |view, cx| {
+                view.set_schedule_for_test(
+                    vec![AiringEpisode {
+                        media,
+                        episode: 3,
+                        airing_at: now,
+                        time_until_airing: 3600,
+                    }],
+                    cx,
+                );
+            });
+        });
+        shell.click(cx, "rail-schedule");
+        shell.click(cx, "schedule-open-0");
+        assert_eq!(shell.route(cx), Route::Entry { id, tab: None });
     }
 
     /// The Phase 0 exit criterion.
