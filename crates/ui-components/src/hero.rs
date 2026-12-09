@@ -14,7 +14,8 @@ use crate::LruImageCache;
 pub const SYNOPSIS_MAX_CHARS: usize = 180;
 
 /// The text of a hero banner. `banner` is a `bannerImage` URL, which many
-/// media lack; the banner renders a gradient when it is `None`.
+/// media lack; the banner renders a gradient when it is `None`. `poster` is the
+/// cover poster, drawn beside the title when the media has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeroBannerData {
     /// The media's title.
@@ -23,6 +24,8 @@ pub struct HeroBannerData {
     pub synopsis: SharedString,
     /// The `bannerImage` URL, when the media has one.
     pub banner: Option<String>,
+    /// The cover poster, when the media has one.
+    pub poster: Option<String>,
 }
 
 /// Strip AniList's markup and cut the synopsis to a whole word. Returns an
@@ -98,8 +101,10 @@ pub fn hero_banner(
         title,
         synopsis,
         banner,
+        poster,
     } = data;
     let image_id = ElementId::Name(format!("{id}-image").into());
+    let poster_id = ElementId::Name(format!("{id}-poster").into());
     let banner_id = ElementId::Name(format!("{id}-banner").into());
     let backdrop = match banner.as_deref() {
         Some(url) => div().absolute().inset_0().child(
@@ -117,6 +122,17 @@ pub fn hero_banner(
             .inset_0()
             .bg(backdrop_gradient(accent, surface)),
     };
+    let poster = match poster.as_deref() {
+        Some(url) => div().flex_none().w(px(104.)).child(
+            img(url)
+                .w(px(104.))
+                .h(px(170.))
+                .object_fit(ObjectFit::Cover)
+                .id(poster_id)
+                .test_support(),
+        ),
+        None => div(),
+    };
     div()
         .id(banner_id)
         .test_support()
@@ -131,19 +147,31 @@ pub fn hero_banner(
             div()
                 .relative()
                 .flex()
-                .flex_col()
-                .justify_end()
-                .gap_3()
+                .flex_row()
+                .items_end()
+                .gap_4()
                 .h_full()
                 .p_8()
-                .child(div().text_3xl().child(title))
+                .child(poster)
                 .child(
                     div()
-                        .max_w(px(640.))
-                        .text_sm()
-                        .child(synopsis_excerpt(&synopsis, SYNOPSIS_MAX_CHARS)),
-                )
-                .child(actions),
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .gap_3()
+                        .h_full()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().text_3xl().child(title))
+                        .child(
+                            div()
+                                .max_w(px(640.))
+                                .text_sm()
+                                .child(synopsis_excerpt(&synopsis, SYNOPSIS_MAX_CHARS)),
+                        )
+                        .child(actions),
+                ),
         )
 }
 
@@ -190,6 +218,7 @@ mod tests {
 
     struct Harness {
         cache: Entity<LruImageCache>,
+        poster: Option<String>,
     }
 
     impl Render for Harness {
@@ -203,6 +232,7 @@ mod tests {
                         "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587-ivXNJ23SM1xB.jpg"
                             .to_owned(),
                     ),
+                    poster: self.poster.clone(),
                 },
                 &self.cache,
                 Hsla {
@@ -225,7 +255,10 @@ mod tests {
     #[gpui_kit::test]
     fn a_banner_image_fills_the_hero_height(cx: &mut TestAppContext) {
         let cache = cx.update(|cx| LruImageCache::new(8, cx));
-        let window = cx.add_window(|_, _| Harness { cache });
+        let window = cx.add_window(|_, _| Harness {
+            cache,
+            poster: None,
+        });
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
         })
@@ -239,6 +272,50 @@ mod tests {
             height,
             px(300.),
             "the backdrop must fill the banner, not the image's aspect ratio"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_poster_renders_beside_the_hero_text(cx: &mut TestAppContext) {
+        let cache = cx.update(|cx| LruImageCache::new(8, cx));
+        let window = cx.add_window(|_, _| Harness {
+            cache,
+            poster: Some(
+                "https://s4.anilist.co/file/anilistcdn/media/anime/poster/1.jpg".to_owned(),
+            ),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let bounds = cx
+            .update_window(window.into(), |_, window, _| {
+                window.find("test-poster").bounds()
+            })
+            .unwrap();
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "the hero draws the cover poster when the media has one"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_hero_without_a_poster_draws_no_poster(cx: &mut TestAppContext) {
+        let cache = cx.update(|cx| LruImageCache::new(8, cx));
+        let window = cx.add_window(|_, _| Harness {
+            cache,
+            poster: None,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.update_window(window.into(), |_, window, _| {
+                window.try_find("test-poster").is_none()
+            })
+            .is_ok(),
+            "no poster means no poster element",
         );
     }
 
