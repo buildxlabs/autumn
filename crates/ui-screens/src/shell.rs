@@ -6350,6 +6350,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_extensions_header_and_a_card_state_are_rendered(cx: &mut TestAppContext) {
+        use domain::ExtensionHealth;
+        use ui_state::test_support::ExtensionServices;
+
+        let mut failing = extension_row("M-failing");
+        failing.health = ExtensionHealth::Failing(extension_failure());
+        let services = ExtensionServices::new(vec![failing]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+
+        shell.act(cx, |window, _| {
+            assert!(window.try_find("extensions-screen").is_some());
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_string())
+                .collect();
+            assert!(
+                texts.iter().any(|text| text == "Extensions"),
+                "the header names the screen: {texts:?}"
+            );
+            for tab in [
+                "extensions-tab-installed",
+                "extensions-tab-marketplace",
+                "extensions-tab-repositories",
+                "extensions-tab-playground",
+            ] {
+                assert!(window.try_find(tab).is_some(), "the toolbar shows {tab}");
+            }
+            let row = gpui_kit::SharedString::from("extension-row-M-failing");
+            assert!(window.find(row.clone()).visible(), "the card is rendered");
+            let within = window.within(row);
+            assert!(
+                within.try_find("extension-pill-failing").is_some(),
+                "the card shows its failing state"
+            );
+            assert!(
+                texts.iter().any(|text| text.starts_with("Failing · ")),
+                "the failing state is readable: {texts:?}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     #[expect(
         clippy::too_many_lines,
         reason = "exercises all Marketplace entry states and filter chips in one rendered screen"

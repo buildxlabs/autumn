@@ -102,6 +102,7 @@ pub(super) fn render(
 }
 
 fn editor(store: &Entity<PlaygroundStore>, window: &mut Window, cx: &mut App) -> Div {
+    let colors = cx.theme().colors;
     let editor = window.use_keyed_state("playground-editor-state", cx, |window, cx| {
         let draft = store.read(cx).draft().to_owned();
         let input = cx.new(|cx| {
@@ -137,13 +138,20 @@ fn editor(store: &Entity<PlaygroundStore>, window: &mut Window, cx: &mut App) ->
         .gap_1()
         .child(heading("Package JSON"))
         .child(
-            div().id("playground-editor").test_support().child(
-                Editor::new(&input)
-                    .h(px(284.))
-                    .font_family("monospace")
-                    .text_sm()
-                    .aria_label("Package JSON"),
-            ),
+            div()
+                .id("playground-editor")
+                .rounded_md()
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.popover)
+                .test_support()
+                .child(
+                    Editor::new(&input)
+                        .h(px(284.))
+                        .font_family("monospace")
+                        .text_sm()
+                        .aria_label("Package JSON"),
+                ),
         )
 }
 

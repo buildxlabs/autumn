@@ -80,6 +80,18 @@ pub fn init(cx: &mut App) {
         colors.primary = accent();
         colors.sidebar_primary = accent();
         colors.ring = accent();
+        // These component tokens are not in gpui-component's dark preset.
+        // Leaving them at their defaults lets light input, editor and
+        // scrollbar surfaces show up as bright strips on a dark screen (#361).
+        colors.input = paper();
+        colors.scrollbar = background();
+        colors.scrollbar_thumb = hairline();
+        colors.scrollbar_thumb_hover = accent();
+        colors.selection = accent();
+        colors.tab_bar = background();
+        colors.tab = background();
+        colors.tab_active = paper();
+        colors.table = background();
         theme.radius = radius();
     });
 }
@@ -109,6 +121,51 @@ mod tests {
             );
             assert_eq!(theme.primary, rgb(0x61_52_DF).into(), "accent token");
             assert_eq!(theme.radius, px(8.), "radius token");
+            assert_eq!(
+                theme.input,
+                rgb(0x0B_0B_0B).into(),
+                "inputs use the paper token"
+            );
+            assert_eq!(
+                theme.scrollbar,
+                rgb(0x07_07_07).into(),
+                "scrollbars use the background token"
+            );
+            assert_eq!(
+                theme.tab_bar,
+                rgb(0x07_07_07).into(),
+                "tab bars use the background token"
+            );
+            assert_eq!(
+                theme.scrollbar_thumb,
+                hsla(0., 0., 1., 0.10),
+                "scrollbar thumbs use the hairline token"
+            );
+            assert_eq!(
+                theme.scrollbar_thumb_hover,
+                rgb(0x61_52_DF).into(),
+                "hovered scrollbar thumbs use the accent token"
+            );
+            assert_eq!(
+                theme.selection,
+                rgb(0x61_52_DF).into(),
+                "selection uses the accent token"
+            );
+            assert_eq!(
+                theme.tab,
+                rgb(0x07_07_07).into(),
+                "inactive tabs use the background token"
+            );
+            assert_eq!(
+                theme.tab_active,
+                rgb(0x0B_0B_0B).into(),
+                "active tabs use the paper token"
+            );
+            assert_eq!(
+                theme.table,
+                rgb(0x07_07_07).into(),
+                "tables use the background token"
+            );
         });
     }
 }
