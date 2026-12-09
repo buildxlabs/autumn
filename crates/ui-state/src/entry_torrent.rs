@@ -672,6 +672,29 @@ impl EntryTorrentStore {
         self.start_batch_suggestions(cx);
     }
 
+    /// Seeds aired, unwatched episode rows, for the Entry page's source-gate
+    /// tests. `TorrentEpisode` is non-exhaustive, so it is built here.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_episodes_for_test(
+        &mut self,
+        numbers: impl IntoIterator<Item = u32>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.episodes = numbers
+            .into_iter()
+            .map(|number| TorrentEpisode {
+                number,
+                title: format!("Episode {number}"),
+                air_date: Some("2020-01-01".to_owned()),
+                aired: true,
+                in_library: false,
+                watched: false,
+            })
+            .collect();
+        cx.notify();
+    }
+
     /// Runs one batch search on first visit (within #181's budget and 60 s
     /// cache); no-op unless finished media with more than one episode.
     fn start_batch_suggestions(&mut self, cx: &mut Context<'_, Self>) {

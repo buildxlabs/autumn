@@ -24,7 +24,7 @@ use ui_components::{
     hero::{HeroBannerData, hero_banner},
 };
 use ui_state::{
-    EntryLibraryStore, EntryTab, PlaybackStore, Route,
+    EntryLibraryStore, EntryTab, ExtensionsTab, PlaybackStore, Route,
     actions::OpenLibraryExplorer,
     entry_store::{EntryDraft, EntryState, EntryStore},
     missing_label,
@@ -152,6 +152,10 @@ pub(crate) struct EntryScreen<'a> {
     pub(crate) torrents: &'a Entity<ui_state::EntryTorrentStore>,
     /// The bounded cache for the banner, carousels and thumbnails.
     pub(crate) cache: &'a Entity<LruImageCache>,
+    /// Installed extensions, so stream actions exist only with a source.
+    pub(crate) extensions: &'a Entity<ui_state::ExtensionsStore>,
+    /// Whether the "no sources yet" prompt was dismissed (#357).
+    pub(crate) source_prompt_dismissed: bool,
 }
 
 /// Renders the Entry route from the store's current state.
@@ -255,6 +259,14 @@ fn render_ready(
     };
     let has_files = screen.library.read(cx).has_files();
     let torrents_enabled = screen.torrents.read(cx).torrents_enabled();
+    let has_extension = screen
+        .extensions
+        .read(cx)
+        .installed()
+        .iter()
+        .any(|row| row.enabled);
+    let source_prompt_dismissed = screen.source_prompt_dismissed;
+    let no_sources = !has_files && !has_extension && !source_prompt_dismissed;
     // The tab bar rules (#182 Q1); the default tab is unchanged.
     let tab = EntryTab::resolve(tab, has_files, torrents_enabled);
     let page = div()
@@ -264,6 +276,7 @@ fn render_ready(
         .p_6()
         .child(hero)
         .child(actions_bar(screen, &labels, cx))
+        .children(no_sources.then(|| source_empty_state(cx)))
         .child(tab_bar(tab, has_files, torrents_enabled, cx));
     if tab == EntryTab::Library {
         return page
@@ -358,12 +371,72 @@ fn missing_banner(
     missing_label(&missing)
 }
 
+/// The empty state shown when neither local files nor an extension can
+/// provide a source. Both actions stay visible and optional (#357).
+fn source_empty_state(cx: &mut Context<'_, AppShell>) -> impl IntoElement {
+    let colors = cx.theme().colors;
+    let add_shell = cx.entity().downgrade();
+    let skip_shell = cx.entity().downgrade();
+    div()
+        .id("entry-no-sources")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.border)
+        .p_4()
+        .child(Label::new("No sources yet"))
+        .child(
+            Label::new(
+                "Title and artwork come from AniList. Add an extension repository to stream torrent, debrid or online sources, or skip — extensions are optional.",
+            )
+            .text_color(colors.muted_foreground),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("entry-add-repository")
+                        .label("Add repository")
+                        .on_click(move |_, _, cx| {
+                            let _ = add_shell.update(cx, |shell, cx| {
+                                shell.navigate(
+                                    Route::Extensions {
+                                        tab: Some(ExtensionsTab::Repositories),
+                                        extension: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("entry-skip-sources").label("Skip")
+                        .on_click(move |_, _, cx| {
+                            let _ = skip_shell.update(cx, |shell, cx| {
+                                shell.source_prompt_dismissed = true;
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+}
+
 /// Play next, Open local folder and Browse library files.
 fn actions_bar(
     screen: &EntryScreen<'_>,
     labels: &PlayLabels,
     cx: &mut Context<'_, AppShell>,
 ) -> impl IntoElement {
+    let has_extension = screen
+        .extensions
+        .read(cx)
+        .installed()
+        .iter()
+        .any(|row| row.enabled);
     let library = screen.library.read(cx);
     let next = library.next_episode().cloned();
     let folder = library.folder();
@@ -385,8 +458,14 @@ fn actions_bar(
             .label("Open local folder")
             .on_click(move |_, _, cx| cx.open_with_system(&folder))
     });
-    // The next unwatched aired episode with no library file (#182 Q2, #220).
-    let stream_episode = screen.torrents.read(cx).next_streamable().map(|episode| {
+    // No stream button without an installed extension: no source can
+    // actually produce a stream yet (#357).
+    let next_streamable = if has_extension {
+        screen.torrents.read(cx).next_streamable().cloned()
+    } else {
+        None
+    };
+    let stream_episode = next_streamable.map(|episode| {
         let number = episode.number;
         let torrents = screen.torrents.clone();
         Button::new("entry-stream-episode")
@@ -857,7 +936,7 @@ mod tests {
 
     use std::{rc::Rc, sync::Arc, time::Duration};
 
-    use domain::{FuzzyDate, ListStatus, MediaKind};
+    use domain::{ExtensionId, FuzzyDate, ListStatus, MediaKind};
     use gpui_kit::{
         App, AppContext, Bounds, Task, TestAppContext, WindowBounds, WindowOptions,
         base::Root,
@@ -867,7 +946,7 @@ mod tests {
     use metadata::{MediaDetail, MediaSummary, MediaTitle, Relation};
     use tokio::runtime::Builder;
     use ui_state::{
-        EntryTab, Route,
+        EntryTab, ExtensionSummary, Route,
         bridge::{self, BridgeError},
         entry_store::EntryStore,
         home_store::HomeStore,
@@ -1101,6 +1180,114 @@ mod tests {
 
     /// Opens a shell on the Entry of [`detail`] with these engine fakes for
     /// the Library tab and playback.
+    #[gpui_kit::test]
+    fn no_source_shows_an_empty_state_that_can_be_skipped(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let (window, view) = library_shell(
+            cx,
+            detail(),
+            EntryLibraryServices::new(domain::MediaId::new(5), Vec::new()),
+            PlaybackServices::default(),
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |shell, cx| {
+                shell.navigate(Route::Entry { id: 100, tab: None }, cx);
+            });
+        })
+        .expect("navigation");
+        std::thread::sleep(Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let texts = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().to_string())
+                .collect::<Vec<_>>();
+            assert!(
+                window.try_find("entry-no-sources").is_some(),
+                "no local file and no extension shows the empty state: {texts:?}"
+            );
+            assert!(
+                window.try_find("entry-stream-episode").is_none(),
+                "no stream button without a source"
+            );
+            window.click("entry-skip-sources", cx);
+        })
+        .expect("skip");
+        std::thread::sleep(Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("entry-no-sources").is_none(),
+                "Skip dismisses the prompt"
+            );
+        })
+        .expect("dismissed");
+    }
+
+    #[gpui_kit::test]
+    fn stream_button_appears_with_an_extension_and_an_aired_episode(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let (window, view) = library_shell(
+            cx,
+            detail(),
+            EntryLibraryServices::new(domain::MediaId::new(5), Vec::new()),
+            PlaybackServices::default(),
+        );
+        view.update(cx, |app, cx| {
+            app.navigate(Route::Entry { id: 100, tab: None }, cx);
+            app.extensions.update(cx, |store, cx| {
+                store.set_installed_for_test(
+                    vec![ExtensionSummary::new(
+                        ExtensionId::new("subsplease"),
+                        "SubsPlease",
+                        "1.0.0",
+                        "luau",
+                    )],
+                    cx,
+                );
+            });
+            // `show` opens the torrent store and clears its rows, so seed
+            // the fixture after navigating.
+            app.entry_torrents.update(cx, |store, cx| {
+                store.set_episodes_for_test([3], cx);
+            });
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let route = view.read_with(cx, |shell, _| shell.route());
+            let texts = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().to_string())
+                .collect::<Vec<_>>();
+            assert!(
+                window.try_find("entry-stream-episode").is_some(),
+                "an enabled extension and an aired episode show Stream: {route:?} {texts:?}"
+            );
+        })
+        .expect("stream button");
+    }
+
     fn library_shell(
         cx: &mut TestAppContext,
         detail: MediaDetail,

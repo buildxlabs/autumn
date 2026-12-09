@@ -1035,6 +1035,18 @@ impl ExtensionsStore {
         &self.installed
     }
 
+    /// Seeds installed rows, for the Entry page's source-gate tests.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn set_installed_for_test(
+        &mut self,
+        rows: Vec<ExtensionSummary>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.installed = rows;
+        cx.notify();
+    }
+
     /// Installed, rows needing action first (failing, auto-disabled, needs
     /// configuration, update pending), then by name (#313).
     #[must_use]

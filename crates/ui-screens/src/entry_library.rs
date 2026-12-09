@@ -263,6 +263,8 @@ fn bulk_bar(
             screen.cache.clone(),
         );
         let torrents = screen.torrents.clone();
+        let extensions = screen.extensions.clone();
+        let dismissed = screen.source_prompt_dismissed;
         Button::new("entry-bulk-watched")
             .small()
             .label(format!("Mark watched up to {episode}"))
@@ -274,6 +276,8 @@ fn bulk_bar(
                     playback: &playback,
                     cache: &cache,
                     torrents: &torrents,
+                    extensions: &extensions,
+                    source_prompt_dismissed: dismissed,
                 };
                 mark_watched_up_to(&screen, episode, cx);
             })
@@ -370,6 +374,8 @@ fn episode_actions(
             screen.cache.clone(),
         );
         let torrents = screen.torrents.clone();
+        let extensions = screen.extensions.clone();
+        let dismissed = screen.source_prompt_dismissed;
         let number = episode.number;
         actions = actions.on_mark_watched(move |_, cx| {
             let screen = EntryScreen {
@@ -379,6 +385,8 @@ fn episode_actions(
                 playback: &playback,
                 cache: &cache,
                 torrents: &torrents,
+                extensions: &extensions,
+                source_prompt_dismissed: dismissed,
             };
             mark_watched_up_to(&screen, number, cx);
         });
