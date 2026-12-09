@@ -149,6 +149,7 @@ pub(crate) fn render(
         .w_full()
         .p_4()
         .gap_3()
+        .bg(colors.background)
         .text_color(colors.foreground)
         .child(
             div()
@@ -206,6 +207,7 @@ fn tab_bar(
         .gap_4()
         .border_b_1()
         .border_color(colors.border)
+        .bg(colors.background)
         .pb_1();
     for tab in ExtensionsTab::ALL {
         let selected = tab == active;
