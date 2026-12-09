@@ -504,6 +504,19 @@ async fn version_of(env: &SearchEnv, path: &Path) -> Option<String> {
     if !env.probe_versions {
         return None;
     }
+    // IINA's `--version` probe launches the GUI app, not a CLI that prints
+    // and exits. With no terminal on stdin it can show IINA's "Cannot open
+    // file or stream!" dialog during a routine player scan (#320 check).
+    // The version is only a Settings label, so leave it empty instead.
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(|name| {
+        name.eq_ignore_ascii_case("iina")
+            || name.eq_ignore_ascii_case("iina-cli")
+            || name.eq_ignore_ascii_case("iina-cli.exe")
+            || name.eq_ignore_ascii_case("iina.exe")
+    }) {
+        return None;
+    }
     let mut probe = Command::new(path);
     probe.kill_on_drop(true).arg("--version");
     let output = tokio::time::timeout(VERSION_TIMEOUT, probe.output())

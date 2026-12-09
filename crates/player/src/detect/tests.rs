@@ -214,6 +214,25 @@ async fn every_declared_search_root_finds_a_player() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn iina_version_probe_does_not_launch_the_app() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("was-launched");
+    let iina = dir.path().join("iina-cli");
+    std::fs::write(&iina, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&iina, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = SearchEnv::fake(Platform::Macos, dir.path());
+    env.probe_versions = true;
+
+    let version = version_of(&env, &iina).await;
+
+    assert_eq!(version, None, "IINA's version label stays empty");
+    assert!(!marker.exists(), "the IINA GUI was not launched by a probe");
+}
+
 #[tokio::test]
 #[ignore = "logs the real players installed on this machine"]
 async fn list_real_installed_players() {
