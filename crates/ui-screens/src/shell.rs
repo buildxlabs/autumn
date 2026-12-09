@@ -13,7 +13,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants},
-        input::{Input, InputState, SelectAll},
+        input::{Input, InputEvent, InputState, SelectAll},
         label::Label,
         notification::Notification,
         slider::{SliderEvent, SliderState, SliderValue},
@@ -194,6 +194,10 @@ pub struct AppShell {
     _home_events: Subscription,
     account: Entity<AccountStore>,
     token_input: Entity<InputState>,
+    /// The wizard's outbound HTTP proxy field (#363); changes save the
+    /// Network tab.
+    proxy_input: Entity<InputState>,
+    _proxy_events: Subscription,
     login_url: SharedString,
     _account_events: Subscription,
     prefs: RailPrefs,
@@ -547,6 +551,16 @@ impl AppShell {
         });
         let token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Paste the token from AniList"));
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(network.http_proxy.clone().unwrap_or_default())
+                .placeholder("http://host:port")
+        });
+        let proxy_events = cx.subscribe(&proxy_input, |shell, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                shell.onboarding_proxy_changed(cx);
+            }
+        });
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
         let entry_editor = EntryEditor::new(window, cx);
         let entry_events = observe_entry(&entry_store, &entry_editor, window, cx);
@@ -662,6 +676,8 @@ impl AppShell {
             _home_events: home_events,
             account,
             token_input,
+            proxy_input,
+            _proxy_events: proxy_events,
             login_url: login_url.into(),
             _account_events: account_events,
             prefs,
