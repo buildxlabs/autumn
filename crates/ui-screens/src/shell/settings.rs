@@ -505,7 +505,7 @@ impl AppShell {
     }
 
     /// Applies one Network change, validates it and saves it without waiting.
-    fn update_network(
+    pub(super) fn update_network(
         &mut self,
         change: impl FnOnce(&mut NetworkSettings),
         cx: &mut Context<'_, Self>,
