@@ -4,19 +4,21 @@
 
 use std::rc::Rc;
 
-use domain::{FuzzyDate, ListStatus, Score};
+use domain::FuzzyDate;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Subscription, TestSupportExt, Window,
+    assets::IconName,
     component::{
-        ActiveTheme,
+        ActiveTheme, Sizable as _,
         button::{Button, ButtonVariants as _},
         carousel::CarouselState,
-        input::{Input, InputState},
+        input::InputState,
         label::Label,
+        popover::Popover,
         tab::{Tab, TabBar},
     },
-    div,
+    div, px,
 };
 use metadata::{Character, MediaSummary};
 use ui_components::{
@@ -36,16 +38,6 @@ use crate::{
     entry_torrent::render as torrents_tab,
     shell::AppShell,
 };
-
-/// The statuses the editor offers, in AniList's order.
-const STATUSES: [ListStatus; 6] = [
-    ListStatus::Current,
-    ListStatus::Planning,
-    ListStatus::Completed,
-    ListStatus::Dropped,
-    ListStatus::Paused,
-    ListStatus::Repeating,
-];
 
 /// The Entry editor's local UI state: the notes input and the Entry it was
 /// last loaded for.
@@ -305,7 +297,6 @@ fn render_ready(
             "Recommendations",
             recommendations_carousel,
         ))
-        .child(editor_section(entry_store, editor, draft, cx))
         .children(save_error.map(|message| {
             let store = entry_store.clone();
             div().px_1().child(error_card(
@@ -339,6 +330,23 @@ fn hero(
             });
             store.update(cx, EntryStore::save);
         });
+    let labels = PlayLabels {
+        title: title_of(&detail.summary).to_owned(),
+        poster: detail.summary.poster.clone(),
+    };
+    let actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(save)
+        .children(
+            screen
+                .library
+                .read(cx)
+                .has_files()
+                .then(|| local_files_popover(screen, &labels, cx)),
+        );
     hero_banner(
         "entry-hero",
         HeroBannerData {
@@ -350,9 +358,99 @@ fn hero(
         screen.cache,
         colors.accent,
         colors.background,
-        save,
+        actions,
     )
     .into_any_element()
+}
+
+/// A compact header icon that opens the local files of the open anime (#365).
+/// `Popover` handles Escape and outside clicks.
+fn local_files_popover(
+    screen: &EntryScreen<'_>,
+    labels: &PlayLabels,
+    cx: &mut Context<'_, AppShell>,
+) -> impl IntoElement {
+    let library = screen.library.clone();
+    let playback = screen.playback.clone();
+    let labels = labels.clone();
+    let muted = cx.theme().colors.muted_foreground;
+    Popover::new("entry-local-files-popover")
+        .trigger(
+            Button::new("entry-local-list-icon")
+                .icon(IconName::Folder)
+                .label("Local files")
+                .small(),
+        )
+        .content(move |_, _, cx| {
+            let episodes = library.read(cx).all_episodes();
+            if episodes.is_empty() {
+                return div()
+                    .id("entry-local-empty")
+                    .test_support()
+                    .p_4()
+                    .child(Label::new("No local files match this anime yet."))
+                    .into_any_element();
+            }
+            let mut list = div()
+                .id("entry-local-popup")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .max_w(px(460.));
+            for episode in episodes {
+                let play_library = library.clone();
+                let play_playback = playback.clone();
+                let play_episode = episode.clone();
+                let play_labels = labels.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "entry-local-row-{}",
+                            episode.path.display()
+                        )))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new(format!("Episode {}", episode.number)).text_sm())
+                        .child(Label::new(episode.title).text_xs().text_color(muted))
+                        .child(
+                            Label::new(episode.group.unwrap_or_else(|| "Unknown group".to_owned()))
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .child(Label::new(file_size_label(episode.size)).text_xs())
+                        .child(
+                            Button::new(format!("entry-local-play-{}", episode.path.display()))
+                                .label("Play")
+                                .on_click(move |_, _, cx| {
+                                    play(
+                                        &play_library,
+                                        &play_playback,
+                                        &play_episode,
+                                        &play_labels,
+                                        cx,
+                                    );
+                                }),
+                        ),
+                );
+            }
+            list.into_any_element()
+        })
+}
+
+/// A decimal byte size, as the Library tab shows it.
+fn file_size_label(bytes: i64) -> String {
+    const UNITS: [(i64, &str); 3] = [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")];
+    for (unit, name) in UNITS {
+        if bytes >= unit {
+            let tenths = bytes.saturating_mul(10) / unit;
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{bytes} bytes")
 }
 
 /// The missing-episodes text, from AniList's status and episode count and
@@ -732,200 +830,6 @@ fn card_format(format: Option<metadata::MediaFormat>) -> Option<MediaFormat> {
     })
 }
 
-/// The five editor fields, plus the entry's presence on the Local list.
-fn editor_section(
-    store: &Entity<EntryStore>,
-    editor: &Entity<EntryEditor>,
-    draft: &EntryDraft,
-    cx: &mut Context<'_, AppShell>,
-) -> impl IntoElement {
-    let mut status_row = div().flex().flex_wrap().gap_2();
-    for status in STATUSES {
-        status_row = status_row.child(status_button(status, store, editor, cx));
-    }
-    let progress_row = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(field_button(
-            "entry-progress-down",
-            "−",
-            store,
-            cx,
-            |draft| draft.progress = draft.progress.saturating_sub(1),
-        ))
-        .child(Label::new(format!("Progress: {}", draft.progress)))
-        .child(field_button("entry-progress-up", "+", store, cx, |draft| {
-            draft.progress = draft.progress.saturating_add(1);
-        }));
-    let score_row = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(field_button("entry-score-down", "−", store, cx, |draft| {
-            let raw = draft.score.raw().saturating_sub(10);
-            draft.score = Score::new(raw).unwrap_or(Score::UNSCORED);
-        }))
-        .child(Label::new(format!(
-            "Score: {}",
-            draft
-                .score
-                .to_point_10_decimal()
-                .map_or_else(|| "–".to_owned(), |score| format!("{score:.1}"),)
-        )))
-        .child(field_button("entry-score-up", "+", store, cx, |draft| {
-            let raw = draft.score.raw().saturating_add(10).min(100);
-            draft.score = Score::new(raw).unwrap_or(Score::UNSCORED);
-        }));
-    let dates_row = div()
-        .flex()
-        .flex_wrap()
-        .gap_4()
-        .child(date_field(
-            "started",
-            "Started",
-            draft.started_at,
-            store,
-            cx,
-        ))
-        .child(date_field(
-            "completed",
-            "Completed",
-            draft.completed_at,
-            store,
-            cx,
-        ));
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .child(Label::new("Local list").text_lg())
-        .child(status_row)
-        .child(progress_row)
-        .child(score_row)
-        .child(dates_row)
-        .child(Label::new("Notes"))
-        .child(Input::new(&editor.read(cx).notes).aria_label("Notes"))
-}
-
-/// One date field: the current value, a Today shortcut and a Clear button.
-fn date_field(
-    id: &'static str,
-    title: &'static str,
-    date: FuzzyDate,
-    store: &Entity<EntryStore>,
-    cx: &mut Context<'_, AppShell>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(Label::new(title).id(format!("entry-{id}-title")))
-        .child(
-            Label::new(format_fuzzy_date(date))
-                .id(format!("entry-{id}-value"))
-                .text_sm(),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_1()
-                .child(field_button(
-                    format!("entry-{id}-today"),
-                    "Today",
-                    store,
-                    cx,
-                    move |draft| {
-                        let target = if id == "started" {
-                            &mut draft.started_at
-                        } else {
-                            &mut draft.completed_at
-                        };
-                        *target = today();
-                    },
-                ))
-                .child(field_button(
-                    format!("entry-{id}-clear"),
-                    "Clear",
-                    store,
-                    cx,
-                    move |draft| {
-                        let target = if id == "started" {
-                            &mut draft.started_at
-                        } else {
-                            &mut draft.completed_at
-                        };
-                        *target = FuzzyDate::UNKNOWN;
-                    },
-                )),
-        )
-}
-
-/// A status choice is a user fact: save it at once, with whatever the notes
-/// field currently holds, like My Lists' quick editor.
-fn status_button(
-    status: ListStatus,
-    store: &Entity<EntryStore>,
-    editor: &Entity<EntryEditor>,
-    _cx: &mut Context<'_, AppShell>,
-) -> impl IntoElement {
-    let store = store.clone();
-    let editor = editor.clone();
-    Button::new(format!("entry-status-{status:?}"))
-        .label(status_label(status))
-        .on_click(move |_, _, cx| {
-            store.update(cx, |store, cx| {
-                if let Some(draft) = store.draft_mut() {
-                    draft.status = status;
-                    draft.notes = editor.read(cx).notes(cx);
-                }
-                cx.notify();
-            });
-            store.update(cx, EntryStore::save);
-        })
-}
-
-/// A button that applies one draft change to the store.
-fn field_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    store: &Entity<EntryStore>,
-    _cx: &mut Context<'_, AppShell>,
-    change: impl Fn(&mut EntryDraft) + 'static,
-) -> impl IntoElement {
-    let store = store.clone();
-    Button::new(id).label(label).on_click(move |_, _, cx| {
-        store.update(cx, |store, cx| {
-            if let Some(draft) = store.draft_mut() {
-                change(draft);
-            }
-            cx.notify();
-        });
-    })
-}
-
-fn status_label(status: ListStatus) -> &'static str {
-    match status {
-        ListStatus::Current => "Watching",
-        ListStatus::Planning => "Planning",
-        ListStatus::Completed => "Completed",
-        ListStatus::Dropped => "Dropped",
-        ListStatus::Paused => "Paused",
-        ListStatus::Repeating => "Repeating",
-        _ => "Other",
-    }
-}
-
-fn format_fuzzy_date(date: FuzzyDate) -> String {
-    match (date.year(), date.month(), date.day()) {
-        (Some(year), Some(month), Some(day)) => format!("{year:04}-{month:02}-{day:02}"),
-        (Some(year), Some(month), None) => format!("{year:04}-{month:02}"),
-        (Some(year), None, None) => format!("{year:04}"),
-        _ => "–".to_owned(),
-    }
-}
-
 /// Today as `YYYY-MM-DD` in UTC.
 pub(crate) fn iso_today() -> String {
     let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
@@ -987,7 +891,16 @@ mod tests {
         shell::{AppShell, RailPrefs},
     };
 
-    use super::{format_fuzzy_date, today};
+    use super::today;
+
+    fn format_fuzzy_date(date: domain::FuzzyDate) -> String {
+        match (date.year(), date.month(), date.day()) {
+            (Some(year), Some(month), Some(day)) => format!("{year:04}-{month:02}-{day:02}"),
+            (Some(year), Some(month), None) => format!("{year:04}-{month:02}"),
+            (Some(year), None, None) => format!("{year:04}"),
+            _ => "–".to_owned(),
+        }
+    }
 
     #[test]
     fn a_fuzzy_date_shows_only_its_known_parts() {
@@ -1065,7 +978,6 @@ mod tests {
         cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
 
         let services = Arc::new(CannedServices::new(detail()));
-        let fake = Arc::clone(&services);
         let (window, view) = cx
             .update(|cx| {
                 gpui_kit::init(cx);
@@ -1157,15 +1069,12 @@ mod tests {
                 hero.size.width > px(0.) && hero.size.height > px(0.),
                 "the Entry hero has real bounds"
             );
-            window.click("entry-status-Current", cx);
-            window.render_frame(cx);
+            assert!(
+                window.try_find("entry-status-Current").is_none(),
+                "the bottom Local list editor block is gone (#365)"
+            );
         })
         .expect("the rendered Entry");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cx.run_until_parked();
-        let saves = fake.saved();
-        assert_eq!(saves.len(), 1, "clicking a status button saved the draft");
-        assert_eq!(saves[0].status, ListStatus::Current);
 
         let relation_carousel = cx
             .update(|cx| {
@@ -1359,6 +1268,10 @@ mod tests {
             assert!(
                 window.try_find("entry-save").is_some(),
                 "the save action is on screen"
+            );
+            assert!(
+                window.try_find("entry-local-list-icon").is_none(),
+                "the local files icon is hidden without matched files"
             );
             let hero = window.find("entry-hero-banner").bounds();
             assert!(
@@ -1631,6 +1544,104 @@ mod tests {
             .expect("a test window");
         let window = window.downcast::<Root>().expect("the root window");
         (window, view)
+    }
+
+    #[gpui_kit::test]
+    async fn the_local_files_icon_opens_a_popup_that_plays_and_closes(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let media = domain::MediaId::new(5);
+        let mut file = library_file("/shows/Frieren - 01 [Group].mkv", media, "episode", Some(1));
+        file.group = Some("Group".to_owned());
+        file.size = 1_500_000_000;
+        let library = EntryLibraryServices::new(media, vec![file]);
+        let calls = PlaybackServices::default();
+        let playback = calls.clone();
+        let (window, view) = library_shell(cx, detail(), library, calls);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.navigate(Route::Entry { id: 100, tab: None }, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("navigation");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("entry-local-list-icon").is_some(),
+                "the icon replaces the bottom Local list block"
+            );
+            assert!(
+                window.try_find("entry-status-Current").is_none(),
+                "the bottom editor block is gone"
+            );
+            window.click("entry-local-list-icon", cx);
+            window.render_frame(cx);
+        })
+        .expect("the popover");
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("entry-local-popup").is_some());
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(
+                        "entry-local-row-/shows/Frieren - 01 [Group].mkv"
+                    ))
+                    .is_some()
+            );
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_string())
+                .collect();
+            for expected in ["Episode 1", "Group", "1.5 GB"] {
+                assert!(
+                    texts.iter().any(|text| text == expected),
+                    "the popup shows {expected:?}: {texts:?}"
+                );
+            }
+            window.click("entry-local-play-/shows/Frieren - 01 [Group].mkv", cx);
+        })
+        .expect("the play action");
+        cx.run_until_parked();
+        let played: Vec<_> = playback
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                PlaybackCall::Play(request) => Some((request.episode, request.source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            played,
+            [(
+                1,
+                domain::StreamSource::local("/shows/Frieren - 01 [Group].mkv")
+            )],
+            "the popup's play button dispatches to playback"
+        );
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("entry-local-popup").is_none(),
+                "Escape closes the popup"
+            );
+        })
+        .expect("Escape closes the popup");
     }
 
     #[gpui_kit::test]

@@ -118,6 +118,10 @@ pub struct LibraryEpisode {
     pub thumbnail: Option<String>,
     /// The file on disk.
     pub path: PathBuf,
+    /// The parsed release group, when the filename gave one.
+    pub group: Option<String>,
+    /// The file's size in bytes.
+    pub size: i64,
     /// Whether the episode is listed as filler.
     pub filler: bool,
     /// Whether the file's match is locked.
@@ -386,6 +390,16 @@ impl EntryLibraryStore {
             .filter(|episode| range.is_none_or(|range| range.contains(episode.number)))
             .cloned()
             .collect()
+    }
+
+    /// Every matched local file of the open anime, across all sub-tabs and
+    /// ranges. The header popup uses this so it cannot miss a file that the
+    /// Library tab happens not to show (#365).
+    #[must_use]
+    pub fn all_episodes(&self) -> Vec<LibraryEpisode> {
+        self.loaded
+            .as_ref()
+            .map_or_else(Vec::new, |loaded| loaded.episodes.clone())
     }
 
     /// The episode Play next starts: the first unwatched regular episode
@@ -733,6 +747,8 @@ fn join(
                     .unwrap_or_else(|| fallback_title(file, number)),
                 thumbnail: entry.and_then(|entry| entry.image.clone()),
                 path: file.path.clone(),
+                group: file.group.clone(),
+                size: file.size,
                 filler: file.filler,
                 locked: file.locked,
                 shelved: file.shelved,
