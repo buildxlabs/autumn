@@ -2457,17 +2457,23 @@ impl Render for AppShell {
             expiring.then_some(AccountPrompt::Expiring)
         };
         let transfer = self.account.read(cx).transfer_preview().cloned();
-        let rail = self.render_rail(cx);
         let body = div().flex_1().min_h_0().relative().flex();
-        // Pushed, the rail is in the layout. Otherwise its slot stays
-        // collapsed-width and the rail is drawn after the route view, so an
-        // expanded rail covers the content without moving it.
-        let body = if self.prefs.mode == RailMode::ClickPin {
-            body.child(rail).child(self.render_route(window, cx))
+        // Onboarding is a focused setup flow: it owns the whole window, with
+        // no sidebar to click away from the remaining steps.
+        let body = if self.route() == Route::Onboarding {
+            body.child(self.render_route(window, cx))
         } else {
-            body.child(div().flex_none().w(px(RAIL_WIDTH)).h_full())
-                .child(self.render_route(window, cx))
-                .child(div().absolute().top_0().left_0().h_full().child(rail))
+            let rail = self.render_rail(cx);
+            // Pushed, the rail is in the layout. Otherwise its slot stays
+            // collapsed-width and the rail is drawn after the route view, so an
+            // expanded rail covers the content without moving it.
+            if self.prefs.mode == RailMode::ClickPin {
+                body.child(rail).child(self.render_route(window, cx))
+            } else {
+                body.child(div().flex_none().w(px(RAIL_WIDTH)).h_full())
+                    .child(self.render_route(window, cx))
+                    .child(div().absolute().top_0().left_0().h_full().child(rail))
+            }
         };
         let shell = div()
             .id("shell")
@@ -3526,6 +3532,24 @@ mod tests {
 
         shell.leave_rail(cx);
         assert_eq!(shell.rail_width(cx), COLLAPSED, "closed with no delay");
+    }
+
+    #[gpui_kit::test]
+    fn onboarding_hides_the_sidebar(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.act(cx, |window, _| {
+            assert!(window.try_find("rail").is_some(), "the shell has a rail");
+        });
+
+        shell
+            .view
+            .update(cx, |app, cx| app.navigate(Route::Onboarding, cx));
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("rail").is_none(),
+                "onboarding owns the whole window"
+            );
+        });
     }
 
     #[gpui_kit::test]

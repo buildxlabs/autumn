@@ -92,6 +92,20 @@ pub fn init(cx: &mut App) {
         colors.tab = background();
         colors.tab_active = paper();
         colors.table = background();
+        // Button tokens are copied straight into the component theme. Without
+        // them, primary buttons fall back to white on the dark shell (#361).
+        colors.button = paper();
+        colors.button_active = wash();
+        colors.button_foreground = foreground();
+        colors.button_hover = wash();
+        colors.button_primary = accent();
+        colors.button_primary_active = accent();
+        colors.button_primary_foreground = foreground();
+        colors.button_primary_hover = accent();
+        colors.button_secondary = paper();
+        colors.button_secondary_active = wash();
+        colors.button_secondary_foreground = foreground();
+        colors.button_secondary_hover = wash();
         theme.radius = radius();
     });
 }
@@ -135,6 +149,16 @@ mod tests {
                 theme.tab_bar,
                 rgb(0x07_07_07).into(),
                 "tab bars use the background token"
+            );
+            assert_eq!(
+                theme.button_primary,
+                rgb(0x61_52_DF).into(),
+                "primary buttons use the accent token"
+            );
+            assert_eq!(
+                theme.button,
+                rgb(0x0B_0B_0B).into(),
+                "buttons use the paper token"
             );
             assert_eq!(
                 theme.scrollbar_thumb,

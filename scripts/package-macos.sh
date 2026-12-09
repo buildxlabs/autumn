@@ -7,7 +7,12 @@ BUNDLE="$ROOT/dist/Autumn.app"
 ARCHIVE="$ROOT/dist/Autumn-dev-macos-arm64.zip"
 
 cd "$ROOT"
-direnv exec . cargo build -p autumn
+# GPUI's debug-only accessibility assertion panics on duplicate node ids that
+# a release build would silently discard. A local test build disables debug
+# assertions so a duplicate a11y node cannot close the app, while the
+# dev-diagnostics feature keeps crash reports and the error log available.
+RUSTFLAGS="${RUSTFLAGS:-} -C debug-assertions=off" \
+  direnv exec . cargo build -p autumn --features dev-diagnostics
 
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"

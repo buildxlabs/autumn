@@ -9,6 +9,10 @@ publish                = false
 [lints]
 workspace = true
 
+[features]
+# Keeps local diagnostics in a build made without Rust's debug assertions.
+dev-diagnostics = [  ]
+
 [dependencies]
 anyhow.workspace             = true
 auth.workspace               = true

@@ -2,7 +2,7 @@
 
 mod account;
 mod auto_select;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "dev-diagnostics"))]
 mod diagnostics;
 mod fetch_status;
 mod general;

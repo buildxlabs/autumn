@@ -30,7 +30,7 @@ const MAX_LOG_FILES: usize = 7;
 pub(crate) fn init(log_dir: &Path, data_dir: &Path) -> anyhow::Result<()> {
     let rust_log = std::env::var("RUST_LOG").ok();
     let subscriber = subscriber(log_dir, rust_log.as_deref())?;
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "dev-diagnostics"))]
     {
         let diagnostics = crate::diagnostics::init(data_dir)?;
         subscriber
@@ -38,7 +38,7 @@ pub(crate) fn init(log_dir: &Path, data_dir: &Path) -> anyhow::Result<()> {
             .try_init()
             .context("a global logger was already installed")
     }
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(debug_assertions, feature = "dev-diagnostics")))]
     {
         let _ = data_dir;
         subscriber
