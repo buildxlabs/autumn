@@ -15,8 +15,8 @@ use ui_state::{Route, SettingsTab};
 
 use super::{AppShell, PlayerOption};
 
-/// The three steps, in the order the wizard shows them.
-const STEPS: [&str; 3] = ["Library folders", "Account", "Player"];
+/// The four steps, in the order the wizard shows them.
+const STEPS: [&str; 4] = ["Library folders", "Account", "Player", "Extensions"];
 
 impl AppShell {
     /// Saves the General tab after the wizard or a Settings change.
@@ -96,7 +96,8 @@ pub(super) fn render(shell: &AppShell, cx: &mut Context<'_, AppShell>) -> impl I
             shell.keychain_available,
             &shell_handle,
         ),
-        _ => player_step(shell, &shell_handle),
+        2 => player_step(shell, &shell_handle),
+        _ => extension_step(shell, &shell_handle, cx),
     };
     div()
         .id("onboarding-view")
@@ -111,8 +112,9 @@ pub(super) fn render(shell: &AppShell, cx: &mut Context<'_, AppShell>) -> impl I
                 .text_sm()
                 .text_color(cx.theme().colors.muted_foreground)
                 .child(format!(
-                    "Step {} of 3 — {}",
+                    "Step {} of {} — {}",
                     step + 1,
+                    STEPS.len(),
                     STEPS.get(step).copied().unwrap_or("Setup")
                 )),
         )
@@ -297,6 +299,66 @@ fn player_step(shell: &AppShell, handle: &gpui_kit::WeakEntity<AppShell>) -> Any
     column.into_any_element()
 }
 
+/// Extensions are optional; the repository dialog owns all URL validation.
+fn extension_step(
+    shell: &AppShell,
+    handle: &gpui_kit::WeakEntity<AppShell>,
+    cx: &mut Context<'_, AppShell>,
+) -> AnyElement {
+    let count = shell.extensions.read(cx).repositories().len();
+    let muted = cx.theme().colors.muted_foreground;
+    let store = shell.extensions.clone();
+    div()
+        .id("onboarding-extension-step")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(Label::new(
+            "Add an extension repository to enable torrent, debrid and online sources.",
+        ))
+        .child(Label::new("Extensions are optional — Autumn works without them.").text_color(muted))
+        .child(if count == 0 {
+            "No repository added yet.".to_owned()
+        } else {
+            format!(
+                "{count} {} added — you can add more later in Settings.",
+                if count == 1 {
+                    "repository"
+                } else {
+                    "repositories"
+                }
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    Button::new("onboarding-add-repository")
+                        .label("Add repository…")
+                        .on_click(move |_, window, cx| {
+                            crate::extensions::repositories::open_add_dialog(
+                                window,
+                                cx,
+                                store.clone(),
+                            );
+                        }),
+                )
+                .child(
+                    Button::new("onboarding-skip-repository")
+                        .label("Skip for now")
+                        .on_click({
+                            let shell = handle.clone();
+                            move |_, _, cx| {
+                                let _ = shell.update(cx, AppShell::complete_onboarding);
+                            }
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -327,7 +389,10 @@ mod tests {
 
     #[test]
     fn steps_are_in_setup_order() {
-        assert_eq!(STEPS, ["Library folders", "Account", "Player"]);
+        assert_eq!(
+            STEPS,
+            ["Library folders", "Account", "Player", "Extensions"]
+        );
     }
 
     #[gpui_kit::test]
@@ -415,7 +480,20 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("onboarding-view").is_some());
             assert!(window.try_find("home-view").is_none());
-            window.click("onboarding-skip", cx);
+            for _ in 0..3 {
+                window.click("onboarding-next", cx);
+            }
+            window.render_frame(cx);
+            let step = view.read_with(cx, |shell, _| shell.onboarding_step);
+            assert!(
+                window.try_find("onboarding-extension-step").is_some(),
+                "the fourth step asks about extensions: step {step}"
+            );
+            assert!(
+                window.try_find("onboarding-add-repository").is_some(),
+                "Add repository is offered"
+            );
+            window.click("onboarding-skip-repository", cx);
         })
         .expect("the wizard");
         cx.run_until_parked();
