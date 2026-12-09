@@ -168,6 +168,8 @@ pub enum Route {
     },
     /// Offline snapshots and sync.
     Sync,
+    /// Account and tracking platforms, separate from Settings (#364).
+    Account,
     /// App settings.
     Settings {
         /// The selected page.
@@ -177,11 +179,12 @@ pub enum Route {
 
 impl Route {
     /// The default destination for each rail item, in rail order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Home,
         Self::Discover,
         Self::Torrents,
         Self::Schedule,
+        Self::Account,
         Self::Extensions {
             tab: None,
             extension: None,
@@ -194,7 +197,7 @@ impl Route {
 
     /// Every route that has a stable settings key, including screens that
     /// are not rail items. [`Self::ALL`] stays the rail's default set.
-    pub const ALL_KEYED: [Self; 10] = [
+    pub const ALL_KEYED: [Self; 11] = [
         Self::Home,
         Self::Discover,
         Self::Lists {
@@ -209,6 +212,7 @@ impl Route {
             extension: None,
         },
         Self::Sync,
+        Self::Account,
         Self::Settings {
             tab: SettingsTab::Appearance,
         },
@@ -229,6 +233,8 @@ impl Route {
             Self::ScanSummaries => "scan_summaries",
             Self::Extensions { .. } => "extensions",
             Self::Sync => "sync",
+            // Distinct from the rail badge's `rail-account` id.
+            Self::Account => "account-page",
             Self::Settings { .. } => "settings",
         }
     }

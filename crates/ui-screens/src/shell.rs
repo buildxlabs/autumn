@@ -6,18 +6,19 @@ use db::Db;
 use domain::{ExtensionHealth, ExtensionId, TransferDirection};
 use gpui_kit::{
     App, AppContext, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, NavigationDirection, ParentElement, Pixels, Point, Render, Resource, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt, WeakEntity, Window,
+    MouseButton, NavigationDirection, ObjectFit, ParentElement, Pixels, Point, Render, Resource,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
+    TestSupportExt, WeakEntity, Window,
     assets::IconName,
     component::{
         ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants},
-        input::{InputState, SelectAll},
+        input::{Input, InputState, SelectAll},
         label::Label,
         notification::Notification,
         slider::{SliderEvent, SliderState, SliderValue},
     },
-    div, px,
+    div, img, px,
 };
 use metadata::{AniList, CatalogCache};
 use ui_components::{
@@ -88,11 +89,12 @@ const PALETTE_WIDTH: f32 = 560.;
 pub(crate) const HOVER_OPEN_DELAY: Duration = Duration::from_millis(150);
 
 /// Rail entries from the top, top to bottom.
-const RAIL_ROUTES: [Route; 4] = [
+const RAIL_ROUTES: [Route; 5] = [
     Route::Home,
     Route::Discover,
     Route::Torrents,
     Route::Schedule,
+    Route::Account,
 ];
 /// The system group at the rail's bottom, top to bottom.
 /// The rail's system group, which never folds into "More".
@@ -1975,6 +1977,123 @@ impl AppShell {
         }
     }
 
+    /// The Account page: active platform, connection state and the same
+    /// AniList connect/sign-out commands the Settings tab uses (#364).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one renderer shows the account identity, status and all connect actions"
+    )]
+    fn render_account(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let login_account = self.account.clone();
+        let signout_account = self.account.clone();
+        let token = self.token_input.clone();
+        let login_url = self.login_url.clone();
+        let logged_in = self.account.read(cx).is_logged_in();
+        let expired = self.account.read(cx).expired();
+        let name = self.account.read(cx).name().unwrap_or("Guest").to_owned();
+        let avatar = self.account.read(cx).avatar().map(SharedString::from);
+        let error = self.account.read(cx).error().map(str::to_owned);
+        let busy = self.account_busy;
+        let status = if expired {
+            "AniList token expired — read-only until you reconnect"
+        } else if logged_in {
+            "Connected to AniList"
+        } else {
+            "Local — account-free tracking"
+        };
+        let advanced = self.shell_handle.clone();
+        div()
+            .id("account-screen")
+            .test_support()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_6()
+            .bg(colors.background)
+            .child(Label::new("Account").text_xl())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(avatar.map_or_else(
+                        || div().w(px(56.)).h(px(56.)).rounded_full().bg(colors.accent),
+                        |url| {
+                            div().child(
+                                img(url)
+                                    .w(px(56.))
+                                    .h(px(56.))
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .id("account-avatar")
+                                    .test_support(),
+                            )
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new(name))
+                            .child(Label::new(status).text_color(colors.muted_foreground)),
+                    ),
+            )
+            .children(error.map(|message| Label::new(message).text_sm()))
+            .child(Input::new(&token).aria_label("AniList token"))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("account-open-anilist")
+                            .label("Open AniList")
+                            .on_click(move |_, _, cx| cx.open_url(&login_url)),
+                    )
+                    .child(
+                        Button::new("account-connect")
+                            .label(if busy {
+                                "Connecting…"
+                            } else {
+                                "Connect AniList"
+                            })
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                let pasted = token.read(cx).value().to_string();
+                                login_account.update(cx, |_, cx| {
+                                    AccountStore::request(AccountCommand::Login(pasted), cx);
+                                });
+                            }),
+                    )
+                    .children(logged_in.then(|| {
+                        Button::new("account-disconnect")
+                            .label("Disconnect")
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                signout_account.update(cx, |_, cx| {
+                                    AccountStore::request(AccountCommand::SignOut, cx);
+                                });
+                            })
+                    })),
+            )
+            .child(
+                Button::new("account-advanced")
+                    .label("Advanced list transfer in Settings")
+                    .on_click(move |_, _, cx| {
+                        let _ = advanced.update(cx, |shell, cx| {
+                            shell.navigate(
+                                Route::Settings {
+                                    tab: SettingsTab::Account,
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+            )
+    }
+
     fn render_titlebar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         TitleBar::new()
             .h(px(TITLEBAR_HEIGHT))
@@ -2041,14 +2160,7 @@ impl AppShell {
         let account_name = self.account.read(cx).name().unwrap_or("Guest").to_owned();
         let rail = Rail::new(items, system, account_name, move |id, _, cx| {
             if id.as_ref() == ACCOUNT_ID {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.navigate(
-                        Route::Settings {
-                            tab: SettingsTab::Account,
-                        },
-                        cx,
-                    );
-                });
+                let _ = shell.update(cx, |shell, cx| shell.navigate(Route::Account, cx));
                 return;
             }
             if let Some(route) = route_for(id) {
@@ -2235,6 +2347,11 @@ impl AppShell {
                     window,
                     cx,
                 ))
+                .into_any_element(),
+            Route::Account => route_view
+                .overflow_y_scroll()
+                .track_scroll(self.scroll.handle())
+                .child(self.render_account(cx))
                 .into_any_element(),
             route @ Route::Sync => route_view
                 .overflow_y_scroll()
@@ -2535,6 +2652,7 @@ pub(crate) fn title(route: &Route) -> SharedString {
         Route::ScanSummaries => "Scan Summaries",
         Route::Extensions { .. } => "Extensions",
         Route::Sync => "Offline / Sync",
+        Route::Account => "Account",
         Route::Settings { .. } => "Settings",
     }
     .into()
@@ -2554,6 +2672,7 @@ fn rows(route: &Route) -> usize {
         | Route::ScanSummaries
         | Route::Extensions { .. }
         | Route::Sync
+        | Route::Account
         | Route::Settings { .. } => 0,
     }
 }
@@ -2569,6 +2688,7 @@ pub(crate) fn icon(route: &Route) -> IconName {
         Route::Torrents => IconName::Download,
         Route::ScanSummaries | Route::Sync => IconName::FolderSync,
         Route::Extensions { .. } => IconName::Puzzle,
+        Route::Account => IconName::CircleUser,
         Route::Settings { .. } => IconName::Settings,
     }
 }
@@ -3612,23 +3732,124 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn clicking_the_account_row_opens_the_account_tab(cx: &mut TestAppContext) {
+    fn clicking_the_account_row_opens_the_account_page(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
 
         shell.click(cx, "rail-account");
 
-        assert_eq!(
-            shell.route(cx),
-            Route::Settings {
-                tab: SettingsTab::Account
-            }
-        );
+        assert_eq!(shell.route(cx), Route::Account);
         shell.act(cx, |window, _| {
             assert!(
-                window.try_find("settings-account").is_some(),
-                "the Account tab is selected"
+                window.try_find("account-screen").is_some(),
+                "the dedicated Account page is shown"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_account_icon_in_the_rail_is_a_navigation_item(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+
+        assert!(
+            shell.bounds(cx, "rail-account-page").size.width > px(0.),
+            "Account sits in the rail, separate from Settings"
+        );
+        shell.click(cx, "rail-account-page");
+        assert_eq!(shell.route(cx), Route::Account);
+    }
+
+    #[gpui_kit::test]
+    fn the_account_page_shows_the_connected_state_and_disconnects(cx: &mut TestAppContext) {
+        let shell = Shell::open_with_account(
+            cx,
+            AniListAccountState::Active {
+                name: "FrierenFan".to_owned(),
+                avatar: None,
+                expires_at: std::time::UNIX_EPOCH + std::time::Duration::from_hours(500_000),
+                expiring: false,
+            },
+        );
+
+        shell.click(cx, "rail-account-page");
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("account-disconnect").is_some(),
+                "a connected account offers Disconnect"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.visible() && text.text().contains("Connected to AniList")),
+                "the connection state is visible"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.visible() && text.text() == "FrierenFan"),
+                "the account name is visible"
+            );
+        });
+        shell.click(cx, "account-disconnect");
+        assert_eq!(
+            shell.commands(),
+            vec![AccountCommand::SignOut],
+            "Disconnect reaches the session owner"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_account_page_shows_the_expired_read_only_state(cx: &mut TestAppContext) {
+        let shell = Shell::open_with_account(
+            cx,
+            AniListAccountState::Expired {
+                name: Some("FrierenFan".to_owned()),
+                avatar: None,
+            },
+        );
+
+        shell.click(cx, "rail-account-page");
+        shell.act(cx, |window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.visible() && text.text().contains("read-only")),
+                "an expired token is described as read-only"
+            );
+            assert!(
+                window.try_find("account-connect").is_some(),
+                "reconnecting is discoverable"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_account_page_shows_the_local_state_and_connects(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+
+        shell.click(cx, "rail-account-page");
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("account-disconnect").is_none(),
+                "a logged-out account does not offer Disconnect"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.visible() && text.text().contains("account-free tracking")),
+                "the local platform is shown"
+            );
+        });
+        shell.click(cx, "account-connect");
+        assert!(
+            shell
+                .commands()
+                .iter()
+                .any(|command| matches!(command, AccountCommand::Login(_))),
+            "Connect reaches the session owner"
+        );
     }
 
     #[gpui_kit::test]
