@@ -2745,8 +2745,8 @@ mod tests {
         App, AppContext, Bounds, Entity, MouseButton, NavigationDirection, Pixels, Point,
         ScrollDelta, Task, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
         base::Root,
-        component::WindowExt,
-        point, px, size,
+        component::{ActiveTheme, WindowExt},
+        point, px, rgb, size,
         test::{ClickOptions, TestEventExt, TestWindowExt},
     };
     use serde_json::{Value, json};
@@ -3532,6 +3532,43 @@ mod tests {
 
         shell.leave_rail(cx);
         assert_eq!(shell.rail_width(cx), COLLAPSED, "closed with no delay");
+    }
+
+    #[gpui_kit::test]
+    fn accent_tokens_color_the_rail_and_progress_without_a_white_wash(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        assert!(shell.shows(cx, "rail-home"), "the active rail row renders");
+        let colors = cx.update(|cx| cx.theme().colors);
+        assert_eq!(
+            colors.accent,
+            rgb(0x61_52_DF).into(),
+            "the rail's active state uses brand purple"
+        );
+        assert_eq!(
+            colors.list_hover,
+            rgb(0x1A_14_4F).into(),
+            "hover is a purple wash, not white"
+        );
+        assert_eq!(
+            colors.muted,
+            rgb(0x1A_14_4F).into(),
+            "large surfaces use the purple wash"
+        );
+
+        shell
+            .view
+            .update(cx, |app, cx| app.navigate(Route::Onboarding, cx));
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "onboarding-progress"),
+            "the step markers render"
+        );
+        let accent = cx.update(|cx| cx.theme().colors.accent);
+        assert_eq!(
+            accent,
+            rgb(0x61_52_DF).into(),
+            "completed onboarding steps use brand purple"
+        );
     }
 
     #[gpui_kit::test]

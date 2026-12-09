@@ -296,7 +296,7 @@ impl Palette {
         let theme = cx.theme();
         Self {
             active_wash: theme.accent,
-            active: theme.primary,
+            active: theme.accent_foreground,
             muted: theme.muted_foreground,
             hover: theme.list_hover,
             danger: theme.danger,
