@@ -12,10 +12,8 @@ use crate::search::SearchFilters;
     reason = "the settings screen handles every tab"
 )]
 pub enum SettingsTab {
-    /// First-run setup and the flag that controls it.
+    /// First-run setup, sidebar interaction and attribution (#362).
     General,
-    /// Appearance and rail interaction.
-    Appearance,
     /// AniList connection, avatar and token expiry.
     Account,
     /// Player choice and playback options.
@@ -28,8 +26,6 @@ pub enum SettingsTab {
     Network,
     /// Auto-select profiles (#228); torrent folder and cache stay on Storage.
     Torrents,
-    /// Data-source attribution and licences.
-    About,
 }
 
 /// A tab of the Anime Entry page.
@@ -191,7 +187,7 @@ impl Route {
         },
         Self::Sync,
         Self::Settings {
-            tab: SettingsTab::Appearance,
+            tab: SettingsTab::General,
         },
     ];
 
@@ -214,7 +210,7 @@ impl Route {
         Self::Sync,
         Self::Account,
         Self::Settings {
-            tab: SettingsTab::Appearance,
+            tab: SettingsTab::General,
         },
     ];
 

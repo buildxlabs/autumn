@@ -12,8 +12,9 @@ use gpui_kit::{
     App, ClickEvent, Context, Display, Entity, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, PathPromptOptions, SharedString, StyleRefinement, Styled, StyledImage, Task,
     TestSupportExt, Window,
+    assets::IconName,
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, Selectable,
         button::Button,
         input::Input,
         label::Label,
@@ -21,7 +22,6 @@ use gpui_kit::{
         setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings},
         slider::Slider,
         switch::Switch,
-        tab::{Tab, TabBar},
     },
     div, img,
     prelude::FluentBuilder,
@@ -759,93 +759,110 @@ impl AppShell {
         tab: SettingsTab,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
-        const TABS: [SettingsTab; 9] = [
-            SettingsTab::General,
-            SettingsTab::Appearance,
-            SettingsTab::Account,
-            SettingsTab::Playback,
-            SettingsTab::Library,
-            SettingsTab::Storage,
-            SettingsTab::Network,
-            SettingsTab::About,
-            SettingsTab::Torrents,
+        const SECTIONS: [(SettingsTab, &str, IconName); 7] = [
+            (SettingsTab::General, "General", IconName::Settings),
+            (SettingsTab::Account, "Account", IconName::UserRound),
+            (SettingsTab::Playback, "Playback", IconName::Play),
+            (SettingsTab::Library, "Library", IconName::Folder),
+            (SettingsTab::Storage, "Storage", IconName::HardDrive),
+            (SettingsTab::Network, "Network", IconName::Network),
+            (SettingsTab::Torrents, "Torrents", IconName::Download),
         ];
-        let selected = match tab {
-            SettingsTab::General => 0,
-            SettingsTab::Appearance => 1,
-            SettingsTab::Account => 2,
-            SettingsTab::Playback => 3,
-            SettingsTab::Library => 4,
-            SettingsTab::Storage => 5,
-            SettingsTab::Network => 6,
-            SettingsTab::About => 7,
-            SettingsTab::Torrents => 8,
-        };
-        let tabs = TabBar::new("settings-tabs")
-            .underline()
-            .selected_index(selected)
-            .child(settings_tab("settings-general", "General"))
-            .child(settings_tab("settings-appearance", "Appearance"))
-            .child(settings_tab("settings-account", "Account"))
-            .child(settings_tab("settings-playback", "Playback"))
-            .child(settings_tab("settings-library", "Library"))
-            .child(settings_tab("settings-storage", "Storage"))
-            .child(settings_tab("settings-network", "Network"))
-            .child(settings_tab("settings-about", "About"))
-            .child(settings_tab("settings-torrents", "Torrents"))
-            .on_click(cx.listener(|shell, index: &usize, _, cx| {
-                if let Some(&tab) = TABS.get(*index) {
-                    shell.navigate(Route::Settings { tab }, cx);
-                }
-            }));
+        let mut sidebar = div()
+            .id("settings-sections")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .w(px(180.));
+        for &(section, label, icon) in &SECTIONS {
+            let shell = cx.entity().downgrade();
+            let key = section_key(section);
+            let id = SharedString::from(format!("settings-section-{key}"));
+            let selected = tab == section;
+            let marker = format!("settings-section-{key}-selected");
+            let mut item = div().flex().child(
+                Button::new(id)
+                    .icon(icon)
+                    .label(label)
+                    .selected(selected)
+                    .on_click(move |_, _, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.navigate(Route::Settings { tab: section }, cx);
+                        });
+                    }),
+            );
+            if selected {
+                // gpui-component's Button selected style is not exposed as a
+                // snapshot field, so mark the active section for headless tests.
+                item = item.child(
+                    div()
+                        .id(SharedString::from(marker))
+                        .w(px(1.))
+                        .h(px(1.))
+                        .test_support(),
+                );
+            }
+            sidebar = sidebar.child(item);
+        }
 
         let (title, items) = match tab {
             SettingsTab::General => {
                 let shell = cx.entity().downgrade();
-                (
-                    "General",
-                    vec![SettingItem::render(move |_, _, _| {
-                        let shell = shell.clone();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(Label::new("Review the library, account and player setup."))
-                            .child(
-                                Button::new("settings-run-setup")
-                                    .label("Run setup again")
-                                    .on_click(move |_, _, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.reopen_onboarding(cx);
-                                        });
-                                    }),
-                            )
-                            .into_any_element()
-                    })],
-                )
-            }
-            SettingsTab::Appearance => {
+                let pin_shell = shell.clone();
                 let checked = self.prefs.mode == RailMode::ClickPin;
-                let shell = cx.entity().downgrade();
-                (
-                    "Appearance",
-                    vec![SettingItem::render(move |_, _, _| {
-                        let shell = shell.clone();
-                        Switch::new("setting-click-pin")
-                            .label("Pin the sidebar on click instead of opening it on hover")
-                            .checked(checked)
-                            .on_click(move |checked, _, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    let mode = if *checked {
-                                        RailMode::ClickPin
-                                    } else {
-                                        RailMode::Hover
-                                    };
-                                    shell.set_rail_mode(mode, cx);
-                                });
-                            })
-                    })],
-                )
+                let mut items = vec![SettingItem::render(move |_, _, _| {
+                    let shell = shell.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Label::new("Review the library, account and player setup."))
+                        .child(
+                            Button::new("settings-run-setup")
+                                .label("Run setup again")
+                                .on_click(move |_, _, cx| {
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        shell.reopen_onboarding(cx);
+                                    });
+                                }),
+                        )
+                        .into_any_element()
+                })];
+                items.push(SettingItem::render(move |_, _, _| {
+                    let shell = pin_shell.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Switch::new("setting-click-pin")
+                                .label("Pin the sidebar on click instead of opening it on hover")
+                                .checked(checked)
+                                .on_click(move |checked, _, cx| {
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        let mode = if *checked {
+                                            RailMode::ClickPin
+                                        } else {
+                                            RailMode::Hover
+                                        };
+                                        shell.set_rail_mode(mode, cx);
+                                    });
+                                }),
+                        )
+                        .into_any_element()
+                }));
+                items.push(SettingItem::render(move |_, _, _| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child("Attribution")
+                        .child(Label::new(ODBL_CREDIT).text_sm())
+                        .into_any_element()
+                }));
+                ("General", items)
             }
             SettingsTab::Account => {
                 let account = self.account.clone();
@@ -1553,17 +1570,6 @@ impl AppShell {
                 ("Library", items)
             }
             SettingsTab::Torrents => torrents::render(&cx.entity(), self),
-            SettingsTab::About => (
-                "About",
-                vec![SettingItem::render(move |_, _, _| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child("Attribution")
-                        .child(Label::new(ODBL_CREDIT).text_sm())
-                })],
-            ),
             SettingsTab::Network => {
                 let shell = cx.entity();
                 let validation_error = self.network_error.clone();
@@ -2065,22 +2071,44 @@ impl AppShell {
             .flex()
             .flex_col()
             .child(div().px_8().pt_8().text_3xl().child("Settings"))
-            .child(div().px_8().pt_4().child(tabs))
             .child(
-                div().flex_1().min_h_0().px_4().child(
-                    Settings::new("settings-page")
-                        .sidebar_width(px(0.))
-                        .sidebar_size_range(px(0.)..px(0.))
-                        .sidebar_style(&hidden)
-                        .page(
-                            SettingPage::new(title).header_style(&hidden).group(
-                                items
-                                    .into_iter()
-                                    .fold(SettingGroup::new(), SettingGroup::item),
-                            ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .px_4()
+                    .pt_4()
+                    .child(sidebar)
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            Settings::new("settings-page")
+                                .sidebar_width(px(0.))
+                                .sidebar_size_range(px(0.)..px(0.))
+                                .sidebar_style(&hidden)
+                                .page(
+                                    SettingPage::new(title).header_style(&hidden).group(
+                                        items
+                                            .into_iter()
+                                            .fold(SettingGroup::new(), SettingGroup::item),
+                                    ),
+                                ),
                         ),
-                ),
+                    ),
             )
+    }
+}
+
+/// The stable id suffix for a settings section (#362).
+fn section_key(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "general",
+        SettingsTab::Account => "account",
+        SettingsTab::Playback => "playback",
+        SettingsTab::Library => "library",
+        SettingsTab::Storage => "storage",
+        SettingsTab::Network => "network",
+        SettingsTab::Torrents => "torrents",
     }
 }
 
@@ -2260,12 +2288,6 @@ fn size_label(bytes: u64) -> String {
         }
     }
     format!("{bytes} bytes")
-}
-
-fn settings_tab(id: &'static str, label: &'static str) -> Tab {
-    Tab::new()
-        .aria_label(label)
-        .child(div().id(id).test_support().child(label))
 }
 
 /// An empty or whitespace-only input means "unset".

@@ -105,7 +105,7 @@ pub const SYSTEM_ROUTES: [Route; 3] = [
     },
     Route::Sync,
     Route::Settings {
-        tab: SettingsTab::Appearance,
+        tab: SettingsTab::General,
     },
 ];
 
@@ -3617,7 +3617,7 @@ mod tests {
     fn storage_tab_shows_the_poster_cache_and_clears_it(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-storage");
+        shell.click(cx, "settings-section-storage");
         cx.run_until_parked();
         shell.act(cx, |window, _| {
             assert!(
@@ -3652,7 +3652,7 @@ mod tests {
     fn storage_tab_shows_the_torrent_cache_and_clears_it(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-storage");
+        shell.click(cx, "settings-section-storage");
         cx.run_until_parked();
         shell.act(cx, |window, _| {
             assert!(
@@ -3679,7 +3679,7 @@ mod tests {
     fn the_disable_upload_toggle_saves_the_torrent_tab(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-storage");
+        shell.click(cx, "settings-section-storage");
 
         shell.click(cx, "setting-disable-upload");
         cx.run_until_parked();
@@ -3694,15 +3694,15 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn about_tab_credits_the_anime_offline_database(cx: &mut TestAppContext) {
+    fn general_tab_credits_the_anime_offline_database(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-about");
+        shell.click(cx, "settings-section-general");
 
         assert_eq!(
             shell.route(cx),
             Route::Settings {
-                tab: SettingsTab::About
+                tab: SettingsTab::General
             }
         );
         shell.act(cx, |window, _| {
@@ -3711,8 +3711,63 @@ mod tests {
                 texts
                     .iter()
                     .any(|text| text.visible() && text.text().contains("Open Database License")),
-                "Settings → About credits the ODbL dataset"
+                "the merged General section still credits the ODbL dataset"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_sidebar_switches_sections_and_marks_the_selected_one(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.click(cx, "rail-settings");
+
+        for section in [
+            "general", "account", "playback", "library", "storage", "network", "torrents",
+        ] {
+            let id = format!("settings-section-{section}");
+            shell.act(cx, |window, _| {
+                assert!(
+                    window
+                        .try_find(gpui_kit::SharedString::from(id.clone()))
+                        .is_some(),
+                    "the sidebar offers {id}"
+                );
+            });
+        }
+
+        shell.click(cx, "settings-section-network");
+        assert_eq!(
+            shell.route(cx),
+            Route::Settings {
+                tab: SettingsTab::Network
+            }
+        );
+        shell.act(cx, |window, _| {
+            for (section, selected) in [("network", true), ("general", false), ("storage", false)] {
+                let marker = format!("settings-section-{section}-selected");
+                assert_eq!(
+                    window
+                        .try_find(gpui_kit::SharedString::from(marker))
+                        .is_some(),
+                    selected,
+                    "selected state for {section}"
+                );
+            }
+            assert!(
+                window.try_find("settings-sections").is_some(),
+                "the secondary sidebar is present"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_general_section_has_two_controls_after_the_merge(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.click(cx, "rail-settings");
+        shell.act(cx, |window, _| {
+            for id in ["settings-run-setup", "setting-click-pin"] {
+                assert!(window.try_find(id).is_some(), "General keeps {id}");
+            }
         });
     }
 
@@ -3720,7 +3775,7 @@ mod tests {
     fn playback_tab_shows_the_player_choice_and_options(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-playback");
+        shell.click(cx, "settings-section-playback");
 
         assert_eq!(
             shell.route(cx),
@@ -3729,7 +3784,7 @@ mod tests {
             }
         );
         shell.act(cx, |window, _| {
-            assert!(window.try_find("settings-playback").is_some());
+            assert!(window.try_find("settings-section-playback").is_some());
             let texts = gpui_kit::base::test_support::texts(window);
             for label in [
                 "Player",
@@ -3881,7 +3936,7 @@ mod tests {
         );
 
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-account");
+        shell.click(cx, "settings-section-account");
         cx.run_until_parked();
         shell.act(cx, |window, _| {
             let texts = gpui_kit::base::test_support::texts(window);
@@ -4018,7 +4073,7 @@ mod tests {
         );
 
         shell.click(cx, "rail-settings");
-        shell.click(cx, "settings-account");
+        shell.click(cx, "settings-section-account");
         shell.act(cx, |window, _| {
             assert!(
                 window.try_find("account-avatar").is_some(),
