@@ -283,6 +283,7 @@ fn render_data(
                     title: title_of(first).into(),
                     synopsis: SharedString::default(),
                     banner: first.banner.clone(),
+                    poster: first.poster.clone(),
                 },
                 Some(first.anilist_id),
                 "Details",
@@ -536,6 +537,7 @@ fn hero_data(item: &HomeEntry) -> HeroBannerData {
         title: entry_title(item).into(),
         synopsis: format!("Episode {}{total}", item.entry.progress).into(),
         banner: item.media.as_ref().and_then(|media| media.banner.clone()),
+        poster: item.media.as_ref().and_then(|media| media.poster.clone()),
     }
 }
 

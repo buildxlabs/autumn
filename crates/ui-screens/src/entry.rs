@@ -1,5 +1,6 @@
-//! The Anime Entry route (#58): the hero header, media card, Characters & VA,
-//! Relations/Recommendations carousels and the Local list editor.
+//! The Anime Entry route (#58): the hero header with the artwork and the
+//! short synopsis, the metadata strip, the local list editor, Characters & VA,
+//! Relations/Recommendations carousels and the Local library episode list.
 
 use std::rc::Rc;
 
@@ -235,6 +236,7 @@ fn render_ready(
         summary,
         list_label,
         &detail.studios,
+        detail.duration,
         colors.background,
         colors.muted_foreground,
     );
@@ -343,6 +345,7 @@ fn hero(
             title: title_of(&detail.summary).to_owned().into(),
             synopsis: detail.description.clone().unwrap_or_default().into(),
             banner: detail.summary.banner.clone(),
+            poster: detail.summary.poster.clone(),
         },
         screen.cache,
         colors.accent,
@@ -557,11 +560,13 @@ fn carousels(
     ]
 }
 
-/// The default banner mode's info box: a fluid row of metadata chips.
+/// The metadata strip under the hero: format, episode count, season/year,
+/// runtime, status, studios, mean score and the Local list label.
 fn info_box(
     summary: &MediaSummary,
     list_label: &str,
     studios: &[String],
+    duration: Option<u32>,
     surface: Hsla,
     muted: Hsla,
 ) -> impl IntoElement {
@@ -580,9 +585,20 @@ fn info_box(
                 .map_or_else(|| "?".to_owned(), |year| year.to_string())
         ));
     }
+    if let Some(duration) = duration {
+        chips.push(format!("{duration}m"));
+    }
+    if let Some(status) = &summary.status {
+        chips.push(media_status_label(status).to_owned());
+    }
     chips.extend(studios.iter().cloned());
+    if let Some(score) = summary.mean_score {
+        chips.push(format!("{:.1}", f32::from(score) / 10.0));
+    }
     chips.push(list_label.to_owned());
     div()
+        .id("entry-info")
+        .test_support()
         .flex()
         .flex_wrap()
         .gap_2()
@@ -592,10 +608,20 @@ fn info_box(
                 .bg(surface)
                 .px_3()
                 .py_1()
-                .text_sm()
-                .text_color(muted)
-                .child(chip)
+                .child(Label::new(chip).text_sm().text_color(muted))
         }))
+}
+
+/// A readable label for a media's release status.
+fn media_status_label(status: &metadata::MediaStatus) -> &'static str {
+    match status {
+        metadata::MediaStatus::Finished => "Finished",
+        metadata::MediaStatus::Releasing => "Airing",
+        metadata::MediaStatus::NotYetReleased => "Not yet released",
+        metadata::MediaStatus::Cancelled => "Cancelled",
+        metadata::MediaStatus::Hiatus => "Hiatus",
+        _ => "Unknown",
+    }
 }
 
 /// A titled carousel row.
@@ -1181,7 +1207,7 @@ mod tests {
     /// Opens a shell on the Entry of [`detail`] with these engine fakes for
     /// the Library tab and playback.
     #[gpui_kit::test]
-    fn no_source_shows_an_empty_state_that_can_be_skipped(cx: &mut TestAppContext) {
+    async fn no_source_shows_an_empty_state_that_can_be_skipped(cx: &mut TestAppContext) {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1204,7 +1230,7 @@ mod tests {
             });
         })
         .expect("navigation");
-        std::thread::sleep(Duration::from_millis(80));
+        tokio::time::sleep(Duration::from_millis(80)).await;
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1223,7 +1249,7 @@ mod tests {
             window.click("entry-skip-sources", cx);
         })
         .expect("skip");
-        std::thread::sleep(Duration::from_millis(80));
+        tokio::time::sleep(Duration::from_millis(80)).await;
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1236,7 +1262,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn stream_button_appears_with_an_extension_and_an_aired_episode(cx: &mut TestAppContext) {
+    async fn stream_button_appears_with_an_extension_and_an_aired_episode(cx: &mut TestAppContext) {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1254,6 +1280,12 @@ mod tests {
         );
         view.update(cx, |app, cx| {
             app.navigate(Route::Entry { id: 100, tab: None }, cx);
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cx.run_until_parked();
+        // `show` opens the torrent store asynchronously and clears its rows,
+        // so seed the fixture only after that load has landed.
+        view.update(cx, |app, cx| {
             app.extensions.update(cx, |store, cx| {
                 store.set_installed_for_test(
                     vec![ExtensionSummary::new(
@@ -1265,13 +1297,10 @@ mod tests {
                     cx,
                 );
             });
-            // `show` opens the torrent store and clears its rows, so seed
-            // the fixture after navigating.
             app.entry_torrents.update(cx, |store, cx| {
                 store.set_episodes_for_test([3], cx);
             });
         });
-        std::thread::sleep(Duration::from_millis(80));
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1286,6 +1315,259 @@ mod tests {
             );
         })
         .expect("stream button");
+    }
+
+    /// The redesigned Entry page: hero with the artwork and the short
+    /// synopsis, the metadata strip, the save action, then Back closes it.
+    #[gpui_kit::test]
+    async fn the_entry_page_shows_its_sections_and_closes_back(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let (window, view) = library_shell(
+            cx,
+            detail(),
+            EntryLibraryServices::new(domain::MediaId::new(5), Vec::new()),
+            PlaybackServices::default(),
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |shell, cx| {
+                shell.navigate(Route::Entry { id: 100, tab: None }, cx);
+            });
+        })
+        .expect("navigation");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("entry-hero-banner").is_some(),
+                "the redesigned hero is on screen"
+            );
+            assert!(
+                window.try_find("entry-info").is_some(),
+                "the metadata strip is on screen"
+            );
+            assert!(
+                window.try_find("entry-save").is_some(),
+                "the save action is on screen"
+            );
+            let hero = window.find("entry-hero-banner").bounds();
+            assert!(
+                hero.size.width > px(0.) && hero.size.height > px(0.),
+                "the Entry hero has real bounds"
+            );
+            let texts = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().to_string())
+                .collect::<Vec<_>>();
+            assert!(
+                texts.iter().any(|text| text.contains("12 episodes")),
+                "the metadata strip lists the episode count: {texts:?}"
+            );
+        })
+        .expect("the rendered Entry");
+
+        view.update(cx, AppShell::back);
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |shell, _| shell.route()),
+            Route::Home,
+            "Back closes the Entry back to the previous route"
+        );
+    }
+
+    /// Clicking **Save to Local list** writes the draft through the engine.
+    #[gpui_kit::test]
+    async fn clicking_the_save_action_saves_the_draft(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let (window, view, fake) = canned_entry_shell(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |shell, cx| {
+                shell.navigate(Route::Entry { id: 100, tab: None }, cx);
+            });
+        })
+        .expect("navigation");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("entry-save", cx);
+            window.render_frame(cx);
+        })
+        .expect("the save action");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+        let saves = fake.saved();
+        assert_eq!(
+            saves.len(),
+            1,
+            "clicking Save to Local list saved the draft"
+        );
+        assert_eq!(saves[0].status, ListStatus::Planning);
+    }
+
+    /// Tab to the hero's save control and Enter activates it, so the primary
+    /// action is reachable without a mouse and the page is keyboard navigable.
+    #[gpui_kit::test]
+    async fn enter_on_the_focused_save_action_saves_the_draft(cx: &mut TestAppContext) {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let _guard = runtime.enter();
+        cx.executor().allow_parking();
+        cx.update(|cx| bridge::init(cx, runtime.handle().clone()));
+
+        let (window, view, fake) = canned_entry_shell(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |shell, cx| {
+                shell.navigate(Route::Entry { id: 100, tab: None }, cx);
+            });
+        })
+        .expect("navigation");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+
+        // Tab through the page until the hero's save control holds focus,
+        // then Enter activates it: no pointer input is involved.
+        let mut tabs = 0;
+        loop {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.focus_next(cx);
+                window.render_frame(cx);
+            })
+            .expect("Tab to the next control");
+            tabs += 1;
+            let focused = cx
+                .update_window(window.into(), |_, window, _| {
+                    window.find("entry-save").focused()
+                })
+                .expect("the save control's focus state");
+            if focused == Some(true) {
+                break;
+            }
+            assert!(tabs < 100, "Tab never reached the save action");
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .expect("the key press");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cx.run_until_parked();
+        let saves = fake.saved();
+        assert_eq!(
+            saves.len(),
+            1,
+            "Enter on the focused save control saved it by keyboard alone"
+        );
+    }
+
+    /// Opens a shell on a window whose Entry store serves `detail` from canned
+    /// services, so save actions can be counted.
+    fn canned_entry_shell(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::WindowHandle<Root>,
+        gpui_kit::Entity<AppShell>,
+        Arc<CannedServices>,
+    ) {
+        let services = Arc::new(CannedServices::new(detail()));
+        let fake = Arc::clone(&services);
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::init(cx);
+                ui_theme::init(cx);
+                cx.set_reduce_motion(true);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(1280.), px(2200.)),
+                    })),
+                    ..WindowOptions::default()
+                };
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    let entry_store = cx.new(|_| EntryStore::new(services.clone()));
+                    let home_store = cx.new(|_| HomeStore::new(services.clone()));
+                    cx.new(|cx| {
+                        AppShell::new(
+                            RailPrefs::default(),
+                            settings::PlaybackSettings::default(),
+                            crate::shell::PlaybackServices::inert(),
+                            settings::NetworkSettings::default(),
+                            crate::shell::NetworkServices::inert(),
+                            settings::LibrarySettings::default(),
+                            crate::shell::LibraryServices::inert(),
+                            cx.new(|_| {
+                                ui_state::LibraryStore::new(
+                                    ui_state::test_support::pending_services(),
+                                )
+                            }),
+                            cx.new(|_| {
+                                ui_state::ScanSummariesStore::new(
+                                    ui_state::test_support::pending_services(),
+                                )
+                            }),
+                            cx.new(|_| {
+                                ui_state::LibraryExplorerStore::new(
+                                    ui_state::test_support::pending_services(),
+                                )
+                            }),
+                            cx.new(|_| ui_state::fetch_status::FetchStatus::default()),
+                            cx.new(|_| ui_state::account::AccountStore::default()),
+                            "https://example.test/login".to_owned(),
+                            |_, _| Task::ready(()),
+                            |_, _| Task::ready(Ok(0)),
+                            |_, _| Task::ready(()),
+                            Rc::new(|_: Option<String>, _: &App| {
+                                Task::ready(Ok::<_, BridgeError>(DiscoverUpdate::default()))
+                            }),
+                            entry_store,
+                            cx.new(|_| {
+                                ui_state::EntryLibraryStore::new(
+                                    ui_state::test_support::pending_services(),
+                                )
+                            }),
+                            home_store,
+                            cx.new(|_| {
+                                ui_state::PlaybackStore::new(
+                                    ui_state::test_support::pending_services(),
+                                )
+                            }),
+                            settings::GeneralSettings {
+                                onboarding_completed: true,
+                            },
+                            crate::shell::GeneralServices::inert(),
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .expect("a test window");
+        let window = window.downcast::<Root>().expect("the root window");
+        (window, view, fake)
     }
 
     fn library_shell(

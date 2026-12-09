@@ -962,6 +962,7 @@ impl Render for DiscoverView {
                             title: title_of(media).into(),
                             synopsis: String::new().into(),
                             banner: media.banner.clone(),
+                            poster: media.poster.clone(),
                         };
                         sections.push(
                             div()
