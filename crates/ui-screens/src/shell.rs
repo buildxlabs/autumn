@@ -2581,10 +2581,16 @@ fn account_banner(cx: &mut Context<'_, AppShell>, prompt: AccountPrompt) -> impl
         .py_2()
         .bg(colors.accent)
         .text_color(colors.accent_foreground)
-        .child(Label::new(match prompt {
-            AccountPrompt::Expired => "AniList is read-only until you log in again",
-            AccountPrompt::Expiring => "AniList token expires soon — log in again to keep syncing",
-        }))
+        .child(
+            Label::new(match prompt {
+                AccountPrompt::Expired => "AniList is read-only until you log in again",
+                AccountPrompt::Expiring => {
+                    "AniList token expires soon — log in again to keep syncing"
+                }
+            })
+            // Label paints its own colour, so the parent's inherited one is not enough.
+            .text_color(colors.accent_foreground),
+        )
         .child(
             Button::new("account-banner-open")
                 .label("Log in again")
@@ -2620,10 +2626,13 @@ fn transfer_banner(
         .py_2()
         .bg(colors.accent)
         .text_color(colors.accent_foreground)
-        .child(Label::new(format!(
-            "{} lists are ready to transfer — review the preview",
-            direction.source_label()
-        )))
+        .child(
+            Label::new(format!(
+                "{} lists are ready to transfer — review the preview",
+                direction.source_label()
+            ))
+            .text_color(colors.accent_foreground),
+        )
         .child(
             Button::new("transfer-banner-open")
                 .label("Review transfer")
@@ -2742,11 +2751,12 @@ mod tests {
         PrepareStage, Preparing, SectionFetch,
     };
     use gpui_kit::{
-        App, AppContext, Bounds, Entity, MouseButton, NavigationDirection, Pixels, Point,
-        ScrollDelta, Task, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
+        App, AppContext, Background, Bounds, Entity, MouseButton, NavigationDirection, Pixels,
+        Point, ScrollDelta, Task, TestAppContext, VisualTestContext, WindowBounds, WindowHandle,
+        WindowOptions,
         base::Root,
-        component::WindowExt,
-        point, px, size,
+        component::{ActiveTheme, WindowExt},
+        point, px, rgb, size,
         test::{ClickOptions, TestEventExt, TestWindowExt},
     };
     use serde_json::{Value, json};
@@ -2795,6 +2805,48 @@ mod tests {
 
     const COLLAPSED: Pixels = px(64.);
     const EXPANDED: Pixels = px(260.);
+
+    /// Whether a quad of `color` was painted at `bounds`. Quad bounds are in
+    /// scaled pixels, so convert before comparing with a debug selector's
+    /// unscaled bounds; allow a pixel of rounding.
+    /// An accent banner paints brand purple and its labels use near-white text.
+    fn assert_accent_banner(cx: &mut TestAppContext, shell: &Shell, id: &'static str) {
+        let bounds = cx
+            .update_window(shell.window.into(), |_, window, _| {
+                window.try_find(id).map(|el| el.bounds())
+            })
+            .expect("the shell window")
+            .expect("the banner's bounds");
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert!(
+            painted_at(&mut view, 0x61_52_DF, bounds),
+            "the banner paints the brand purple"
+        );
+        let foreground = cx.update(|cx| cx.theme().colors.accent_foreground);
+        assert_eq!(
+            foreground,
+            rgb(0xF7_F6_FF).into(),
+            "banner labels use near-white lavender text on purple"
+        );
+    }
+
+    fn painted_at(cx: &mut VisualTestContext, color: u32, bounds: Bounds<Pixels>) -> bool {
+        let background: Background = rgb(color).into();
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            window.painted_quads().into_iter().any(|quad| {
+                if quad.background != background {
+                    return false;
+                }
+                let quad = quad.bounds.map(|value| px(value.0 / scale));
+                let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 1.0;
+                near(quad.origin.x, bounds.origin.x)
+                    && near(quad.origin.y, bounds.origin.y)
+                    && near(quad.size.width, bounds.size.width)
+                    && near(quad.size.height, bounds.size.height)
+            })
+        })
+    }
 
     struct Shell {
         window: WindowHandle<Root>,
@@ -3535,6 +3587,74 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn accent_tokens_color_the_rail_and_progress_without_a_white_wash(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert!(shell.shows(cx, "rail-home"), "the active rail row renders");
+        assert!(
+            view.debug_bounds("rail-row-active").is_some(),
+            "a row is painted in the active state"
+        );
+        assert!(
+            view.debug_bounds("rail-row-inactive").is_some(),
+            "a row is painted in the idle state"
+        );
+        let active_row = view
+            .debug_bounds("rail-row-active")
+            .expect("the active row's bounds");
+        assert!(
+            painted_at(&mut view, 0x61_52_DF, active_row),
+            "the active rail row paints the brand purple"
+        );
+        let colors = cx.update(|cx| cx.theme().colors);
+        assert_eq!(
+            colors.accent,
+            rgb(0x61_52_DF).into(),
+            "the rail's active state uses brand purple"
+        );
+        assert_eq!(
+            colors.list_hover,
+            rgb(0x1A_14_4F).into(),
+            "hover is a purple wash, not white"
+        );
+        assert_eq!(
+            colors.muted,
+            rgb(0x1A_14_4F).into(),
+            "large surfaces use the purple wash"
+        );
+
+        shell
+            .view
+            .update(cx, |app, cx| app.navigate(Route::Onboarding, cx));
+        shell.act(cx, |_, _| {});
+        assert!(
+            shell.shows(cx, "onboarding-progress"),
+            "the step markers render"
+        );
+        assert!(
+            view.debug_bounds("onboarding-step-done").is_some(),
+            "reached steps are painted in the done state"
+        );
+        assert!(
+            view.debug_bounds("onboarding-step-pending").is_some(),
+            "later steps are painted in the pending state"
+        );
+        let reached_step = view
+            .debug_bounds("onboarding-step-done")
+            .expect("the reached step's bounds");
+        assert!(
+            painted_at(&mut view, 0x61_52_DF, reached_step),
+            "a reached step paints the brand purple"
+        );
+        let accent = cx.update(|cx| cx.theme().colors.accent);
+        assert_eq!(
+            accent,
+            rgb(0x61_52_DF).into(),
+            "completed onboarding steps use brand purple"
+        );
+    }
+
+    #[gpui_kit::test]
     fn onboarding_hides_the_sidebar(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         shell.act(cx, |window, _| {
@@ -4035,6 +4155,7 @@ mod tests {
                 "connecting offers the transfer outside Settings"
             );
         });
+        assert_accent_banner(cx, &shell, "transfer-banner");
         shell.click(cx, "transfer-banner-open");
         shell.act(cx, |window, _| {
             let texts = gpui_kit::base::test_support::texts(window);
@@ -4122,6 +4243,7 @@ mod tests {
                 "the re-login banner is visible outside Settings"
             );
         });
+        assert_accent_banner(cx, &shell, "account-banner");
         shell.click(cx, "account-banner-open");
         assert_eq!(
             shell.route(cx),
@@ -4159,6 +4281,35 @@ mod tests {
         assert!(
             shell.shows(cx, "rail-settings"),
             "the system group never folds"
+        );
+
+        // A folded active route is shown by the selected "More" ghost button,
+        // which gpui-component paints from `secondary_active`.
+        shell
+            .view
+            .update(cx, |app, cx| app.navigate(Route::Schedule, cx));
+        shell.act(cx, |_, _| {});
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert!(
+            view.debug_bounds("rail-more-active").is_some(),
+            "More is painted in the selected state for the folded route"
+        );
+        assert!(
+            view.debug_bounds("rail-more-inactive").is_none(),
+            "More is not painted idle while its route is active"
+        );
+        let more_bounds = view
+            .debug_bounds("rail-more-active")
+            .expect("the selected More button's bounds");
+        assert!(
+            painted_at(&mut view, 0x3F_2E_B2, more_bounds),
+            "the selected More button paints the dimmer purple"
+        );
+        let secondary_active = cx.update(|cx| cx.theme().colors.secondary_active);
+        assert_eq!(
+            secondary_active,
+            rgb(0x3F_2E_B2).into(),
+            "the selected ghost button paints with the dimmer purple"
         );
 
         shell.resize(cx, 800.);

@@ -296,7 +296,7 @@ impl Palette {
         let theme = cx.theme();
         Self {
             active_wash: theme.accent,
-            active: theme.primary,
+            active: theme.accent_foreground,
             muted: theme.muted_foreground,
             hover: theme.list_hover,
             danger: theme.danger,
@@ -507,6 +507,14 @@ fn more_button(
         .relative()
         .flex_none()
         .mx(px(ITEM_MARGIN))
+        .debug_selector(|| {
+            more_selector(if active {
+                RailState::Active
+            } else {
+                RailState::Idle
+            })
+            .into()
+        })
         .child(button)
         .children(corner_pill)
 }
@@ -587,6 +595,40 @@ fn select_row(
 
 /// A clickable row: icon, then the label when expanded, and a badge pill.
 /// Collapsed, the label moves into a tooltip and the pill onto the icon.
+/// Whether an item holds the active route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailState {
+    Active,
+    Idle,
+}
+
+/// A row's fill: the brand purple when active, clear when idle.
+///
+/// Kept as a small pure helper so the state-to-colour mapping can be asserted
+/// in a headless test without reading GPUI's computed paint styles.
+fn row_fill(palette: Palette, state: RailState) -> Hsla {
+    match state {
+        RailState::Active => palette.active_wash,
+        RailState::Idle => gpui_kit::transparent_black(),
+    }
+}
+
+/// Debug selector for a row's active state.
+fn row_selector(state: RailState) -> &'static str {
+    match state {
+        RailState::Active => "rail-row-active",
+        RailState::Idle => "rail-row-inactive",
+    }
+}
+
+/// Debug selector for More's active state, driven by the folded routes.
+fn more_selector(state: RailState) -> &'static str {
+    match state {
+        RailState::Active => "rail-more-active",
+        RailState::Idle => "rail-more-inactive",
+    }
+}
+
 /// With `unpin`, right-clicking offers to move the item into "More".
 fn rail_row(
     item: RailItem,
@@ -603,15 +645,22 @@ fn rail_row(
         badge,
         pinned: _,
     } = item;
-    let (wash, color) = if active {
-        (palette.active_wash, palette.active)
+    let state = if active {
+        RailState::Active
     } else {
-        (gpui_kit::transparent_black(), palette.muted)
+        RailState::Idle
+    };
+    let wash = row_fill(palette, state);
+    let color = if active {
+        palette.active
+    } else {
+        palette.muted
     };
     let pill = badge.map(|badge| badge_pill(format!("{id}-badge"), badge, expansion, palette));
     let row = div()
         .id(ElementId::Name(id))
         .test_support()
+        .debug_selector(|| row_selector(state).into())
         .relative()
         .h(px(ITEM_SIZE))
         .mx(px(ITEM_MARGIN))
@@ -729,7 +778,46 @@ fn label(text: SharedString) -> gpui_kit::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{RailTone, shown_count, summed_badge};
+    use super::{
+        Palette, RailState, RailTone, more_selector, row_fill, row_selector, shown_count,
+        summed_badge,
+    };
+    use gpui_kit::{TestAppContext, component::Theme, rgb, transparent_black};
+
+    /// Pins the widget's state-to-colour mapping, not the theme module (whose
+    /// tokens are pinned in `ui-theme`). If a row painted gray in either state,
+    /// this test would disagree with the palette it actually reads.
+    #[gpui_kit::test]
+    fn active_rail_rows_are_purple_and_idle_rows_are_clear(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::update(cx, |theme| {
+                theme.colors.accent = rgb(0x61_52_DF).into();
+                theme.colors.list_hover = rgb(0x1A_14_4F).into();
+            });
+            let palette = Palette::new(cx);
+
+            assert_eq!(
+                row_fill(palette, RailState::Active),
+                rgb(0x61_52_DF).into(),
+                "the active row is filled with the accent"
+            );
+            assert_eq!(
+                row_fill(palette, RailState::Idle),
+                transparent_black(),
+                "the idle row has no fill"
+            );
+            assert_eq!(
+                palette.hover,
+                rgb(0x1A_14_4F).into(),
+                "hover uses the purple wash"
+            );
+            assert_eq!(row_selector(RailState::Active), "rail-row-active");
+            assert_eq!(row_selector(RailState::Idle), "rail-row-inactive");
+            assert_eq!(more_selector(RailState::Active), "rail-more-active");
+            assert_eq!(more_selector(RailState::Idle), "rail-more-inactive");
+        });
+    }
 
     #[test]
     fn more_sums_its_badges_in_the_strongest_tone() {

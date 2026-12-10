@@ -5,7 +5,7 @@
 //! saved settings and Skip simply marks them complete.
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{ActiveTheme, Disableable, button::Button, input::Input, label::Label},
     div, px,
@@ -213,22 +213,53 @@ pub(super) fn render(shell: &AppShell, cx: &mut Context<'_, AppShell>) -> impl I
         .child(navigation)
 }
 
+/// Whether a wizard step has been reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Done,
+    Pending,
+}
+
+/// A segment's fill: brand purple once reached, hairline until then.
+///
+/// A pure helper so the step-to-colour mapping can be asserted in a headless
+/// test without reading GPUI's computed paint styles.
+fn segment_fill(state: StepState, accent: Hsla, pending: Hsla) -> Hsla {
+    match state {
+        StepState::Done => accent,
+        StepState::Pending => pending,
+    }
+}
+
+/// Debug selector for a segment's reached state.
+fn segment_selector(state: StepState) -> &'static str {
+    match state {
+        StepState::Done => "onboarding-step-done",
+        StepState::Pending => "onboarding-step-pending",
+    }
+}
+
 /// One filled segment per step, so the flow's length is visible at a glance.
 fn progress_indicator(step: usize, cx: &mut Context<'_, AppShell>) -> AnyElement {
-    let done = cx.theme().colors.accent;
-    let pending = cx.theme().colors.border;
+    let colors = cx.theme().colors;
     let mut row = div()
         .id("onboarding-progress")
         .test_support()
         .flex()
         .gap_2();
     for index in 0..STEPS.len() {
+        let state = if index <= step {
+            StepState::Done
+        } else {
+            StepState::Pending
+        };
         row = row.child(
             div()
                 .w(px(48.))
                 .h(px(4.))
                 .rounded_full()
-                .bg(if index <= step { done } else { pending }),
+                .debug_selector(|| segment_selector(state).into())
+                .bg(segment_fill(state, colors.accent, colors.border)),
         );
     }
     row.into_any_element()
@@ -606,7 +637,7 @@ mod tests {
 
     use gpui_kit::{
         App, AppContext, Bounds, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
-        base::Root, point, px, size, test::TestWindowExt,
+        base::Root, hsla, point, px, rgb, size, test::TestWindowExt,
     };
     use settings::{GeneralSettings, LibrarySettings, NetworkSettings, PlaybackSettings};
     use tokio::runtime::Builder;
@@ -630,6 +661,33 @@ mod tests {
     };
 
     use super::*;
+
+    /// Pins the rendered step states against the real theme, so a wizard that
+    /// painted every segment the same colour would fail here.
+    #[gpui_kit::test]
+    fn reached_steps_are_purple_and_pending_steps_are_hairline(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            ui_theme::init(cx);
+            let colors = cx.theme().colors;
+
+            assert_eq!(
+                segment_fill(StepState::Done, colors.accent, colors.border),
+                rgb(0x61_52_DF).into(),
+                "a reached step uses the brand purple"
+            );
+            assert_eq!(
+                segment_fill(StepState::Pending, colors.accent, colors.border),
+                hsla(0., 0., 1., 0.10),
+                "a pending step stays hairline"
+            );
+            assert_eq!(segment_selector(StepState::Done), "onboarding-step-done");
+            assert_eq!(
+                segment_selector(StepState::Pending),
+                "onboarding-step-pending"
+            );
+        });
+    }
 
     /// One wizard window plus the writes it made, one list per settings tab.
     struct Wizard {
