@@ -2743,7 +2743,8 @@ mod tests {
     };
     use gpui_kit::{
         App, AppContext, Bounds, Entity, MouseButton, NavigationDirection, Pixels, Point,
-        ScrollDelta, Task, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
+        ScrollDelta, Task, TestAppContext, VisualTestContext, WindowBounds, WindowHandle,
+        WindowOptions,
         base::Root,
         component::{ActiveTheme, WindowExt},
         point, px, rgb, size,
@@ -3537,7 +3538,16 @@ mod tests {
     #[gpui_kit::test]
     fn accent_tokens_color_the_rail_and_progress_without_a_white_wash(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
         assert!(shell.shows(cx, "rail-home"), "the active rail row renders");
+        assert!(
+            view.debug_bounds("rail-row-active").is_some(),
+            "a row is painted in the active state"
+        );
+        assert!(
+            view.debug_bounds("rail-row-inactive").is_some(),
+            "a row is painted in the idle state"
+        );
         let colors = cx.update(|cx| cx.theme().colors);
         assert_eq!(
             colors.accent,
@@ -3562,6 +3572,14 @@ mod tests {
         assert!(
             shell.shows(cx, "onboarding-progress"),
             "the step markers render"
+        );
+        assert!(
+            view.debug_bounds("onboarding-step-done").is_some(),
+            "reached steps are painted in the done state"
+        );
+        assert!(
+            view.debug_bounds("onboarding-step-pending").is_some(),
+            "later steps are painted in the pending state"
         );
         let accent = cx.update(|cx| cx.theme().colors.accent);
         assert_eq!(
@@ -4196,6 +4214,28 @@ mod tests {
         assert!(
             shell.shows(cx, "rail-settings"),
             "the system group never folds"
+        );
+
+        // A folded active route is shown by the selected "More" ghost button,
+        // which gpui-component paints from `secondary_active`.
+        shell
+            .view
+            .update(cx, |app, cx| app.navigate(Route::Schedule, cx));
+        shell.act(cx, |_, _| {});
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert!(
+            view.debug_bounds("rail-more-active").is_some(),
+            "More is painted in the selected state for the folded route"
+        );
+        assert!(
+            view.debug_bounds("rail-more-inactive").is_none(),
+            "More is not painted idle while its route is active"
+        );
+        let secondary_active = cx.update(|cx| cx.theme().colors.secondary_active);
+        assert_eq!(
+            secondary_active,
+            rgb(0x3F_2E_B2).into(),
+            "the selected ghost button paints with the dimmer purple"
         );
 
         shell.resize(cx, 800.);

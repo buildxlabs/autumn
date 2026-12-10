@@ -305,7 +305,7 @@ pub(crate) fn availability_pill<W>(
 ) -> impl IntoElement {
     let color = match availability {
         Availability::Available => hsla(142., 0.62, 0.45, 1.),
-        Availability::Checking => cx.theme().colors.accent,
+        Availability::Checking => cx.theme().colors.list_highlight_foreground,
         Availability::Waiting => hsla(38., 0.92, 0.62, 1.),
         Availability::Unknown | Availability::None => cx.theme().colors.muted_foreground,
     };

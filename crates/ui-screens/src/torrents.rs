@@ -111,7 +111,7 @@ fn render_row(
                 .child(Label::new(state_label(row.state)).text_color(if paused {
                     colors.muted_foreground
                 } else {
-                    colors.accent
+                    colors.list_highlight_foreground
                 })),
         )
         .child(
