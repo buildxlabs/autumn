@@ -222,7 +222,6 @@ fn render_ready(
     let recommendations = detail.recommendations.iter().collect::<Vec<_>>();
     let colors = cx.theme().colors;
     let summary = &detail.summary;
-    let title = title_of(summary).to_owned();
     let hero = hero(screen, detail, cx);
     let info = info_box(
         summary,
@@ -238,12 +237,12 @@ fn render_ready(
                 .poster
                 .clone()
                 .map(|url| gpui_kit::Resource::Uri(url.into())),
-            title: title.clone().into(),
+            title: title_of(summary).into(),
             format: card_format(summary.format.clone()),
             score: draft.score.to_point_10_decimal(),
             progress: draft.progress,
             total: summary.episodes.or(summary.chapters),
-            detail: title.into(),
+            detail: SharedString::default(),
         },
         format!("entry-card-{id}"),
     );
@@ -798,15 +797,7 @@ fn card_views(items: &[&MediaSummary]) -> Rc<[MediaCardView]> {
             score: item.mean_score.map(|score| f32::from(score) / 10.0),
             progress: 0,
             total: item.episodes.or(item.chapters),
-            detail: format!(
-                "{} · {}",
-                title_of(item),
-                item.format.as_ref().map_or_else(
-                    || "Unknown format".to_owned(),
-                    |format| format!("{format:?}"),
-                )
-            )
-            .into(),
+            detail: item.genres.first().cloned().unwrap_or_default().into(),
         })
         .collect()
 }

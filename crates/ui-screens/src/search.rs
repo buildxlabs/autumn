@@ -6,8 +6,8 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, Render, Resource, Styled, Subscription, Task,
-    TestSupportExt, Window,
+    IntoElement, ParentElement, Pixels, Point, Render, Resource, SharedString, Styled,
+    Subscription, Task, TestSupportExt, Window,
     component::{
         ActiveTheme,
         button::Button,
@@ -158,10 +158,10 @@ fn card_view(media: &ui_state::MediaPreview) -> MediaCardView {
         title: media.title.clone().into(),
         // The catalog asks AniList for anime only.
         format: media.format.map(|_| MediaFormat::Anime),
-        score: media.score.map(f32::from),
+        score: media.score.map(|score| f32::from(score) / 10.0),
         progress: 0,
         total: None,
-        detail: media.title.clone().into(),
+        detail: SharedString::default(),
     }
 }
 

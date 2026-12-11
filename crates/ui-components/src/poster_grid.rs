@@ -11,7 +11,9 @@ use gpui_kit::{
     div, image_cache, px,
 };
 
-use crate::{LruImageCache, MEDIA_CARD_HEIGHT, MediaCard, MediaCardView, POSTER_IMAGE_CAPACITY};
+use crate::{
+    LruImageCache, MediaCard, MediaCardView, POSTER_IMAGE_CAPACITY, media_card::media_card_height,
+};
 
 /// A card action, called with the index of the card that was clicked.
 type GridAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -180,10 +182,11 @@ impl Render for PosterGrid {
         let columns = poster_columns(width);
         let column_count = usize::from(columns);
         let card_width = (width - f32::from(columns - 1) * POSTER_GAP) / f32::from(columns);
+        let row_height = media_card_height(px(card_width));
         let rows = self.items.len().div_ceil(column_count);
         let sizes = Rc::new(
             (0..rows)
-                .map(|_| Size::new(px(width), px(MEDIA_CARD_HEIGHT)))
+                .map(|_| Size::new(px(width), row_height))
                 .collect::<Vec<_>>(),
         );
         let grid = v_virtual_list(
@@ -210,7 +213,7 @@ impl Render for PosterGrid {
                             .test_support()
                             .flex()
                             .gap(px(POSTER_GAP))
-                            .h(px(MEDIA_CARD_HEIGHT))
+                            .h(row_height)
                             .children(cards)
                     })
                     .collect::<Vec<_>>()
@@ -249,7 +252,7 @@ impl Render for PosterGrid {
                     // The listener runs before the scroll is applied, so use
                     // the event's delta to predict the resulting offset.
                     let projected = handle.offset().y + event.delta.pixel_delta(px(20.)).y;
-                    if handle.max_offset().y + projected <= px(MEDIA_CARD_HEIGHT * 2.) {
+                    if handle.max_offset().y + projected <= row_height * 2. {
                         near_end(window, cx);
                     }
                 }

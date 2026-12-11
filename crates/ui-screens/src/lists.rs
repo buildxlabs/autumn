@@ -111,7 +111,7 @@ fn card_view(card: &ListCard) -> MediaCardView {
         score: card.entry.score.to_point_10_decimal(),
         progress: card.entry.progress,
         total: None,
-        detail: format!("{} · {}", status_label(card.entry.status), card.title).into(),
+        detail: status_label(card.entry.status).into(),
     }
 }
 
