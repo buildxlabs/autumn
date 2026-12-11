@@ -7,8 +7,8 @@ use std::{rc::Rc, time::Duration};
 use gpui_kit::{
     AnimationExt as _, App, Div, ElementId, ImageSource, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, Pixels, RenderOnce, Resource, SharedString, Size, SpringAnimation,
-    SpringConfig, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage, TestSupportExt,
-    Window,
+    SpringConfig, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage,
+    TestSupportExt, Window,
     base::TestTextExt as _,
     component::{
         ActiveTheme, Sizable as _,
@@ -234,6 +234,7 @@ impl RenderOnce for MediaCard {
             );
 
         let popup_open = on_open.clone();
+        let popup_content_id = ElementId::Name(format!("media-card-hover-content-{id}").into());
         let trigger = card.context_menu(move |mut menu, _, _| {
             if let Some(on_open) = on_open.clone() {
                 menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
@@ -264,7 +265,9 @@ impl RenderOnce for MediaCard {
             .open_delay(Duration::from_millis(350))
             .w(px(184.))
             .p_2()
-            .content(move |_, _, cx| hover_content(&view, popup_open.clone(), cx))
+            .content(move |_, _, cx| {
+                hover_content(popup_content_id.clone(), &view, popup_open.clone(), cx)
+            })
     }
 }
 
@@ -304,9 +307,15 @@ fn poster_art(poster: Option<&Resource>, dimensions: Size<Pixels>) -> Div {
         })
 }
 
-fn hover_content(view: &MediaCardView, on_open: Option<CardAction>, cx: &App) -> Div {
+fn hover_content(
+    id: ElementId,
+    view: &MediaCardView,
+    on_open: Option<CardAction>,
+    cx: &App,
+) -> Stateful<Div> {
     let colors = cx.theme().colors;
     div()
+        .id(id)
         .flex()
         .items_start()
         .gap_2()
@@ -564,14 +573,29 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
             let text = texts(window);
-            // One occurrence on the card and one in the popup, even when the
-            // caller passed the title as the old detail line.
+            let in_popup = |entry: &gpui_kit::base::test_support::TextSnapshot| {
+                entry
+                    .path()
+                    .iter()
+                    .any(|id| id.to_string().starts_with("media-card-hover-content"))
+            };
+            // The title appears once on the card and exactly once inside the
+            // popup, even when the caller passed it as the old detail line.
+            assert_eq!(
+                text.iter()
+                    .filter(|entry| {
+                        entry.visible() && entry.text() == title.as_str() && in_popup(entry)
+                    })
+                    .count(),
+                1,
+                "show the title exactly once in the popup"
+            );
             assert_eq!(
                 text.iter()
                     .filter(|entry| entry.visible() && entry.text() == title.as_str())
                     .count(),
                 2,
-                "show the title once on the card and once in the popup"
+                "show the title on the card and in the popup"
             );
             assert!(
                 text.iter()

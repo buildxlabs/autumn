@@ -58,6 +58,25 @@ pub enum SearchFormat {
     OneShot,
 }
 
+impl SearchFormat {
+    /// The short label shown in a result card's metadata line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tv => "TV series",
+            Self::TvShort => "TV short",
+            Self::Movie => "Film",
+            Self::Special => "Special",
+            Self::Ova => "OVA",
+            Self::Ona => "ONA",
+            Self::Music => "Music video",
+            Self::Manga => "Manga",
+            Self::Novel => "Light novel",
+            Self::OneShot => "One-shot",
+        }
+    }
+}
+
 /// Releasing-status filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(

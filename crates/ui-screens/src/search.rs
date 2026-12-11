@@ -161,7 +161,9 @@ fn card_view(media: &ui_state::MediaPreview) -> MediaCardView {
         score: media.score.map(|score| f32::from(score) / 10.0),
         progress: 0,
         total: None,
-        detail: SharedString::default(),
+        detail: media
+            .format
+            .map_or_else(SharedString::default, |format| format.label().into()),
     }
 }
 

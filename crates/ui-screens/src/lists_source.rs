@@ -61,6 +61,7 @@ impl PlatformListSource {
             entry,
             title,
             poster,
+            anilist_id,
         })
     }
 }

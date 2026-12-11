@@ -101,6 +101,8 @@ pub struct ListCard {
     pub title: String,
     /// The poster URL cached from the catalog, when available.
     pub poster: Option<String>,
+    /// The AniList id used to open this card's Entry, when one is known.
+    pub anilist_id: Option<u32>,
 }
 
 /// Why reading or writing the active platform failed.
@@ -360,6 +362,7 @@ mod tests {
             entry,
             title: title.to_owned(),
             poster: None,
+            anilist_id: u32::try_from(id).ok(),
         }
     }
 
