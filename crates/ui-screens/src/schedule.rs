@@ -67,6 +67,9 @@ pub(crate) struct ScheduleUi {
     /// A controlled clock; production reads the wall clock on every refresh.
     #[cfg(test)]
     clock: Rc<RefCell<OffsetDateTime>>,
+    /// A pinned zone; production asks the OS for the offset at each instant.
+    #[cfg(test)]
+    zone: Rc<RefCell<Option<UtcOffset>>>,
 }
 
 impl std::fmt::Debug for ScheduleUi {
@@ -99,6 +102,8 @@ impl ScheduleUi {
             _discover_events: cx.observe(discover, |ui, discover, cx| ui.sync(&discover, cx)),
             #[cfg(test)]
             clock: Rc::new(RefCell::new(now)),
+            #[cfg(test)]
+            zone: Rc::new(RefCell::new(None)),
         };
         ui.sync(discover, cx);
         ui
@@ -130,7 +135,7 @@ impl ScheduleUi {
                 } else if let Some(instant) = airing_instant(input.airing_at) {
                     rows.push(ResolvedAiring {
                         input,
-                        local: local_time(instant),
+                        local: self.local(instant),
                     });
                 }
             }
@@ -144,10 +149,51 @@ impl ScheduleUi {
     fn refresh_snapshot(&mut self, cx: &mut Context<'_, Self>) {
         self.now = self.sample_now();
         self.tick = cx.background_executor().now();
-        self.today = local_time(self.now).date();
+        // A zone change leaves cached row times in the old zone, so re-resolve
+        // any row whose offset no longer matches the current one.
+        if self.rows.iter().any(|row| self.row_is_stale(row)) {
+            self.reresolve_rows();
+        }
+        self.today = self.local(self.now).date();
         self.week = days(self.today);
         self.schedule_refresh(cx);
         cx.notify();
+    }
+
+    /// The local offset in force at `instant`; tests may pin a zone.
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the test build reads the pinned zone through self"
+    )]
+    fn offset_at(&self, instant: OffsetDateTime) -> UtcOffset {
+        local_offset(instant)
+    }
+
+    #[cfg(test)]
+    fn offset_at(&self, instant: OffsetDateTime) -> UtcOffset {
+        (*self.zone.borrow()).unwrap_or_else(|| local_offset(instant))
+    }
+
+    fn local(&self, instant: OffsetDateTime) -> OffsetDateTime {
+        instant.to_offset(self.offset_at(instant))
+    }
+
+    fn row_is_stale(&self, row: &ResolvedAiring) -> bool {
+        airing_instant(row.input.airing_at)
+            .is_some_and(|instant| self.offset_at(instant) != row.local.offset())
+    }
+
+    /// Rebuilds the cached local times after the zone changes.
+    fn reresolve_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.rows);
+        for row in &mut rows {
+            if let Some(instant) = airing_instant(row.input.airing_at) {
+                row.local = instant.to_offset(self.offset_at(instant));
+            }
+        }
+        rows.sort_by_key(|row| (row.local.time(), row.local.unix_timestamp()));
+        self.rows = rows;
     }
 
     #[cfg(not(test))]
@@ -175,6 +221,20 @@ impl ScheduleUi {
         *self.clock.borrow_mut() = now;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_zone_for_test(&mut self, offset: UtcOffset, cx: &mut Context<'_, Self>) {
+        *self.zone.borrow_mut() = Some(offset);
+        self.refresh_snapshot(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_dates_for_test(&self) -> Vec<(Date, Time)> {
+        self.rows
+            .iter()
+            .map(|row| (row.local.date(), row.local.time()))
+            .collect()
+    }
+
     /// Replacing the task drops and cancels the older pending redraw.
     fn schedule_refresh(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh = None;
@@ -186,7 +246,12 @@ impl ScheduleUi {
             .filter(|row| row.local.date() == day)
             .cloned()
             .collect();
-        let Some(deadline) = next_label_change(self.now, self.tick, local_offset, &visible) else {
+        let Some(deadline) = next_label_change(
+            self.now,
+            self.tick,
+            |instant| self.offset_at(instant),
+            &visible,
+        ) else {
             return;
         };
         let delay = deadline.saturating_duration_since(cx.background_executor().now());
@@ -233,20 +298,43 @@ fn local_offset(instant: OffsetDateTime) -> UtcOffset {
     UtcOffset::local_offset_at(instant).unwrap_or(UtcOffset::UTC)
 }
 
-/// Earliest local time at which the date changes, using the offset at that boundary.
-fn next_local_midnight(
+/// Unix second at which the local date first changes after `now`.
+///
+/// A zone can spring forward at local midnight (America/Santiago), so the
+/// wall-clock midnight estimate is not always an instant that exists. Step
+/// forward over a bounded horizon and bisect the first interval whose date
+/// differs, using the offset in force at each probe.
+fn next_date_change(
     now: OffsetDateTime,
     offset_at: impl Fn(OffsetDateTime) -> UtcOffset,
-) -> Option<OffsetDateTime> {
-    let today_offset = offset_at(now);
-    let today = now.to_offset(today_offset).date();
-    for ahead in 1..=2 {
-        let midnight = (today + TimeDuration::days(ahead)).midnight();
-        let estimate = midnight.assume_offset(today_offset);
-        let boundary = midnight.assume_offset(offset_at(estimate));
-        if boundary > now {
-            return Some(boundary);
+) -> Option<i64> {
+    const STEP: i64 = 15 * 60;
+    const HORIZON: i64 = 50 * 3600;
+    let now_s = now.unix_timestamp();
+    let today = now.to_offset(offset_at(now)).date();
+    let date_at = |seconds: i64| -> Option<Date> {
+        let instant = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+        Some(instant.to_offset(offset_at(instant)).date())
+    };
+
+    let horizon = now_s.checked_add(HORIZON)?;
+    let mut low = now_s;
+    let mut probe = now_s.checked_add(STEP)?;
+    while probe <= horizon {
+        if date_at(probe)? != today {
+            let mut high = probe;
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if date_at(mid)? == today {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            return Some(high);
         }
+        low = probe;
+        probe = probe.checked_add(STEP)?;
     }
     None
 }
@@ -270,8 +358,8 @@ fn next_label_change(
     let now_s = now.unix_timestamp();
     let mut candidates = Vec::new();
 
-    if let Some(midnight) = next_local_midnight(now, &offset_at) {
-        candidates.push(midnight.unix_timestamp());
+    if let Some(boundary) = next_date_change(now, &offset_at) {
+        candidates.push(boundary);
     }
 
     for row in visible {
@@ -665,6 +753,42 @@ mod tests {
             deadline.saturating_duration_since(tick),
             StdDuration::from_hours(11),
         );
+    }
+
+    #[test]
+    fn next_label_change_finds_a_date_change_that_skips_midnight() {
+        // America/Santiago springs forward at local midnight on 2026-09-06:
+        // 23:59:59 Sep 5 (-04) becomes 01:00 Sep 6 (-03), so the date only
+        // changes at 04:00 UTC. An estimate built from the post-boundary
+        // offset lands at 03:00 UTC, which is still Sep 5.
+        let transition = time::macros::datetime!(2026-09-06 04:00 UTC);
+        let offset_at = |at: OffsetDateTime| {
+            if at < transition {
+                UtcOffset::from_hms(-4, 0, 0).expect("a valid test offset")
+            } else {
+                UtcOffset::from_hms(-3, 0, 0).expect("a valid test offset")
+            }
+        };
+        let tick = Instant::now();
+        for (now, expected) in [
+            (
+                time::macros::datetime!(2026-09-05 16:00 UTC),
+                StdDuration::from_hours(12),
+            ),
+            // Waking at the wrong 03:00 estimate must still find 04:00, not
+            // skip the whole day.
+            (
+                time::macros::datetime!(2026-09-06 03:00 UTC),
+                StdDuration::from_hours(1),
+            ),
+        ] {
+            let deadline = next_label_change(now, tick, offset_at, &[]).unwrap();
+            assert_eq!(
+                deadline.saturating_duration_since(tick),
+                expected,
+                "now {now}",
+            );
+        }
     }
 
     fn row_at(at: OffsetDateTime) -> ResolvedAiring {

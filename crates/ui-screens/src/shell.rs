@@ -4706,6 +4706,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn schedule_rows_follow_a_timezone_change(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui.update(cx, |ui, cx| {
+                ui.set_zone_for_test(time::UtcOffset::UTC, cx);
+            });
+        });
+        // 01:00 UTC on a Tuesday is Monday evening in New York.
+        let tuesday = time::macros::datetime!(2026-06-16 01:00:00 UTC);
+        open_schedule(&shell, cx, vec![schedule_episode_at("Zone show", tuesday)]);
+        assert_eq!(
+            schedule_row_dates(&shell, cx),
+            [(
+                time::macros::date!(2026 - 06 - 16),
+                time::macros::time!(01:00)
+            )],
+        );
+
+        let new_york = time::UtcOffset::from_hms(-4, 0, 0).expect("a valid test offset");
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui
+                .update(cx, |ui, cx| ui.set_zone_for_test(new_york, cx));
+        });
+        assert_eq!(
+            schedule_row_dates(&shell, cx),
+            [(
+                time::macros::date!(2026 - 06 - 15),
+                time::macros::time!(21:00)
+            )],
+        );
+    }
+
+    fn schedule_row_dates(shell: &Shell, cx: &mut TestAppContext) -> Vec<(time::Date, time::Time)> {
+        shell
+            .view
+            .update(cx, |app, cx| app.schedule_ui.read(cx).row_dates_for_test())
+    }
+
+    #[gpui_kit::test]
     fn opening_a_schedule_entry_navigates_to_its_anime(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         let airing = schedule_episode("Airing media", 2, 14, 30);
