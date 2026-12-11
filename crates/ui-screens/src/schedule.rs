@@ -4,6 +4,8 @@
 //! which is loaded from AniList through the bridge. No fixture rows are
 //! rendered in a normal build.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::{
     rc::Rc,
     time::{Duration as StdDuration, Instant},
@@ -34,13 +36,20 @@ use crate::{
 /// Opens an anime entry from a schedule row.
 type OpenAction = Rc<dyn Fn(u32, &mut Window, &mut App) + 'static>;
 
-/// One airing whose local broadcast offset was resolved when the feed changed.
-#[derive(Clone)]
-struct ResolvedAiring {
+/// Everything about a feed entry that can change how its row renders.
+#[derive(Clone, PartialEq, Eq)]
+struct RowInput {
     id: u32,
+    airing_at: i32,
     title: String,
     poster: Option<String>,
     episode: u32,
+}
+
+/// One airing whose local broadcast offset is resolved only when its input changes.
+#[derive(Clone)]
+struct ResolvedAiring {
+    input: RowInput,
     local: OffsetDateTime,
 }
 
@@ -52,10 +61,12 @@ pub(crate) struct ScheduleUi {
     tick: Instant,
     today: Date,
     week: [Date; 7],
-    signature: Vec<(u32, i32)>,
     rows: Vec<ResolvedAiring>,
     refresh: Option<Task<()>>,
     _discover_events: Subscription,
+    /// A controlled clock; production reads the wall clock on every refresh.
+    #[cfg(test)]
+    clock: Rc<RefCell<OffsetDateTime>>,
 }
 
 impl std::fmt::Debug for ScheduleUi {
@@ -83,10 +94,11 @@ impl ScheduleUi {
             tick,
             today,
             week: days(today),
-            signature: Vec::new(),
             rows: Vec::new(),
             refresh: None,
             _discover_events: cx.observe(discover, |ui, discover, cx| ui.sync(&discover, cx)),
+            #[cfg(test)]
+            clock: Rc::new(RefCell::new(now)),
         };
         ui.sync(discover, cx);
         ui
@@ -94,106 +106,107 @@ impl ScheduleUi {
 
     fn select(&mut self, day: usize, cx: &mut Context<'_, Self>) {
         self.selected_day = day;
-        self.schedule_refresh(cx);
-        cx.notify();
+        // Re-read the clock before rearming, so a newly shown empty day cannot
+        // inherit an old snapshot's long wait.
+        self.refresh_snapshot(cx);
     }
 
-    /// Resolves broadcast offsets only when the airing feed changes.
+    /// Compares row inputs first; only new or changed rows resolve an offset.
     fn sync(&mut self, discover: &Entity<DiscoverView>, cx: &mut Context<'_, Self>) {
-        let (signature, rows) = {
+        let inputs: Vec<RowInput> = {
             let discover = discover.read(cx);
-            let entries = schedule_entries(discover);
-            (
-                entries
-                    .iter()
-                    .map(|entry| (entry.media.anilist_id, entry.airing_at))
-                    .collect::<Vec<_>>(),
-                entries
-                    .iter()
-                    .filter_map(resolve_airing)
-                    .collect::<Vec<_>>(),
-            )
+            schedule_entries(discover).iter().map(row_input).collect()
         };
-        if signature != self.signature {
-            self.signature = signature;
-            let mut rows = rows;
+        let unchanged = inputs.len() == self.rows.len()
+            && inputs
+                .iter()
+                .zip(&self.rows)
+                .all(|(input, row)| input == &row.input);
+        if !unchanged {
+            let mut rows = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                if let Some(existing) = self.rows.iter().find(|row| row.input == input) {
+                    rows.push(existing.clone());
+                } else if let Some(instant) = airing_instant(input.airing_at) {
+                    rows.push(ResolvedAiring {
+                        input,
+                        local: local_time(instant),
+                    });
+                }
+            }
             rows.sort_by_key(|row| (row.local.time(), row.local.unix_timestamp()));
             self.rows = rows;
         }
         self.refresh_snapshot(cx);
     }
 
-    /// Advances the snapshot with the fakeable executor clock, then arms redraw.
+    /// Samples the clock, then arms the next visible label or date change.
     fn refresh_snapshot(&mut self, cx: &mut Context<'_, Self>) {
-        let tick = cx.background_executor().now();
-        let elapsed = tick.saturating_duration_since(self.tick);
-        self.now += TimeDuration::new(
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
-            i32::try_from(elapsed.subsec_nanos()).unwrap_or(i32::MAX),
-        );
-        self.tick = tick;
+        self.now = self.sample_now();
+        self.tick = cx.background_executor().now();
         self.today = local_time(self.now).date();
         self.week = days(self.today);
         self.schedule_refresh(cx);
         cx.notify();
     }
 
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the test build reads the injected clock through self"
+    )]
+    fn sample_now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+
+    #[cfg(test)]
+    fn sample_now(&self) -> OffsetDateTime {
+        *self.clock.borrow()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_clock_for_test(&mut self, now: OffsetDateTime, cx: &mut Context<'_, Self>) {
+        *self.clock.borrow_mut() = now;
+        self.refresh_snapshot(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_now_for_test(&self, now: OffsetDateTime) {
+        *self.clock.borrow_mut() = now;
+    }
+
     /// Replacing the task drops and cancels the older pending redraw.
     fn schedule_refresh(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh = None;
-        let Some(delay) = self.next_transition() else {
+        let selected = self.selected_day.min(self.week.len().saturating_sub(1));
+        let day = self.week.get(selected).copied().unwrap_or(self.today);
+        let visible: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| row.local.date() == day)
+            .cloned()
+            .collect();
+        let Some(deadline) = next_label_change(self.now, self.tick, local_offset, &visible) else {
             return;
         };
+        let delay = deadline.saturating_duration_since(cx.background_executor().now());
         let ui = cx.entity().downgrade();
         self.refresh = Some(cx.spawn(async move |_, cx| {
             cx.background_executor().timer(delay).await;
             let _ = ui.update(cx, ScheduleUi::refresh_snapshot);
         }));
     }
-
-    /// Seconds until the next status, label or date change on the shown day.
-    fn next_transition(&self) -> Option<StdDuration> {
-        let now = self.now.unix_timestamp();
-        let selected = self.selected_day.min(self.week.len().saturating_sub(1));
-        let day = self.week.get(selected).copied().unwrap_or(self.today);
-        let offset = UtcOffset::local_offset_at(self.now).unwrap_or(UtcOffset::UTC);
-        let mut candidates = Vec::new();
-
-        let midnight = (self.today + TimeDuration::days(1))
-            .midnight()
-            .assume_offset(offset)
-            .unix_timestamp();
-        if midnight > now {
-            candidates.push(midnight - now);
-        }
-
-        for row in self.rows.iter().filter(|row| row.local.date() == day) {
-            let start = row.local.unix_timestamp();
-            for instant in [start, start + 60] {
-                if instant > now {
-                    candidates.push(instant - now);
-                }
-            }
-            if start > now {
-                candidates.push(60 - i64::from(self.now.second()));
-            }
-        }
-
-        let seconds = candidates.into_iter().min()?;
-        Some(StdDuration::from_secs(
-            u64::try_from(seconds).unwrap_or(u64::MAX),
-        ))
-    }
 }
 
-fn resolve_airing(entry: &AiringEpisode) -> Option<ResolvedAiring> {
-    Some(ResolvedAiring {
+/// Builds the feed signature without resolving any broadcast offset.
+fn row_input(entry: &AiringEpisode) -> RowInput {
+    RowInput {
         id: entry.media.anilist_id,
+        airing_at: entry.airing_at,
         title: title_of(&entry.media),
         poster: entry.media.poster.clone(),
         episode: entry.episode,
-        local: local_time(airing_instant(entry.airing_at)?),
-    })
+    }
 }
 
 fn schedule_entries(discover: &DiscoverView) -> &[AiringEpisode] {
@@ -213,8 +226,71 @@ fn schedule_entries(discover: &DiscoverView) -> &[AiringEpisode] {
 
 /// Use the offset at the broadcast instant, which may differ from today's.
 fn local_time(instant: OffsetDateTime) -> OffsetDateTime {
-    let offset = UtcOffset::local_offset_at(instant).unwrap_or(UtcOffset::UTC);
-    instant.to_offset(offset)
+    instant.to_offset(local_offset(instant))
+}
+
+fn local_offset(instant: OffsetDateTime) -> UtcOffset {
+    UtcOffset::local_offset_at(instant).unwrap_or(UtcOffset::UTC)
+}
+
+/// Earliest local time at which the date changes, using the offset at that boundary.
+fn next_local_midnight(
+    now: OffsetDateTime,
+    offset_at: impl Fn(OffsetDateTime) -> UtcOffset,
+) -> Option<OffsetDateTime> {
+    let today_offset = offset_at(now);
+    let today = now.to_offset(today_offset).date();
+    for ahead in 1..=2 {
+        let midnight = (today + TimeDuration::days(ahead)).midnight();
+        let estimate = midnight.assume_offset(today_offset);
+        let boundary = midnight.assume_offset(offset_at(estimate));
+        if boundary > now {
+            return Some(boundary);
+        }
+    }
+    None
+}
+
+fn push_label_change(candidates: &mut Vec<i64>, now_s: i64, start: i64, at: i64) {
+    if at > now_s && status_label(start - at) != status_label(start - now_s) {
+        candidates.push(at);
+    }
+}
+
+/// The earliest clock instant at which a visible label, status or date changes.
+///
+/// `tick` is the executor's fakeable clock; the returned instant is on that
+/// clock, so a caller can arm one cancellable timer for it.
+fn next_label_change(
+    now: OffsetDateTime,
+    tick: Instant,
+    offset_at: impl Fn(OffsetDateTime) -> UtcOffset,
+    visible: &[ResolvedAiring],
+) -> Option<Instant> {
+    let now_s = now.unix_timestamp();
+    let mut candidates = Vec::new();
+
+    if let Some(midnight) = next_local_midnight(now, &offset_at) {
+        candidates.push(midnight.unix_timestamp());
+    }
+
+    for row in visible {
+        let start = row.local.unix_timestamp();
+        let remaining = start - now_s;
+        if remaining >= 3600 {
+            let hours = remaining / 3600;
+            push_label_change(&mut candidates, now_s, start, start - 3600 * hours + 1);
+        } else if remaining >= 60 {
+            let minutes = remaining / 60;
+            push_label_change(&mut candidates, now_s, start, start - 60 * minutes + 1);
+        }
+        push_label_change(&mut candidates, now_s, start, start);
+        push_label_change(&mut candidates, now_s, start, start + 60);
+    }
+
+    let next = candidates.into_iter().min()?;
+    let seconds = u64::try_from(next - now_s).unwrap_or(u64::MAX);
+    tick.checked_add(StdDuration::from_secs(seconds))
 }
 
 /// The seven days starting with today, in local time.
@@ -267,12 +343,21 @@ impl AiringStatus {
 
     fn label(self) -> SharedString {
         match self {
-            Self::Aired => "Aired".into(),
-            Self::AiringNow => "Airing now".into(),
-            Self::Upcoming(seconds) if seconds >= 3600 => format!("In {}h", seconds / 3600).into(),
-            Self::Upcoming(seconds) if seconds >= 60 => format!("In {}m", seconds / 60).into(),
-            Self::Upcoming(_) => "In <1m".into(),
+            Self::Aired => status_label(-60),
+            Self::AiringNow => status_label(0),
+            Self::Upcoming(seconds) => status_label(seconds),
         }
+    }
+}
+
+/// The chip label for a number of seconds until (or since) the broadcast.
+fn status_label(seconds: i64) -> SharedString {
+    match seconds {
+        ..=-60 => "Aired".into(),
+        -59..=0 => "Airing now".into(),
+        1..=59 => "In <1m".into(),
+        60..=3599 => format!("In {}m", seconds / 60).into(),
+        _ => format!("In {}h", seconds / 3600).into(),
     }
 }
 
@@ -387,7 +472,7 @@ fn airing_row(
     cx: &App,
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let id = row.id;
+    let id = row.input.id;
     let (status_background, status_foreground) = match status {
         AiringStatus::Aired => (colors.list_hover, colors.foreground),
         AiringStatus::AiringNow => (colors.accent, colors.accent_foreground),
@@ -402,7 +487,7 @@ fn airing_row(
         .rounded_sm()
         .overflow_hidden()
         .bg(colors.sidebar)
-        .children(row.poster.as_ref().map(|url| {
+        .children(row.input.poster.as_ref().map(|url| {
             img(ImageSource::Resource(Resource::Uri(url.clone().into())))
                 .size_full()
                 .object_fit(ObjectFit::Cover)
@@ -437,7 +522,7 @@ fn airing_row(
         )
         .child(poster)
         .child(
-            Label::new(row.title.clone())
+            Label::new(row.input.title.clone())
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -445,7 +530,7 @@ fn airing_row(
                 .font_semibold(),
         )
         .child(
-            Label::new(format!("EP {}", row.episode))
+            Label::new(format!("EP {}", row.input.episode))
                 .flex_none()
                 .rounded_full()
                 .border_1()
@@ -521,6 +606,77 @@ mod tests {
             (-60, "Aired"),
         ] {
             assert_eq!(AiringStatus::from_seconds(seconds).label().as_ref(), label);
+        }
+    }
+
+    #[test]
+    fn next_label_change_hits_sub_minute_hour_and_start_boundaries() {
+        let tick = Instant::now();
+        for (now, start, expected_secs) in [
+            // "In 1m" lasts until one second before the broadcast, not the
+            // wall-clock minute; the hour label flips one second in as well.
+            (
+                time::macros::datetime!(2026-06-15 10:00:00 UTC),
+                time::macros::datetime!(2026-06-15 10:01:00 UTC),
+                1,
+            ),
+            (
+                time::macros::datetime!(2026-06-15 10:00:00 UTC),
+                time::macros::datetime!(2026-06-15 12:00:00 UTC),
+                1,
+            ),
+            (
+                time::macros::datetime!(2026-06-15 10:00:30 UTC),
+                time::macros::datetime!(2026-06-15 12:00:00 UTC),
+                3571,
+            ),
+            (
+                time::macros::datetime!(2026-06-15 10:00:00 UTC),
+                time::macros::datetime!(2026-06-15 10:00:30 UTC),
+                30,
+            ),
+        ] {
+            let rows = [row_at(start)];
+            let deadline = next_label_change(now, tick, |_| UtcOffset::UTC, &rows).unwrap();
+            assert_eq!(
+                deadline.saturating_duration_since(tick),
+                StdDuration::from_secs(expected_secs),
+                "now {now}, start {start}",
+            );
+        }
+    }
+
+    #[test]
+    fn next_label_change_uses_the_offset_at_local_midnight() {
+        // Spring-forward at 07:00 UTC on March 8: midnight local is 07:00 UTC,
+        // not 08:00 UTC computed with yesterday's offset.
+        let transition = time::macros::datetime!(2026-03-08 07:00 UTC);
+        let offset_at = |at: OffsetDateTime| {
+            if at < transition {
+                UtcOffset::from_hms(-8, 0, 0).unwrap()
+            } else {
+                UtcOffset::from_hms(-7, 0, 0).unwrap()
+            }
+        };
+        let tick = Instant::now();
+        let now = time::macros::datetime!(2026-03-07 20:00 UTC);
+        let deadline = next_label_change(now, tick, offset_at, &[]).unwrap();
+        assert_eq!(
+            deadline.saturating_duration_since(tick),
+            StdDuration::from_hours(11),
+        );
+    }
+
+    fn row_at(at: OffsetDateTime) -> ResolvedAiring {
+        ResolvedAiring {
+            input: RowInput {
+                id: 1,
+                airing_at: i32::try_from(at.unix_timestamp()).unwrap_or_default(),
+                title: "Airing media".to_owned(),
+                poster: None,
+                episode: 23,
+            },
+            local: at,
         }
     }
 

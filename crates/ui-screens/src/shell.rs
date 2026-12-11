@@ -4660,18 +4660,28 @@ mod tests {
     #[gpui_kit::test]
     fn schedule_status_advances_without_clicking(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
-        let start = time::OffsetDateTime::now_utc() + time::Duration::seconds(30);
-        let airing = schedule_episode_at("Clock show", start);
+        // One fixed midday instant seeds both the clock and the broadcast, so
+        // no second boundary can put the start 31 simulated seconds away.
+        let fixed = time::macros::datetime!(2026-06-15 12:00:00 UTC);
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui
+                .update(cx, |ui, cx| ui.seed_clock_for_test(fixed, cx));
+        });
+        let start = fixed + time::Duration::seconds(30);
         let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-        let day = (start.to_offset(offset).date() - schedule_today()).whole_days();
-        let day = usize::try_from(day).unwrap();
-        assert!(day <= 1, "the start is today or tomorrow");
-        open_schedule(&shell, cx, vec![airing]);
-        if day == 1 {
-            shell.click(cx, "schedule-day-1");
-        }
+        assert_eq!(
+            start.to_offset(offset).date(),
+            fixed.to_offset(offset).date()
+        );
+        open_schedule(&shell, cx, vec![schedule_episode_at("Clock show", start)]);
         shell.act(cx, |window, _| {
             assert!(has_text(window, "In <1m"), "the start is within a minute");
+        });
+
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui.update(cx, |ui, _| {
+                ui.set_now_for_test(fixed + time::Duration::seconds(30));
+            });
         });
         shell.wait(cx, Duration::from_secs(30));
         shell.act(cx, |window, _| {
@@ -4679,6 +4689,12 @@ mod tests {
                 has_text(window, "Airing now"),
                 "the clock refresh must run without a click"
             );
+        });
+
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui.update(cx, |ui, _| {
+                ui.set_now_for_test(fixed + time::Duration::seconds(90));
+            });
         });
         shell.wait(cx, Duration::from_secs(60));
         shell.act(cx, |window, _| {
