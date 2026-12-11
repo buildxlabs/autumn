@@ -32,9 +32,12 @@ timestamp, including across daylight-saving changes. Broadcasts that share a
 clock time are ordered by their actual airing instant. Undated or invalid
 broadcasts are excluded; a day without rows says “Nothing airing on this day.”
 
-The status is calculated from the scheduled start and the current clock
-whenever the screen renders. `Airing now` marks the first minute from the
-scheduled start; the airing feed supplies no broadcast duration.
+The status is calculated from the scheduled start and a clock snapshot held
+by the screen, not from the wall clock at each render. Broadcast offsets are
+resolved when the airing feed changes; a cancellable timer then redraws at
+the next status, label or local-midnight transition. `Airing now` marks the
+first minute from the scheduled start; the airing feed supplies no broadcast
+duration.
 
 ## Seanime behavior
 
@@ -49,4 +52,6 @@ assets were copied.
 
 Headless tests exercise the accent on the selected day, the empty state, the
 row order, the hover wash, and the route opened by `Open details`. The order is
-also tested across a repeated hour at the end of daylight saving time.
+also tested across a repeated hour at the end of daylight saving time, and a
+controlled clock advances a row through `In <1m` → `Airing now` → `Aired`
+without a click.

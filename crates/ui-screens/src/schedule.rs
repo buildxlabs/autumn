@@ -4,11 +4,15 @@
 //! which is loaded from AniList through the bridge. No fixture rows are
 //! rendered in a normal build.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration as StdDuration, Instant},
+};
 
 use gpui_kit::{
     App, Context, Entity, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Resource, SharedString, Styled, StyledImage as _, TestSupportExt as _, Window,
+    Resource, SharedString, Styled, StyledImage as _, Subscription, Task, TestSupportExt as _,
+    Window,
     base::StyledExt as _,
     component::{
         ActiveTheme, Selectable as _, Sizable as _,
@@ -30,32 +34,181 @@ use crate::{
 /// Opens an anime entry from a schedule row.
 type OpenAction = Rc<dyn Fn(u32, &mut Window, &mut App) + 'static>;
 
-/// The user's selected day, as an index into the seven days starting today.
+/// One airing whose local broadcast offset was resolved when the feed changed.
+#[derive(Clone)]
+struct ResolvedAiring {
+    id: u32,
+    title: String,
+    poster: Option<String>,
+    episode: u32,
+    local: OffsetDateTime,
+}
+
+/// The selected day and the clock snapshot the visible labels were built from.
 pub(crate) struct ScheduleUi {
     selected_day: usize,
     on_open: OpenAction,
+    now: OffsetDateTime,
+    tick: Instant,
+    today: Date,
+    week: [Date; 7],
+    signature: Vec<(u32, i32)>,
+    rows: Vec<ResolvedAiring>,
+    refresh: Option<Task<()>>,
+    _discover_events: Subscription,
 }
 
 impl std::fmt::Debug for ScheduleUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScheduleUi")
             .field("selected_day", &self.selected_day)
+            .field("now", &self.now)
             .finish_non_exhaustive()
     }
 }
 
 impl ScheduleUi {
-    pub(crate) fn new(on_open: impl Fn(u32, &mut Window, &mut App) + 'static) -> Self {
-        Self {
+    pub(crate) fn new(
+        discover: &Entity<DiscoverView>,
+        on_open: impl Fn(u32, &mut Window, &mut App) + 'static,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let now = OffsetDateTime::now_utc();
+        let tick = cx.background_executor().now();
+        let today = local_time(now).date();
+        let mut ui = Self {
             selected_day: 0,
             on_open: Rc::new(on_open),
-        }
+            now,
+            tick,
+            today,
+            week: days(today),
+            signature: Vec::new(),
+            rows: Vec::new(),
+            refresh: None,
+            _discover_events: cx.observe(discover, |ui, discover, cx| ui.sync(&discover, cx)),
+        };
+        ui.sync(discover, cx);
+        ui
     }
 
     fn select(&mut self, day: usize, cx: &mut Context<'_, Self>) {
         self.selected_day = day;
+        self.schedule_refresh(cx);
         cx.notify();
     }
+
+    /// Resolves broadcast offsets only when the airing feed changes.
+    fn sync(&mut self, discover: &Entity<DiscoverView>, cx: &mut Context<'_, Self>) {
+        let (signature, rows) = {
+            let discover = discover.read(cx);
+            let entries = schedule_entries(discover);
+            (
+                entries
+                    .iter()
+                    .map(|entry| (entry.media.anilist_id, entry.airing_at))
+                    .collect::<Vec<_>>(),
+                entries
+                    .iter()
+                    .filter_map(resolve_airing)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if signature != self.signature {
+            self.signature = signature;
+            let mut rows = rows;
+            rows.sort_by_key(|row| (row.local.time(), row.local.unix_timestamp()));
+            self.rows = rows;
+        }
+        self.refresh_snapshot(cx);
+    }
+
+    /// Advances the snapshot with the fakeable executor clock, then arms redraw.
+    fn refresh_snapshot(&mut self, cx: &mut Context<'_, Self>) {
+        let tick = cx.background_executor().now();
+        let elapsed = tick.saturating_duration_since(self.tick);
+        self.now += TimeDuration::new(
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
+            i32::try_from(elapsed.subsec_nanos()).unwrap_or(i32::MAX),
+        );
+        self.tick = tick;
+        self.today = local_time(self.now).date();
+        self.week = days(self.today);
+        self.schedule_refresh(cx);
+        cx.notify();
+    }
+
+    /// Replacing the task drops and cancels the older pending redraw.
+    fn schedule_refresh(&mut self, cx: &mut Context<'_, Self>) {
+        self.refresh = None;
+        let Some(delay) = self.next_transition() else {
+            return;
+        };
+        let ui = cx.entity().downgrade();
+        self.refresh = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = ui.update(cx, ScheduleUi::refresh_snapshot);
+        }));
+    }
+
+    /// Seconds until the next status, label or date change on the shown day.
+    fn next_transition(&self) -> Option<StdDuration> {
+        let now = self.now.unix_timestamp();
+        let selected = self.selected_day.min(self.week.len().saturating_sub(1));
+        let day = self.week.get(selected).copied().unwrap_or(self.today);
+        let offset = UtcOffset::local_offset_at(self.now).unwrap_or(UtcOffset::UTC);
+        let mut candidates = Vec::new();
+
+        let midnight = (self.today + TimeDuration::days(1))
+            .midnight()
+            .assume_offset(offset)
+            .unix_timestamp();
+        if midnight > now {
+            candidates.push(midnight - now);
+        }
+
+        for row in self.rows.iter().filter(|row| row.local.date() == day) {
+            let start = row.local.unix_timestamp();
+            for instant in [start, start + 60] {
+                if instant > now {
+                    candidates.push(instant - now);
+                }
+            }
+            if start > now {
+                candidates.push(60 - i64::from(self.now.second()));
+            }
+        }
+
+        let seconds = candidates.into_iter().min()?;
+        Some(StdDuration::from_secs(
+            u64::try_from(seconds).unwrap_or(u64::MAX),
+        ))
+    }
+}
+
+fn resolve_airing(entry: &AiringEpisode) -> Option<ResolvedAiring> {
+    Some(ResolvedAiring {
+        id: entry.media.anilist_id,
+        title: title_of(&entry.media),
+        poster: entry.media.poster.clone(),
+        episode: entry.episode,
+        local: local_time(airing_instant(entry.airing_at)?),
+    })
+}
+
+fn schedule_entries(discover: &DiscoverView) -> &[AiringEpisode] {
+    discover
+        .sections()
+        .iter()
+        .find_map(|section| match &section.entries {
+            SectionEntries::Schedule(entries)
+                if section.kind == DiscoverSection::AiringSchedule =>
+            {
+                Some(entries.as_slice())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Use the offset at the broadcast instant, which may differ from today's.
@@ -79,6 +232,7 @@ fn airing_instant(airing_at: i32) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(i64::from(airing_at)).ok()
 }
 
+#[cfg(test)]
 fn episodes_on_day(
     episodes: &[AiringEpisode],
     day: Date,
@@ -126,32 +280,22 @@ fn clock_label(time: Time) -> String {
     format!("{:02}:{:02}", time.hour(), time.minute())
 }
 
-/// Renders the week view for the selected day.
-pub(crate) fn render(
-    ui: &Entity<ScheduleUi>,
-    discover: &Entity<DiscoverView>,
-    cx: &mut Context<'_, AppShell>,
-) -> impl IntoElement {
+/// Renders the week view for the selected day from the state's clock snapshot.
+pub(crate) fn render(ui: &Entity<ScheduleUi>, cx: &mut Context<'_, AppShell>) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let now = OffsetDateTime::now_utc();
-    let today = local_time(now).date();
-    let week = days(today);
-    let selected = ui.read(cx).selected_day;
+    let state = ui.read(cx);
+    let now = state.now;
+    let today = state.today;
+    let week = state.week;
+    let selected = state.selected_day.min(week.len().saturating_sub(1));
     let selected_date = week.get(selected).copied().unwrap_or(today);
-    let header = week_header(ui, week, selected, cx);
-    let schedule = discover
-        .read(cx)
-        .sections()
+    let on_open = Rc::clone(&state.on_open);
+    let rows: Vec<_> = state
+        .rows
         .iter()
-        .find_map(|section| match &section.entries {
-            SectionEntries::Schedule(entries)
-                if section.kind == DiscoverSection::AiringSchedule =>
-            {
-                Some(entries.as_slice())
-            }
-            _ => None,
-        });
-    let episodes = episodes_on_day(schedule.unwrap_or_default(), selected_date, local_time);
+        .filter(|row| row.local.date() == selected_date)
+        .collect();
+    let header = week_header(ui, week, selected, cx);
 
     let view = div()
         .id("schedule-screen")
@@ -181,8 +325,7 @@ pub(crate) fn render(
         )
         .child(header);
 
-    let on_open = &ui.read(cx).on_open;
-    view.when(episodes.is_empty(), |view| {
+    view.when(rows.is_empty(), |view| {
         view.child(
             div()
                 .id("schedule-empty")
@@ -194,16 +337,10 @@ pub(crate) fn render(
                 ),
         )
     })
-    .children(
-        episodes
-            .into_iter()
-            .enumerate()
-            .map(|(index, (episode, local))| {
-                let status =
-                    AiringStatus::from_seconds(local.unix_timestamp() - now.unix_timestamp());
-                airing_row(index, episode, local.time(), status, Rc::clone(on_open), cx)
-            }),
-    )
+    .children(rows.into_iter().enumerate().map(|(index, row)| {
+        let status = AiringStatus::from_seconds(row.local.unix_timestamp() - now.unix_timestamp());
+        airing_row(index, row, status, Rc::clone(&on_open), cx)
+    }))
 }
 
 fn week_header(
@@ -244,14 +381,13 @@ fn week_header(
 
 fn airing_row(
     index: usize,
-    episode: &AiringEpisode,
-    time: Time,
+    row: &ResolvedAiring,
     status: AiringStatus,
     on_open: OpenAction,
     cx: &App,
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let id = episode.media.anilist_id;
+    let id = row.id;
     let (status_background, status_foreground) = match status {
         AiringStatus::Aired => (colors.list_hover, colors.foreground),
         AiringStatus::AiringNow => (colors.accent, colors.accent_foreground),
@@ -266,7 +402,7 @@ fn airing_row(
         .rounded_sm()
         .overflow_hidden()
         .bg(colors.sidebar)
-        .children(episode.media.poster.as_ref().map(|url| {
+        .children(row.poster.as_ref().map(|url| {
             img(ImageSource::Resource(Resource::Uri(url.clone().into())))
                 .size_full()
                 .object_fit(ObjectFit::Cover)
@@ -294,14 +430,14 @@ fn airing_row(
                 .gap_2()
                 .child(div().size(px(6.)).rounded_full().bg(colors.accent))
                 .child(
-                    Label::new(clock_label(time))
+                    Label::new(clock_label(row.local.time()))
                         .text_sm()
                         .text_color(colors.foreground),
                 ),
         )
         .child(poster)
         .child(
-            Label::new(title_of(&episode.media))
+            Label::new(row.title.clone())
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -309,7 +445,7 @@ fn airing_row(
                 .font_semibold(),
         )
         .child(
-            Label::new(format!("EP {}", episode.episode))
+            Label::new(format!("EP {}", row.episode))
                 .flex_none()
                 .rounded_full()
                 .border_1()

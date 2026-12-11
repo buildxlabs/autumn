@@ -631,12 +631,16 @@ impl AppShell {
             });
         });
         let schedule_shell = cx.entity().downgrade();
-        let schedule_ui = cx.new(|_| {
-            ScheduleUi::new(move |id, _, cx| {
-                let _ = schedule_shell.update(cx, |shell, cx| {
-                    shell.navigate(Route::Entry { id, tab: None }, cx);
-                });
-            })
+        let schedule_ui = cx.new(|cx| {
+            ScheduleUi::new(
+                &discover_view,
+                move |id, _, cx| {
+                    let _ = schedule_shell.update(cx, |shell, cx| {
+                        shell.navigate(Route::Entry { id, tab: None }, cx);
+                    });
+                },
+                cx,
+            )
         });
         // Missed Sequels reads the signed-in account's collection, so a new
         // account replaces the old data instead of showing it under a new name.
@@ -2309,7 +2313,7 @@ impl AppShell {
             Route::Schedule => route_view
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
-                .child(render_schedule(&self.schedule_ui, &self.discover_view, cx))
+                .child(render_schedule(&self.schedule_ui, cx))
                 .into_any_element(),
             Route::Entry { id, tab } => route_view
                 .overflow_y_scroll()
@@ -4654,6 +4658,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn schedule_status_advances_without_clicking(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let start = time::OffsetDateTime::now_utc() + time::Duration::seconds(30);
+        let airing = schedule_episode_at("Clock show", start);
+        let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+        let day = (start.to_offset(offset).date() - schedule_today()).whole_days();
+        let day = usize::try_from(day).unwrap();
+        assert!(day <= 1, "the start is today or tomorrow");
+        open_schedule(&shell, cx, vec![airing]);
+        if day == 1 {
+            shell.click(cx, "schedule-day-1");
+        }
+        shell.act(cx, |window, _| {
+            assert!(has_text(window, "In <1m"), "the start is within a minute");
+        });
+        shell.wait(cx, Duration::from_secs(30));
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "Airing now"),
+                "the clock refresh must run without a click"
+            );
+        });
+        shell.wait(cx, Duration::from_secs(60));
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "Aired"),
+                "the first minute must end without a click"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn opening_a_schedule_entry_navigates_to_its_anime(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
         let airing = schedule_episode("Airing media", 2, 14, 30);
@@ -4701,6 +4737,17 @@ mod tests {
         }
     }
 
+    fn schedule_episode_at(title: &str, at: time::OffsetDateTime) -> metadata::AiringEpisode {
+        let mut media = crate::discover::test_media(title);
+        media.kind = Some(domain::MediaKind::Anime);
+        metadata::AiringEpisode {
+            media,
+            episode: 23,
+            airing_at: i32::try_from(at.unix_timestamp()).unwrap(),
+            time_until_airing: 30,
+        }
+    }
+
     fn open_schedule(
         shell: &Shell,
         cx: &mut TestAppContext,
@@ -4713,6 +4760,8 @@ mod tests {
                 view.set_schedule_for_test(episodes, cx);
             });
         });
+        // Flush the observer that resolves offsets and arms the redraw timer.
+        cx.run_until_parked();
     }
 
     /// The Phase 0 exit criterion.
