@@ -631,12 +631,16 @@ impl AppShell {
             });
         });
         let schedule_shell = cx.entity().downgrade();
-        let schedule_ui = cx.new(|_| {
-            ScheduleUi::new(move |id, _, cx| {
-                let _ = schedule_shell.update(cx, |shell, cx| {
-                    shell.navigate(Route::Entry { id, tab: None }, cx);
-                });
-            })
+        let schedule_ui = cx.new(|cx| {
+            ScheduleUi::new(
+                &discover_view,
+                move |id, _, cx| {
+                    let _ = schedule_shell.update(cx, |shell, cx| {
+                        shell.navigate(Route::Entry { id, tab: None }, cx);
+                    });
+                },
+                cx,
+            )
         });
         // Missed Sequels reads the signed-in account's collection, so a new
         // account replaces the old data instead of showing it under a new name.
@@ -2309,7 +2313,7 @@ impl AppShell {
             Route::Schedule => route_view
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.handle())
-                .child(render_schedule(&self.schedule_ui, &self.discover_view, cx))
+                .child(render_schedule(&self.schedule_ui, cx))
                 .into_any_element(),
             Route::Entry { id, tab } => route_view
                 .overflow_y_scroll()
@@ -4544,52 +4548,275 @@ mod tests {
         });
     }
 
-    /// The placeholder route shows every episode-card state in both layouts.
     #[gpui_kit::test]
     fn schedule_shows_empty_days_and_navigates_days(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
-        shell.click(cx, "rail-schedule");
+        open_schedule(
+            &shell,
+            cx,
+            vec![schedule_episode("Later this week", 3, 14, 30)],
+        );
         assert_eq!(shell.route(cx), Route::Schedule);
         shell.act(cx, |window, _| {
             assert!(has_text(window, "Nothing airing on this day."), "empty day");
-            assert!(!has_text(window, "Mock Series"), "no fixture data");
-            assert!(!has_text(window, "Episode cards"), "no component gallery");
+            assert!(!has_text(window, "Later this week"));
+            let today = schedule_today();
+            assert!(has_text(
+                window,
+                &format!(
+                    "Today · {}, {} {}",
+                    today.weekday(),
+                    today.month(),
+                    today.day()
+                )
+            ));
+            assert!(window.try_find("schedule-day-6").is_some());
+            assert!(window.try_find("schedule-day-7").is_none());
         });
+        assert_schedule_day_accent(cx, &shell, "schedule-day-0");
 
         shell.click(cx, "schedule-day-3");
         shell.act(cx, |window, _| {
+            assert!(has_text(window, "Later this week"));
+            assert!(!has_text(window, "Nothing airing on this day."));
+        });
+        assert_schedule_day_accent(cx, &shell, "schedule-day-3");
+
+        shell.click(cx, "schedule-day-4");
+        shell.act(cx, |window, _| {
             assert!(
                 has_text(window, "Nothing airing on this day."),
-                "the selected day is still empty"
+                "the next selected day is empty"
+            );
+            assert!(!has_text(window, "Later this week"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn schedule_orders_rows_by_local_broadcast_time(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let mut undated = schedule_episode("No broadcast date", 2, 12, 0);
+        undated.airing_at = 0;
+        open_schedule(
+            &shell,
+            cx,
+            vec![
+                schedule_episode("Evening broadcast", 2, 19, 0),
+                undated,
+                schedule_episode("Afternoon broadcast", 2, 14, 30),
+            ],
+        );
+        shell.click(cx, "schedule-day-2");
+        shell.act(cx, |window, _| {
+            let texts = gpui_kit::base::test_support::texts(window);
+            let titles: Vec<_> = texts
+                .iter()
+                .filter_map(|text| match text.text() {
+                    title @ ("Afternoon broadcast" | "Evening broadcast") => Some(title),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(titles, ["Afternoon broadcast", "Evening broadcast"]);
+            assert!(has_text(window, "14:30"));
+            assert!(has_text(window, "19:00"));
+            assert!(!has_text(window, "No broadcast date"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn schedule_rows_have_no_media_badges_or_hover_popup(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        open_schedule(
+            &shell,
+            cx,
+            vec![schedule_episode("Airing media", 2, 14, 30)],
+        );
+        shell.click(cx, "schedule-day-2");
+        shell.act(cx, |window, cx| {
+            let poster = window.find("schedule-poster-0").bounds();
+            window.pointer_move(poster.center(), None, cx);
+        });
+        shell.wait(cx, Duration::from_secs(1));
+        shell.act(cx, |window, cx| {
+            let popup_background: Background = cx.theme().colors.popover.into();
+            assert!(
+                !window
+                    .painted_quads()
+                    .into_iter()
+                    .any(|quad| quad.background == popup_background),
+                "hovering the poster must not paint a popover"
+            );
+            assert!(has_text(window, "EP 23"));
+        });
+        let row = shell.bounds(cx, "schedule-episode-0");
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert!(view.debug_bounds("media-card-format").is_none());
+        assert!(
+            painted_at(&mut view, 0x1A_14_4F, row),
+            "the row gets the accent wash"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn schedule_status_advances_without_clicking(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        // One fixed midday instant seeds both the clock and the broadcast, so
+        // no second boundary can put the start 31 simulated seconds away.
+        let fixed = time::macros::datetime!(2026-06-15 12:00:00 UTC);
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui
+                .update(cx, |ui, cx| ui.seed_clock_for_test(fixed, cx));
+        });
+        let start = fixed + time::Duration::seconds(30);
+        let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+        assert_eq!(
+            start.to_offset(offset).date(),
+            fixed.to_offset(offset).date()
+        );
+        open_schedule(&shell, cx, vec![schedule_episode_at("Clock show", start)]);
+        shell.act(cx, |window, _| {
+            assert!(has_text(window, "In <1m"), "the start is within a minute");
+        });
+
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui.update(cx, |ui, _| {
+                ui.set_now_for_test(fixed + time::Duration::seconds(30));
+            });
+        });
+        shell.wait(cx, Duration::from_secs(30));
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "Airing now"),
+                "the clock refresh must run without a click"
+            );
+        });
+
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui.update(cx, |ui, _| {
+                ui.set_now_for_test(fixed + time::Duration::seconds(90));
+            });
+        });
+        shell.wait(cx, Duration::from_secs(60));
+        shell.act(cx, |window, _| {
+            assert!(
+                has_text(window, "Aired"),
+                "the first minute must end without a click"
             );
         });
     }
 
     #[gpui_kit::test]
-    fn opening_a_schedule_entry_navigates_to_its_anime(cx: &mut TestAppContext) {
-        use metadata::AiringEpisode;
-
+    fn schedule_rows_follow_a_timezone_change(cx: &mut TestAppContext) {
         let shell = Shell::open(cx);
-        let now =
-            i32::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or_default();
-        let media = crate::discover::test_media("Airing show");
-        let id = media.anilist_id;
         shell.view.update(cx, |app, cx| {
-            app.discover_view.update(cx, |view, cx| {
-                view.set_schedule_for_test(
-                    vec![AiringEpisode {
-                        media,
-                        episode: 3,
-                        airing_at: now,
-                        time_until_airing: 3600,
-                    }],
-                    cx,
-                );
+            app.schedule_ui.update(cx, |ui, cx| {
+                ui.set_zone_for_test(time::UtcOffset::UTC, cx);
             });
         });
-        shell.click(cx, "rail-schedule");
+        // 01:00 UTC on a Tuesday is Monday evening in New York.
+        let tuesday = time::macros::datetime!(2026-06-16 01:00:00 UTC);
+        open_schedule(&shell, cx, vec![schedule_episode_at("Zone show", tuesday)]);
+        assert_eq!(
+            schedule_row_dates(&shell, cx),
+            [(
+                time::macros::date!(2026 - 06 - 16),
+                time::macros::time!(01:00)
+            )],
+        );
+
+        let new_york = time::UtcOffset::from_hms(-4, 0, 0).expect("a valid test offset");
+        shell.view.update(cx, |app, cx| {
+            app.schedule_ui
+                .update(cx, |ui, cx| ui.set_zone_for_test(new_york, cx));
+        });
+        assert_eq!(
+            schedule_row_dates(&shell, cx),
+            [(
+                time::macros::date!(2026 - 06 - 15),
+                time::macros::time!(21:00)
+            )],
+        );
+    }
+
+    fn schedule_row_dates(shell: &Shell, cx: &mut TestAppContext) -> Vec<(time::Date, time::Time)> {
+        shell
+            .view
+            .update(cx, |app, cx| app.schedule_ui.read(cx).row_dates_for_test())
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_schedule_entry_navigates_to_its_anime(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        let airing = schedule_episode("Airing media", 2, 14, 30);
+        let id = airing.media.anilist_id;
+        open_schedule(&shell, cx, vec![airing]);
+        shell.click(cx, "schedule-day-2");
+        shell.act(cx, |window, _| {
+            assert_eq!(window.find("schedule-open-0").label(), Some("Open details"));
+        });
         shell.click(cx, "schedule-open-0");
         assert_eq!(shell.route(cx), Route::Entry { id, tab: None });
+    }
+
+    fn schedule_today() -> time::Date {
+        time::OffsetDateTime::now_local()
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+            .date()
+    }
+
+    fn assert_schedule_day_accent(cx: &mut TestAppContext, shell: &Shell, day: &'static str) {
+        let bounds = shell.bounds(cx, day);
+        let mut view = VisualTestContext::from_window(shell.window.into(), cx);
+        assert_eq!(
+            view.debug_bounds("schedule-day-active").unwrap().origin.x,
+            bounds.origin.x,
+            "the accent should mark {day}",
+        );
+        assert!(painted_at(&mut view, 0x3F_2E_B2, bounds));
+    }
+
+    fn schedule_episode(title: &str, day: i64, hour: u8, minute: u8) -> metadata::AiringEpisode {
+        let date = schedule_today() + time::Duration::days(day);
+        let local = date.with_hms(hour, minute, 0).unwrap();
+        let estimate = local
+            .assume_offset(time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC));
+        let offset = time::UtcOffset::local_offset_at(estimate).unwrap_or(time::UtcOffset::UTC);
+        let airing_at = i32::try_from(local.assume_offset(offset).unix_timestamp()).unwrap();
+        let mut media = crate::discover::test_media(title);
+        media.kind = Some(domain::MediaKind::Anime);
+        metadata::AiringEpisode {
+            media,
+            episode: 23,
+            airing_at,
+            time_until_airing: 3600,
+        }
+    }
+
+    fn schedule_episode_at(title: &str, at: time::OffsetDateTime) -> metadata::AiringEpisode {
+        let mut media = crate::discover::test_media(title);
+        media.kind = Some(domain::MediaKind::Anime);
+        metadata::AiringEpisode {
+            media,
+            episode: 23,
+            airing_at: i32::try_from(at.unix_timestamp()).unwrap(),
+            time_until_airing: 30,
+        }
+    }
+
+    fn open_schedule(
+        shell: &Shell,
+        cx: &mut TestAppContext,
+        episodes: Vec<metadata::AiringEpisode>,
+    ) {
+        shell.click(cx, "rail-schedule");
+        cx.run_until_parked();
+        shell.view.update(cx, |app, cx| {
+            app.discover_view.update(cx, |view, cx| {
+                view.set_schedule_for_test(episodes, cx);
+            });
+        });
+        // Flush the observer that resolves offsets and arms the redraw timer.
+        cx.run_until_parked();
     }
 
     /// The Phase 0 exit criterion.
