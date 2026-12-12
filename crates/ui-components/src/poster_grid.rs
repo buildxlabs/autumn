@@ -11,7 +11,9 @@ use gpui_kit::{
     div, image_cache, px,
 };
 
-use crate::{LruImageCache, MEDIA_CARD_HEIGHT, MediaCard, MediaCardView, POSTER_IMAGE_CAPACITY};
+use crate::{
+    LruImageCache, MediaCard, MediaCardView, POSTER_IMAGE_CAPACITY, media_card::media_card_height,
+};
 
 /// A card action, called with the index of the card that was clicked.
 type GridAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -55,6 +57,8 @@ pub struct PosterGrid {
     built_rows: Vec<Range<usize>>,
     scroll_handle: VirtualListScrollHandle,
     on_open: Option<GridAction>,
+    /// The cards that get an Open action; empty means every card.
+    openable: Vec<bool>,
     on_add_to_list: Option<GridAction>,
     /// Called when the user scrolls within one card height of the end.
     on_near_end: Option<GridScrollAction>,
@@ -81,6 +85,7 @@ impl PosterGrid {
             built_rows: Vec::new(),
             scroll_handle: VirtualListScrollHandle::new(),
             on_open: None,
+            openable: Vec::new(),
             on_add_to_list: None,
             on_near_end: None,
             add_label: None,
@@ -107,6 +112,27 @@ impl PosterGrid {
         self.on_open.clone()
     }
 
+    /// Test-only: the Open callback the card at `index` would carry.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn open_action_for(&self, index: usize) -> Option<GridAction> {
+        if self.is_openable(index) {
+            self.on_open.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Marks which cards get an Open action; indices past the end stay
+    /// openable, so a grid without this set opens every card.
+    pub fn set_openable(&mut self, openable: Vec<bool>) {
+        self.openable = openable;
+    }
+
+    fn is_openable(&self, index: usize) -> bool {
+        self.openable.get(index).copied().unwrap_or(true)
+    }
+
     /// Handles Add to list on a card's context menu. The callback gets the
     /// card's index in the grid. Notify the view after changing this.
     pub fn on_add_to_list(
@@ -126,7 +152,9 @@ impl PosterGrid {
     fn card(&self, index: usize, view: &MediaCardView, card_width: f32) -> MediaCard {
         let mut card =
             MediaCard::new(view.clone(), format!("poster-card-{index}")).width(px(card_width));
-        if let Some(on_open) = &self.on_open {
+        if self.is_openable(index)
+            && let Some(on_open) = &self.on_open
+        {
             let on_open = Rc::clone(on_open);
             card = card.on_open(move |window, cx| on_open(index, window, cx));
         }
@@ -180,10 +208,11 @@ impl Render for PosterGrid {
         let columns = poster_columns(width);
         let column_count = usize::from(columns);
         let card_width = (width - f32::from(columns - 1) * POSTER_GAP) / f32::from(columns);
+        let row_height = media_card_height(px(card_width));
         let rows = self.items.len().div_ceil(column_count);
         let sizes = Rc::new(
             (0..rows)
-                .map(|_| Size::new(px(width), px(MEDIA_CARD_HEIGHT)))
+                .map(|_| Size::new(px(width), row_height))
                 .collect::<Vec<_>>(),
         );
         let grid = v_virtual_list(
@@ -210,7 +239,7 @@ impl Render for PosterGrid {
                             .test_support()
                             .flex()
                             .gap(px(POSTER_GAP))
-                            .h(px(MEDIA_CARD_HEIGHT))
+                            .h(row_height)
                             .children(cards)
                     })
                     .collect::<Vec<_>>()
@@ -218,8 +247,8 @@ impl Render for PosterGrid {
         )
         .track_scroll(&self.scroll_handle);
 
-        // Measure the container width each frame; a change asks for the next
-        // frame so the grid re-lays out with the new column count.
+        // Measure the inner list viewport, not the padded outer container:
+        // columns and card widths must fit between the horizontal margins.
         let width_cell = Rc::clone(&self.width);
         let measure = canvas(
             move |bounds, window, _| {
@@ -249,13 +278,21 @@ impl Render for PosterGrid {
                     // The listener runs before the scroll is applied, so use
                     // the event's delta to predict the resulting offset.
                     let projected = handle.offset().y + event.delta.pixel_delta(px(20.)).y;
-                    if handle.max_offset().y + projected <= px(MEDIA_CARD_HEIGHT * 2.) {
+                    if handle.max_offset().y + projected <= row_height * 2. {
                         near_end(window, cx);
                     }
                 }
             })
-            .child(image_cache(self.cache.clone()).child(grid))
-            .child(measure)
+            .child(
+                div()
+                    .id("poster-grid-viewport")
+                    .test_support()
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .child(image_cache(self.cache.clone()).child(grid))
+                    .child(measure),
+            )
     }
 }
 
@@ -412,6 +449,39 @@ mod tests {
             cache == grid.read_with(cx, |grid, _| grid.cache.clone()),
             "the image cache survives the item swap"
         );
+    }
+
+    #[gpui_kit::test]
+    fn grid_last_card_stays_inside_the_viewport(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let grid = cx.update(|cx| PosterGrid::new(mock_views(3), cx));
+        let root_grid = grid.clone();
+        let (_view, cx) = cx.add_window_view(move |_, _| GridView { grid: root_grid });
+        // 512px outer width leaves 448px between the px_8 side margins.
+        cx.simulate_resize(size(px(512.), px(600.)));
+        for _ in 0..6 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+
+        let measured = grid.read_with(cx, |grid, _| grid.width.get());
+        let viewport = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("poster-grid-viewport").bounds()
+        });
+        assert_eq!(
+            grid.read_with(cx, |grid, _| grid.columns()),
+            2,
+            "two cards fit the inner viewport: measured {measured:?}, viewport {viewport:?}"
+        );
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let last = window.find("poster-card-1").bounds();
+            assert!(
+                last.right() <= viewport.right(),
+                "the last card ends inside the viewport: card {last:?}, viewport {viewport:?}"
+            );
+        });
     }
 
     #[gpui_kit::test]

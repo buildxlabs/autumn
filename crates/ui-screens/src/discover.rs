@@ -889,7 +889,7 @@ pub(crate) fn media_card(media: &MediaSummary) -> MediaCardView {
             .map(|url| Resource::Uri(url.clone().into())),
         title: title_of(media).into(),
         format,
-        score: media.mean_score.map(f32::from),
+        score: media.mean_score.map(|score| f32::from(score) / 10.0),
         progress: 0,
         total: media.episodes.or(media.chapters),
         detail: media.genres.first().cloned().unwrap_or_default().into(),

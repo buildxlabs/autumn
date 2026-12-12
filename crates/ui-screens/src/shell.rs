@@ -849,13 +849,7 @@ impl AppShell {
         });
         let lists = ListsScreen::new(gateway, db, catalog, window, cx);
         let events = cx.subscribe(&lists, |shell, _, event: &ListsEvent, cx| {
-            let ListsEvent::SelectTab(status) = event;
-            shell.navigate(
-                Route::Lists {
-                    status: status.clone(),
-                },
-                cx,
-            );
+            shell.handle_lists_event(event, cx);
         });
         cx.observe(&lists, |_, _, cx| cx.notify()).detach();
         shell.lists = Some(lists);
@@ -1291,6 +1285,20 @@ impl AppShell {
             )
             .into_any_element(),
         )
+    }
+
+    /// Applies a Lists screen event: a tab pick changes the list route, and
+    /// Open goes to the entry's page.
+    pub(crate) fn handle_lists_event(&mut self, event: &ListsEvent, cx: &mut Context<'_, Self>) {
+        match event {
+            ListsEvent::SelectTab(status) => self.navigate(
+                Route::Lists {
+                    status: status.clone(),
+                },
+                cx,
+            ),
+            ListsEvent::Open(id) => self.navigate(Route::Entry { id: *id, tab: None }, cx),
+        }
     }
 
     /// Opens `route`, saving the current route's scroll offset.
@@ -2781,6 +2789,7 @@ mod tests {
         AppShell, HOVER_OPEN_DELAY, PosterCacheAction, RailMode, RailPrefs, SearchScreen,
         TorrentCacheAction, TorrentServices, TorrentSettings,
     };
+    use crate::lists::ListsEvent;
     use crate::palette::Mode;
 
     // Must match `NAVIGATION_KEYS` in ui-state's actions.rs.
@@ -4819,6 +4828,15 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui_kit::test]
+    fn opening_a_list_card_navigates_to_its_entry(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.view.update(cx, |app, cx| {
+            app.handle_lists_event(&ListsEvent::Open(42), cx);
+        });
+        assert_eq!(shell.route(cx), Route::Entry { id: 42, tab: None });
+    }
+
     /// The Phase 0 exit criterion.
     #[gpui_kit::test]
     fn back_restores_the_scroll_position(cx: &mut TestAppContext) {
@@ -5507,7 +5525,8 @@ mod tests {
             );
             window.scroll(
                 "poster-grid",
-                ScrollDelta::Pixels(point(px(0.), px(-5_200.))),
+                // Well past the end, whatever the measured column count.
+                ScrollDelta::Pixels(point(px(0.), px(-20_000.))),
                 cx,
             );
         });

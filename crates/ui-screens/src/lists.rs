@@ -33,6 +33,8 @@ const SORTS: [ListSort; 4] = [
 pub(crate) enum ListsEvent {
     /// The user picked a tab; the shell owns navigation.
     SelectTab(ListTab),
+    /// The user opened a card whose AniList Entry can be shown.
+    Open(u32),
 }
 
 /// The state behind one list entry being edited.
@@ -62,6 +64,7 @@ pub(crate) struct ListsScreen {
     editing: Option<Editing>,
     failed: Option<PendingEdit>,
     visible_media: Vec<MediaId>,
+    visible_anilist: Vec<Option<u32>>,
     error: Option<String>,
     task: Option<Task<()>>,
 }
@@ -111,7 +114,7 @@ fn card_view(card: &ListCard) -> MediaCardView {
         score: card.entry.score.to_point_10_decimal(),
         progress: card.entry.progress,
         total: None,
-        detail: format!("{} · {}", status_label(card.entry.status), card.title).into(),
+        detail: status_label(card.entry.status).into(),
     }
 }
 
@@ -152,6 +155,7 @@ impl ListsScreen {
                 editing: None,
                 failed: None,
                 visible_media: Vec::new(),
+                visible_anilist: Vec::new(),
                 error: None,
                 task: None,
             }
@@ -160,6 +164,14 @@ impl ListsScreen {
         screen.update(cx, |screen, cx| {
             screen.grid.update(cx, |grid, cx| {
                 grid.set_add_label("Edit");
+                let open_weak = weak.clone();
+                grid.on_open(move |index, _, cx| {
+                    let _ = open_weak.update(cx, |screen, cx| {
+                        if let Some(Some(id)) = screen.visible_anilist.get(index).copied() {
+                            cx.emit(ListsEvent::Open(id));
+                        }
+                    });
+                });
                 grid.on_add_to_list(move |index, window, cx| {
                     let _ = weak.update(cx, |screen, cx| screen.open_editor(index, window, cx));
                 });
@@ -187,8 +199,13 @@ impl ListsScreen {
     fn sync_grid(&mut self, cx: &mut Context<'_, Self>) {
         let cards = self.session.visible();
         self.visible_media = cards.iter().map(|card| card.entry.media).collect();
+        self.visible_anilist = cards.iter().map(|card| card.anilist_id).collect();
+        let openable = cards.iter().map(|card| card.anilist_id.is_some()).collect();
         let views = cards.iter().map(|card| card_view(card)).collect();
-        self.grid.update(cx, |grid, cx| grid.set_items(views, cx));
+        self.grid.update(cx, |grid, cx| {
+            grid.set_items(views, cx);
+            grid.set_openable(openable);
+        });
     }
 
     /// Swaps in freshly loaded entries without undoing a tab, query or sort
@@ -464,17 +481,139 @@ mod tests {
         reason = "test fixtures are indexed by fixed JSON keys"
     )]
 
-    use std::time::SystemTime;
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        time::{Duration, SystemTime},
+    };
 
     use domain::{AdvancedScores, ExternalId, FuzzyDate, ListEntry, ListStatus, MediaKind, Score};
     use gpui_kit::{
-        AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, base::Root, point, px,
-        size, test::TestWindowExt,
+        AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowHandle, WindowOptions,
+        base::Root, point, px, size, test::TestWindowExt,
     };
 
     use ui_state::QuickEdit;
 
-    use super::ListsScreen;
+    use super::{ListsEvent, ListsScreen};
+
+    /// Opens a real Lists screen over one local entry with the given ids.
+    fn open_lists(
+        cx: &mut TestAppContext,
+        dir: &tempfile::TempDir,
+        runtime: &tokio::runtime::Runtime,
+        external: &[ExternalId],
+    ) -> (WindowHandle<Root>, Entity<ListsScreen>) {
+        let db = runtime
+            .block_on(db::Db::open(&dir.path().join("autumn.db")))
+            .expect("db");
+        let media = runtime
+            .block_on(db.media().find_or_mint(MediaKind::Anime, external))
+            .expect("mint");
+        let entry = ListEntry {
+            media: media.media,
+            status: ListStatus::Current,
+            score: Score::UNSCORED,
+            progress: 3,
+            progress_volumes: 0,
+            repeat: 0,
+            started_at: FuzzyDate::UNKNOWN,
+            completed_at: FuzzyDate::UNKNOWN,
+            notes: String::new(),
+            private: false,
+            priority: 0,
+            advanced_scores: AdvancedScores::default(),
+            custom_lists: Vec::new(),
+            hidden_from_status_lists: false,
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+        };
+        runtime
+            .block_on(db.local_list().save(&entry))
+            .expect("save entry");
+        let catalog = metadata::CatalogCache::new(
+            metadata::AniList::new(net::Client::new().expect("http client")),
+            net::PosterCache::new(dir.path()).expect("poster cache"),
+        );
+
+        cx.executor().allow_parking();
+        let (window, screen) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            ui_theme::init(cx);
+            ui_state::bridge::init(cx, runtime.handle().clone());
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(1000.), px(700.)),
+                })),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                ListsScreen::new(
+                    ui_state::PlatformGateway::local(db.clone()),
+                    db,
+                    catalog,
+                    window,
+                    cx,
+                )
+            })
+            .expect("open window")
+        });
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        (window.downcast::<Root>().expect("root window"), screen)
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_list_card_reports_its_anilist_id(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let (window, screen) = open_lists(cx, &dir, &runtime, &[ExternalId::AniList(7)]);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&opened);
+        cx.update(|cx| {
+            cx.subscribe(&screen, move |_, event: &ListsEvent, _| {
+                if let ListsEvent::Open(id) = event {
+                    seen.borrow_mut().push(*id);
+                }
+            })
+            .detach();
+        });
+        let grid = screen.read_with(cx, |screen, _| screen.grid.clone());
+        cx.update_window(window.into(), |_, window, cx| {
+            let open = grid
+                .read_with(cx, |grid, _| grid.open_action_for(0))
+                .expect("a card with an AniList id has an Open action");
+            open(0, window, cx);
+        })
+        .expect("window is open");
+        assert_eq!(&*opened.borrow(), &[7], "the card reports its AniList id");
+    }
+
+    #[gpui_kit::test]
+    fn a_list_card_without_an_anilist_id_has_no_open_action(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let (_window, screen) = open_lists(cx, &dir, &runtime, &[ExternalId::Mal(9)]);
+
+        let grid = screen.read_with(cx, |screen, _| screen.grid.clone());
+        assert!(
+            grid.read_with(cx, |grid, _| grid.open_action_for(0))
+                .is_none(),
+            "an entry with no AniList id has no Open action"
+        );
+    }
 
     #[gpui_kit::test]
     fn the_lists_screen_shows_tabs_and_a_grid(cx: &mut TestAppContext) {

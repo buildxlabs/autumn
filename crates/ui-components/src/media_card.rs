@@ -2,30 +2,42 @@
 //! a context menu and a skeleton while the poster loads.
 //! See ARCHITECTURE §2 (ui-components) and the ticket's acceptance criteria.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
-    App, Div, ElementId, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    Pixels, RenderOnce, Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    AnimationExt as _, App, Div, ElementId, ImageSource, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Pixels, RenderOnce, Resource, SharedString, Size, SpringAnimation,
+    SpringConfig, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, StyledImage,
     TestSupportExt, Window,
+    base::TestTextExt as _,
     component::{
         ActiveTheme, Sizable as _,
+        button::{Button, ButtonVariants as _},
         hover_card::HoverCard,
         menu::{ContextMenuExt, PopupMenuItem},
         skeleton::Skeleton,
         tag::Tag,
     },
-    div, img, px,
+    div, img,
+    prelude::FluentBuilder as _,
+    px, size,
 };
 
 use crate::POSTER_WIDTH;
 
-/// The poster area's height.
-pub const MEDIA_POSTER_HEIGHT: f32 = 240.;
-/// The card's height: the poster plus a title row and badge row below it.
-pub const MEDIA_CARD_HEIGHT: f32 = MEDIA_POSTER_HEIGHT + 44.;
+const POSTER_HEIGHT_PER_WIDTH: f32 = 1.5;
+const CARD_BORDER: f32 = 1.;
+const TITLE_LINE_HEIGHT: f32 = 18.;
+// Two title lines, a compact pill row and spacing around them.
+const CAPTION_HEIGHT: f32 = 68.;
+const HOVER_BORDER_SPRING: SpringConfig = SpringConfig::new(900., 60., 1.);
 
-/// The media kind a card's format badge shows.
+/// The poster area's height at the default card width.
+pub const MEDIA_POSTER_HEIGHT: f32 = (POSTER_WIDTH - 2. * CARD_BORDER) * POSTER_HEIGHT_PER_WIDTH;
+/// The card's height at the default width used by carousels.
+pub const MEDIA_CARD_HEIGHT: f32 = MEDIA_POSTER_HEIGHT + CAPTION_HEIGHT + 2. * CARD_BORDER;
+
+/// The media kind a card can distinguish.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaFormat {
@@ -54,15 +66,15 @@ pub struct MediaCardView {
     pub poster: Option<Resource>,
     /// The title under the poster.
     pub title: SharedString,
-    /// The format badge (anime or manga), if the source reports one.
+    /// The media kind, when known. The default anime kind needs no pill.
     pub format: Option<MediaFormat>,
-    /// The score as the source shows it, e.g. 8.7; `None` means unscored.
+    /// Score on a ten-point scale, e.g. 8.7; `None` means unscored.
     pub score: Option<f32>,
     /// Episodes watched or chapters read; 0 shows no progress.
     pub progress: u32,
     /// Episodes or chapters the media has, shown beside the progress.
     pub total: Option<u32>,
-    /// The detail line in the card's hover popup.
+    /// Short metadata for the hover popup, separate from the title.
     pub detail: SharedString,
 }
 
@@ -112,8 +124,7 @@ impl MediaCard {
         self
     }
 
-    /// Adds the context menu's Open action; clickable when the card is
-    /// right-clicked.
+    /// Opens this media from the card, its hover popup or its context menu.
     #[must_use]
     pub fn on_open(mut self, on_open: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_open = Some(Rc::new(on_open));
@@ -154,7 +165,7 @@ impl MediaCard {
 }
 
 impl RenderOnce for MediaCard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let MediaCard {
             view,
             id,
@@ -163,29 +174,19 @@ impl RenderOnce for MediaCard {
             on_open,
             on_add_to_list,
         } = self;
-        let colors = cx.theme().colors;
-        let poster_area = match &view.poster {
-            Some(poster) => div()
-                .debug_selector(|| "media-card-poster".into())
-                .w(width)
-                .child(
-                    img(ImageSource::Resource(poster.clone()))
-                        .w_full()
-                        .h(px(MEDIA_POSTER_HEIGHT))
-                        .object_fit(ObjectFit::Cover)
-                        .with_loading(|| poster_skeleton().into_any_element())
-                        .with_fallback(|| poster_skeleton().into_any_element()),
-                ),
-            None => div()
-                .debug_selector(|| "media-card-skeleton".into())
-                .w(width)
-                .child(poster_skeleton()),
-        };
-        let title = title_line(view.title.clone())
-            .debug_selector(|| "media-card-title".into())
-            .flex_none()
-            .h(px(20.))
-            .text_color(colors.foreground);
+        let theme = cx.theme();
+        let colors = theme.colors;
+        let radius = theme.radius;
+        let height = media_card_height(width);
+        let hovered = window.use_keyed_state((id.clone(), "hover-border"), cx, |_, _| false);
+        let hover_target = f32::from(*hovered.read(cx));
+        let poster = poster_art(view.poster.as_ref(), poster_size(width)).debug_selector(|| {
+            if view.poster.is_some() {
+                "media-card-poster".into()
+            } else {
+                "media-card-skeleton".into()
+            }
+        });
         // A plain click opens the detail view, and the card is focusable so
         // Enter/Space reach the same callback through GPUI's button-like
         // activation. The context menu keeps its Open item as well.
@@ -195,97 +196,229 @@ impl RenderOnce for MediaCard {
             .test_support()
             .focusable()
             .tab_stop(true)
+            .on_hover(move |is_hovered, _, cx| {
+                hovered.update(cx, |hovered, cx| {
+                    *hovered = *is_hovered;
+                    cx.notify();
+                });
+            })
             .on_click(move |_, window, cx| {
                 if let Some(on_open) = &open {
                     on_open(window, cx);
                 }
             })
-            .focus_visible(|style| style.border_1().border_color(colors.accent))
+            .rounded(radius)
+            .border(px(CARD_BORDER))
+            .focus_visible(|style| style.border_color(colors.ring))
+            .flex()
             .flex_col()
-            .gap_1()
             .w(width)
-            .h(px(MEDIA_CARD_HEIGHT))
+            .h(height)
             .overflow_hidden()
-            .child(poster_area)
-            .child(title)
-            .children(badge_elements(&view));
-
-        let menu_add_label = add_label;
-        HoverCard::new(id)
-            .trigger(card.context_menu(move |mut menu, _, _| {
-                if let Some(on_open) = on_open.clone() {
-                    menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
-                        on_open(window, cx);
-                    }));
-                }
-                if let Some(on_add_to_list) = on_add_to_list.clone() {
-                    menu = menu.item(
-                        PopupMenuItem::new(menu_add_label.clone())
-                            .on_click(move |_, window, cx| on_add_to_list(window, cx)),
-                    );
-                }
-                menu
-            }))
-            .content(move |_state, _window, cx| {
-                let colors = cx.theme().colors;
+            .child(poster)
+            .child(
                 div()
+                    .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(title_line(view.title.clone()).text_color(colors.foreground))
+                    .gap_1()
+                    .px_2()
+                    .py_1()
                     .child(
+                        title_line(view.title.clone())
+                            .debug_selector(|| "media-card-title".into())
+                            .flex_none()
+                            .h(px(2. * TITLE_LINE_HEIGHT))
+                            .text_color(colors.foreground),
+                    )
+                    .child(badge_row(&view, cx)),
+            );
+
+        let popup_open = on_open.clone();
+        let popup_content_id = ElementId::Name(format!("media-card-hover-content-{id}").into());
+        let trigger = card.context_menu(move |mut menu, _, _| {
+            if let Some(on_open) = on_open.clone() {
+                menu = menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+                    on_open(window, cx);
+                }));
+            }
+            if let Some(on_add_to_list) = on_add_to_list.clone() {
+                menu = menu.item(
+                    PopupMenuItem::new(add_label.clone())
+                        .on_click(move |_, window, cx| on_add_to_list(window, cx)),
+                );
+            }
+            menu
+        });
+        HoverCard::new(id)
+            .trigger_style(StyleRefinement::default().flex_none().w(width).h(height))
+            .trigger(trigger.with_spring(
+                "media-card-hover-border",
+                SpringAnimation::new(HOVER_BORDER_SPRING).to(hover_target),
+                move |card, amount| {
+                    card.border_color(
+                        colors
+                            .border
+                            .blend(colors.list_active_border.opacity(0.5 * amount)),
+                    )
+                },
+            ))
+            .open_delay(Duration::from_millis(350))
+            .w(px(184.))
+            .p_2()
+            .content(move |_, _, cx| {
+                hover_content(popup_content_id.clone(), &view, popup_open.clone(), cx)
+            })
+    }
+}
+
+pub(crate) fn media_card_height(width: Pixels) -> Pixels {
+    poster_size(width).height + px(CAPTION_HEIGHT + 2. * CARD_BORDER)
+}
+
+fn poster_size(width: Pixels) -> Size<Pixels> {
+    let width = (width - px(2. * CARD_BORDER)).max(px(0.));
+    size(width, width * POSTER_HEIGHT_PER_WIDTH)
+}
+
+fn title_line(title: SharedString) -> Div {
+    div()
+        .text_sm()
+        .line_height(px(TITLE_LINE_HEIGHT))
+        .line_clamp(2)
+        .text_ellipsis()
+        .child(title.clone().test_text(title))
+}
+
+fn poster_art(poster: Option<&Resource>, dimensions: Size<Pixels>) -> Div {
+    div()
+        .w(dimensions.width)
+        .h(dimensions.height)
+        .flex_none()
+        .overflow_hidden()
+        .map(|frame| match poster {
+            Some(poster) => frame.child(
+                img(ImageSource::Resource(poster.clone()))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_loading(|| Skeleton::new().size_full().into_any_element())
+                    .with_fallback(|| Skeleton::new().size_full().into_any_element()),
+            ),
+            None => frame.child(Skeleton::new().size_full()),
+        })
+}
+
+fn hover_content(
+    id: ElementId,
+    view: &MediaCardView,
+    on_open: Option<CardAction>,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors;
+    div()
+        .id(id)
+        .flex()
+        .items_start()
+        .gap_2()
+        .child(
+            poster_art(view.poster.as_ref(), size(px(36.), px(54.)))
+                .rounded_sm()
+                .debug_selector(|| "media-card-hover-poster".into()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(title_line(view.title.clone()).max_w_full())
+                .when_some(hover_metadata(view), |column, metadata| {
+                    column.child(
                         div()
+                            .max_w_full()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(view.detail.clone()),
+                            .truncate()
+                            .line_clamp(1)
+                            .child(metadata.clone().test_text(metadata)),
                     )
-                    .children(badge_elements(&view))
-            })
-            .into_any_element()
-    }
+                })
+                .when_some(on_open, |column, on_open| {
+                    column.child(
+                        Button::new("media-card-open-details")
+                            .primary()
+                            .small()
+                            .label("Open details")
+                            .on_click(move |_, window, cx| on_open(window, cx)),
+                    )
+                }),
+        )
 }
 
-/// The title text line, shared by the card and its hover popup.
-fn title_line(title: SharedString) -> Div {
-    div().text_sm().child(title)
-}
-
-/// The poster placeholder while an image loads or if it fails.
-fn poster_skeleton() -> Skeleton {
-    Skeleton::new().w_full().h(px(MEDIA_POSTER_HEIGHT))
-}
-
-/// The card's badge wrappers: format, score and progress, when set.
-fn badge_elements(view: &MediaCardView) -> Vec<Div> {
-    let mut badges = Vec::new();
-    if let Some(format) = view.format {
-        badges.push(
-            div()
-                .debug_selector(|| "media-card-format".into())
-                .flex_none()
-                .child(Tag::secondary().small().child(format.label())),
-        );
+fn hover_metadata(view: &MediaCardView) -> Option<SharedString> {
+    let detail = view.detail.trim();
+    if !detail.is_empty() && detail != view.title.as_str() {
+        return Some(view.detail.clone());
     }
-    if let Some(score) = view.score {
-        badges.push(
-            div()
-                .debug_selector(|| "media-card-score".into())
-                .flex_none()
-                .child(Tag::secondary().small().child(format!("{score:.1}"))),
-        );
-    }
-    if view.progress > 0 {
-        let text = match view.total {
-            Some(total) => format!("{}/{total}", view.progress),
-            None => format!("{}", view.progress),
+    if let Some(total) = view.total.filter(|&total| total > 0) {
+        let unit = match (view.format, total) {
+            (Some(MediaFormat::Manga), 1) => "chapter",
+            (Some(MediaFormat::Manga), _) => "chapters",
+            (_, 1) => "episode",
+            _ => "episodes",
         };
-        badges.push(
-            div()
-                .debug_selector(|| "media-card-progress".into())
-                .flex_none()
-                .child(Tag::secondary().small().child(text)),
-        );
+        return Some(format!("{total} {unit}").into());
     }
-    badges
+    view.format.map(|format| format.label().into())
+}
+
+fn badge_row(view: &MediaCardView, cx: &App) -> Div {
+    let colors = cx.theme().colors;
+    let pill = |selector, tag: Tag, text: SharedString| {
+        div()
+            .debug_selector(move || String::from(selector))
+            .flex_none()
+            .child(
+                tag.small()
+                    .rounded_full()
+                    .child(text.clone().test_text(text)),
+            )
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .overflow_hidden()
+        .when(view.format == Some(MediaFormat::Manga), |row| {
+            row.child(pill(
+                "media-card-format",
+                Tag::secondary().outline(),
+                MediaFormat::Manga.label().into(),
+            ))
+        })
+        .when_some(view.score, |row, score| {
+            row.child(pill(
+                "media-card-score",
+                Tag::custom(
+                    colors.list_hover,
+                    colors.list_highlight_foreground,
+                    colors.border,
+                ),
+                format!("{score:.1} ★").into(),
+            ))
+        })
+        .when(view.progress > 0, |row| {
+            let text = match view.total {
+                Some(total) => format!("{}/{total}", view.progress),
+                None => view.progress.to_string(),
+            };
+            row.child(pill(
+                "media-card-progress",
+                Tag::secondary().outline(),
+                text.into(),
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -293,18 +426,20 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use gpui_kit::{
-        Context, IntoElement, Render, TestAppContext, Window, test::TestWindowExt as _,
+        Context, IntoElement, Render, TestAppContext, Window,
+        base::test_support::{begin_frame, texts},
+        test::{ElementSnapshot, TestWindowExt as _},
     };
 
     use super::*;
 
     fn view() -> MediaCardView {
         MediaCardView {
-            poster: Some(Resource::Uri("https://example.com/poster.jpg".into())),
+            poster: Some(Resource::Embedded("missing-test-poster.jpg".into())),
             title: "Frieren: Beyond Journey's End".into(),
             format: Some(MediaFormat::Anime),
-            score: Some(8.7),
-            progress: 3,
+            score: Some(6.3),
+            progress: 5,
             total: Some(12),
             detail: "A girl who reforms slimes...".into(),
         }
@@ -314,49 +449,186 @@ mod tests {
     struct CardView {
         view: MediaCardView,
         id: &'static str,
+        width: Pixels,
         on_open: Option<CardAction>,
     }
 
     impl Render for CardView {
-        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
-            let mut card = MediaCard::new(self.view.clone(), self.id).width(px(160.));
+        fn render(&mut self, window: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            begin_frame(window);
+            let mut card = MediaCard::new(self.view.clone(), self.id).width(self.width);
             if let Some(on_open) = self.on_open.clone() {
                 card = card.on_open(move |window, cx| on_open(window, cx));
             }
-            card
+            div().size_full().child(card)
         }
     }
 
     #[gpui_kit::test]
-    fn card_shows_poster_title_and_badges(cx: &mut TestAppContext) {
+    fn card_keeps_the_poster_ratio_and_lays_out_compact_pills(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_root, cx) = cx.add_window_view(move |_, _| CardView {
+            view: MediaCardView {
+                format: Some(MediaFormat::Manga),
+                ..view()
+            },
+            id: "media-card-test",
+            width: px(144.),
+            on_open: None,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let poster = cx.debug_bounds("media-card-poster").expect("poster");
+        let title = cx.debug_bounds("media-card-title").expect("title");
+        let format = cx.debug_bounds("media-card-format").expect("format pill");
+        let score = cx.debug_bounds("media-card-score").expect("score pill");
+        let progress = cx
+            .debug_bounds("media-card-progress")
+            .expect("progress pill");
+
+        assert!(
+            format.size.width < title.size.width,
+            "format is content-sized"
+        );
+        assert!(
+            format.right() <= score.left() && score.right() <= progress.left(),
+            "the pills sit next to each other"
+        );
+        assert_eq!(
+            format.center().y,
+            score.center().y,
+            "format and score share a row"
+        );
+        assert_eq!(
+            score.center().y,
+            progress.center().y,
+            "score and progress share a row"
+        );
+        assert_eq!(
+            poster.size.width * 1.5,
+            poster.size.height,
+            "poster stays 2:3"
+        );
+        assert!(
+            poster.bottom() <= title.top() && title.bottom() <= format.top(),
+            "the caption sits between the poster and pills"
+        );
+        cx.update(|window, _| {
+            let text = texts(window);
+            for label in ["Manga", "6.3 ★", "5/12"] {
+                assert!(
+                    text.iter()
+                        .any(|entry| entry.visible() && entry.text() == label),
+                    "missing visible pill: {label}"
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn card_omits_the_generic_anime_format_pill(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (_root, cx) = cx.add_window_view(move |_, _| CardView {
             view: view(),
-            id: "media-card-test",
+            id: "media-card-anime-test",
+            width: px(160.),
             on_open: None,
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
         assert!(
-            cx.debug_bounds("media-card-poster").is_some(),
-            "the card shows the poster"
+            cx.debug_bounds("media-card-format").is_none(),
+            "Anime is the default kind"
         );
-        assert!(
-            cx.debug_bounds("media-card-title").is_some(),
-            "the card shows the title"
+    }
+
+    #[gpui_kit::test]
+    fn hover_popup_shows_one_title_and_one_open_details_action(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let opens = Rc::new(Cell::new(0));
+        let opened = Rc::clone(&opens);
+        let title = view().title;
+        let repeated_title = title.clone();
+        let (_root, cx) = cx.add_window_view(move |_, _| CardView {
+            view: MediaCardView {
+                detail: repeated_title,
+                ..view()
+            },
+            id: "media-card-hover-test",
+            width: px(160.),
+            on_open: Some(Rc::new(move |_, _| opened.set(opened.get() + 1))),
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find_all("media-card-open-details").is_empty(),
+                "the action starts hidden"
+            );
+            window.hover("media-card-hover-test", cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let text = texts(window);
+            let in_popup = |entry: &gpui_kit::base::test_support::TextSnapshot| {
+                entry
+                    .path()
+                    .iter()
+                    .any(|id| id.to_string().starts_with("media-card-hover-content"))
+            };
+            // The title appears once on the card and exactly once inside the
+            // popup, even when the caller passed it as the old detail line.
+            assert_eq!(
+                text.iter()
+                    .filter(|entry| {
+                        entry.visible() && entry.text() == title.as_str() && in_popup(entry)
+                    })
+                    .count(),
+                1,
+                "show the title exactly once in the popup"
+            );
+            assert_eq!(
+                text.iter()
+                    .filter(|entry| entry.visible() && entry.text() == title.as_str())
+                    .count(),
+                2,
+                "show the title on the card and in the popup"
+            );
+            assert!(
+                text.iter()
+                    .any(|entry| entry.visible() && entry.text() == "12 episodes"),
+                "show episode count when the supplied detail repeats the title"
+            );
+            for pill in ["6.3 ★", "5/12"] {
+                assert_eq!(
+                    text.iter()
+                        .filter(|entry| entry.visible() && entry.text() == pill)
+                        .count(),
+                    1,
+                    "show {pill} only on the card"
+                );
+            }
+            let actions = window.find_all("media-card-open-details");
+            assert_eq!(actions.len(), 1, "the popup has one action");
+            assert_eq!(
+                actions.first().and_then(ElementSnapshot::label),
+                Some("Open details"),
+                "the button is labeled"
+            );
+        });
+        let thumbnail = cx
+            .debug_bounds("media-card-hover-poster")
+            .expect("popup thumbnail");
+        assert_eq!(
+            thumbnail.size,
+            size(px(36.), px(54.)),
+            "the popup uses a small 2:3 thumbnail"
         );
-        assert!(
-            cx.debug_bounds("media-card-format").is_some(),
-            "the card shows the format badge"
-        );
-        assert!(
-            cx.debug_bounds("media-card-score").is_some(),
-            "the card shows the score badge"
-        );
-        assert!(
-            cx.debug_bounds("media-card-progress").is_some(),
-            "the card shows the progress badge"
-        );
+        cx.update(|window, cx| window.click("media-card-open-details", cx));
+        assert_eq!(opens.get(), 1, "the popup action opens the same media once");
     }
 
     #[gpui_kit::test]
@@ -368,6 +640,7 @@ mod tests {
                 ..view()
             },
             id: "media-card-skeleton-test",
+            width: px(160.),
             on_open: None,
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -394,6 +667,7 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |_, _| CardView {
             view: view(),
             id: "media-card-click-test",
+            width: px(160.),
             on_open: Some(Rc::new(move |_, _| opened.set(opened.get() + 1))),
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -411,16 +685,32 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |_, _| CardView {
             view: view(),
             id: "media-card-key-test",
+            width: px(160.),
             on_open: Some(Rc::new(move |_, _| opened.set(opened.get() + 1))),
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        // Clicking focuses the card, as a pointer press does in the app.
-        cx.update(|window, cx| window.click("media-card-key-test", cx));
-        assert_eq!(opens.get(), 1, "the focusing click opened the card once");
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.focus_next(cx);
+            window.render_frame(cx);
+        });
+        assert_eq!(
+            opens.get(),
+            0,
+            "moving keyboard focus does not open the card"
+        );
 
         for key in ["enter", "space"] {
             cx.update(|window, cx| window.press(key, cx));
         }
-        assert_eq!(opens.get(), 3, "Enter and Space each open the card once");
+        assert_eq!(opens.get(), 2, "Enter and Space each open the card once");
+        cx.update(|window, cx| {
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.border_color == cx.theme().colors.ring),
+                "the focused card paints the theme's focus border"
+            );
+        });
     }
 }

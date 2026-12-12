@@ -318,17 +318,24 @@ fn render_data(
                 .flex()
                 .gap_3()
                 .children(episodes.iter().map(|episode| {
-                    MediaCard::new(
-                        MediaCardView {
-                            detail: format!(
-                                "Episode {} · {}",
-                                episode.episode,
-                                countdown(episode.time_until_airing)
-                            )
-                            .into(),
-                            ..media_card(&episode.media)
-                        },
-                        SharedString::from(format!("home-upcoming-{}", episode.media.anilist_id)),
+                    openable_card(
+                        MediaCard::new(
+                            MediaCardView {
+                                detail: format!(
+                                    "Episode {} · {}",
+                                    episode.episode,
+                                    countdown(episode.time_until_airing)
+                                )
+                                .into(),
+                                ..media_card(&episode.media)
+                            },
+                            SharedString::from(format!(
+                                "home-upcoming-{}",
+                                episode.media.anilist_id
+                            )),
+                        ),
+                        Some(episode.media.anilist_id),
+                        cx,
                     )
                     .into_any_element()
                 }))
@@ -431,19 +438,14 @@ fn library_group(group: &LibraryGroup, cx: &mut Context<'_, AppShell>) -> gpui_k
                         },
                     };
                     view.progress = item.entry.progress;
-                    let id = item.media.as_ref().map(|media| media.anilist_id);
-                    let shell = cx.entity().downgrade();
-                    MediaCard::new(
-                        view,
-                        SharedString::from(format!("home-library-{}", item.entry.media.get())),
+                    openable_card(
+                        MediaCard::new(
+                            view,
+                            SharedString::from(format!("home-library-{}", item.entry.media.get())),
+                        ),
+                        item.media.as_ref().map(|media| media.anilist_id),
+                        cx,
                     )
-                    .on_open(move |_, cx| {
-                        if let Some(id) = id {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.navigate(Route::Entry { id, tab: None }, cx);
-                            });
-                        }
-                    })
                     .into_any_element()
                 })),
         )
@@ -628,6 +630,24 @@ fn section_data_cards(data: &SectionData) -> (Rc<[MediaCardView]>, CardIds) {
         | SectionData::LibraryUpcomingEpisodes(_)
         | SectionData::CenteredTitle(_) => (Rc::from([]), Vec::new()),
     }
+}
+
+/// Registers Open only when the card has an Entry to navigate to.
+fn openable_card(
+    mut card: MediaCard,
+    id: Option<u32>,
+    cx: &mut Context<'_, AppShell>,
+) -> MediaCard {
+    let Some(id) = id.filter(|&id| id != 0) else {
+        return card;
+    };
+    let shell = cx.entity().downgrade();
+    card = card.on_open(move |_, cx| {
+        let _ = shell.update(cx, |shell, cx| {
+            shell.navigate(Route::Entry { id, tab: None }, cx);
+        });
+    });
+    card
 }
 
 /// Opens the Entry of the media at a card's index.
