@@ -2,6 +2,7 @@
   pkgs,
   rustToolchain,
   nodeToolchain,
+  forge,
 }:
 let
   inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
@@ -25,6 +26,9 @@ pkgs.mkShell {
     # Rust. The toolchain carries rustc, cargo, rustfmt, clippy,
     # rust-src and rust-analyzer, and its setup hook exports RUST_SRC_PATH.
     rustToolchain
+    # Experimental: Forge wraps the toolchain above and swaps LLVM for its own
+    # codegen backend. Run `forge build` where you would run `cargo build`.
+    forge
     openssl
     pkg-config
     bacon
@@ -83,6 +87,7 @@ pkgs.mkShell {
 
     echo "Autumn dev environment"
     echo "  rust:  $(cargo --version)"
+    echo "  forge: $(forge --version 2>/dev/null | head -n 1 || echo 'not available')"
     echo "  pnpm:  $(pnpm --version)"
     echo "  vite+: $(vp --version 2>/dev/null | head -n 1 || echo 'not installed')"
   '';

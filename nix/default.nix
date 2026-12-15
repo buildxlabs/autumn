@@ -24,6 +24,12 @@ let
         };
         nodeToolchain = toolchains.nodeToolchain;
         repoRoot = self;
+        # Experimental: Forge is a drop-in `cargo` with its own codegen backend,
+        # wrapped around the same stock 1.100.1 toolchain the shell uses.
+        forge = import ./lib/forge.nix {
+          inherit pkgs;
+          rustToolchain = toolchains.rustToolchain.stock;
+        };
       in
       f {
         inherit
@@ -32,6 +38,7 @@ let
           toolchains
           nodeToolchain
           repoRoot
+          forge
           ;
       }
     );
@@ -58,11 +65,12 @@ in
       pkgs,
       toolchains,
       nodeToolchain,
+      forge,
       ...
     }:
     {
       default = import ./devshells/default.nix {
-        inherit pkgs nodeToolchain;
+        inherit pkgs nodeToolchain forge;
         # The channel's own cargo, not the huacnlee fork: the fork forces one
         # build directory under ~/.cargo/targets for every worktree, and
         # parallel builds in separate worktrees deadlocked on its locks. Stock
@@ -73,10 +81,17 @@ in
   );
 
   packages = perSystem (
-    { toolchains, nodeToolchain, ... }:
+    {
+      toolchains,
+      nodeToolchain,
+      forge,
+      ...
+    }:
     {
       default = toolchains.rustToolchain;
       rust = toolchains.rustToolchain;
+      # Experimental, for the Forge evaluation: `nix build .#forge`.
+      inherit forge;
       pnpm = nodeToolchain.packageManager;
       vite-plus = nodeToolchain.vite-plus;
     }
