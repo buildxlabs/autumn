@@ -57,3 +57,20 @@ jobs:
       - run: pnpm install
       - run: pnpm check
       - run: cargo nextest run --no-tests pass
+
+  # Trial lane for Forge (github.com/0xtlt/forge): the same build, through a
+  # codegen backend that replaces LLVM. Label a PR `ci:forge` to run it. It is
+  # deliberately not part of the default gate and does not fail the workflow
+  # while it has no track record: a red run there is a bug report, not a merge
+  # blocker.
+  forge:
+    name: Forge (trial)
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || (contains(github.event.pull_request.labels.*.name, 'ci:forge') && (github.event.action != 'labeled' || github.event.label.name == 'ci:forge')) }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop -c forge doctor
+      - run: nix develop -c forge build
+      - run: nix develop -c forge nextest run --no-fail-fast
