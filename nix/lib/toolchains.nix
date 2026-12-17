@@ -11,6 +11,7 @@ let
 
   nodeToolchain = crucible.lib.${pkgs.stdenv.hostPlatform.system}.node.fromPackageJson {
     file = ../../package.json;
+    packageManager = "pnpm@12";
   };
 in
 {

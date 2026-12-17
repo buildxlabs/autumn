@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795253505,
-        "narHash": "sha256-1KRK0aeF53gm7pN68H0eQToAq4l6BasUjZnKObWLhGE=",
+        "lastModified": 1797508869,
+        "narHash": "sha256-R4+wwwu85S/wE4cOf6sKfS/ExUTWxBDihnubZBPRvf8=",
         "owner": "kiyors",
         "repo": "crucible",
-        "rev": "0dd0da426d50d8f57fd87c743c0d0732b857d5cc",
+        "rev": "45c74c09c428e45fb79e7f76fd9d5e6f88411dac",
         "type": "github"
       },
       "original": {

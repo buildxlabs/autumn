@@ -6,19 +6,13 @@
   ...
 }:
 let
-  systems = import ./lib/systems.nix {
-    inherit (nixpkgs) lib;
-    inherit nixpkgs;
-  };
-
-  inherit (systems) forEachSupportedSystem;
-
   # Shared per-system inputs, so no output file has to re-derive them.
   perSystem =
     f:
-    forEachSupportedSystem (
-      { pkgs, system }:
+    crucible.lib.forAllSystems (
+      system:
       let
+        pkgs = nixpkgs.legacyPackages.${system};
         toolchains = import ./lib/toolchains.nix {
           inherit pkgs crucible rust-manifest;
         };
@@ -26,9 +20,8 @@ let
         repoRoot = self;
         # Experimental: Forge is a drop-in `cargo` with its own codegen backend,
         # wrapped around the same stock 1.100.1 toolchain the shell uses.
-        forge = import ./lib/forge.nix {
-          inherit pkgs;
-          rustToolchain = toolchains.rustToolchain.stock;
+        forge = crucible.lib.${system}.rust.forge {
+          toolchain = toolchains.rustToolchain;
         };
       in
       f {
@@ -44,7 +37,7 @@ let
     );
 in
 {
-  formatter = forEachSupportedSystem ({ pkgs, ... }: pkgs.nixfmt);
+  formatter = crucible.lib.forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
 
   overlays.default =
     final: prev:
@@ -63,6 +56,7 @@ in
   devShells = perSystem (
     {
       pkgs,
+      system,
       toolchains,
       nodeToolchain,
       forge,
@@ -71,6 +65,7 @@ in
     {
       default = import ./devshells/default.nix {
         inherit pkgs nodeToolchain forge;
+        crucibleLib = crucible.lib.${system};
         # The channel's own cargo, not the huacnlee fork: the fork forces one
         # build directory under ~/.cargo/targets for every worktree, and
         # parallel builds in separate worktrees deadlocked on its locks. Stock
