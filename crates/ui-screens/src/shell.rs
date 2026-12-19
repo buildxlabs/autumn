@@ -5971,6 +5971,89 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn installed_search_filters_by_name_and_id_and_can_be_cleared(cx: &mut TestAppContext) {
+        use domain::ExtensionId;
+        use ui_state::test_support::ExtensionServices;
+
+        let subsplease = ui_state::ExtensionSummary::new(
+            ExtensionId::new("subsplease"),
+            "SubsPlease".to_owned(),
+            "1.0.0".to_owned(),
+            "luau".to_owned(),
+        );
+        let nyaa = ui_state::ExtensionSummary::new(
+            ExtensionId::new("nyaa"),
+            "Nyaa Torrents".to_owned(),
+            "1.0.0".to_owned(),
+            "luau".to_owned(),
+        );
+        let services = ExtensionServices::new(vec![subsplease, nyaa]);
+        let (shell, _, _runtime) = open_installed(cx, &services);
+
+        shell.act(cx, |window, _| {
+            assert!(window.try_find("extensions-installed-search").is_some());
+            assert!(window.try_find("extension-row-subsplease").is_some());
+            assert!(window.try_find("extension-row-nyaa").is_some());
+        });
+
+        type_in_field(&shell, cx, "extensions-installed-search", "SUBS");
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("extension-row-subsplease").is_some(),
+                "name matches case-insensitively"
+            );
+            assert!(
+                window.try_find("extension-row-nyaa").is_none(),
+                "a non-matching row is hidden"
+            );
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| text.text() == "2"),
+                "the tab pill still counts both installed extensions"
+            );
+        });
+
+        type_in_field(&shell, cx, "extensions-installed-search", "nyaa");
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("extension-row-nyaa").is_some(),
+                "the slug matches even when it is not the display name"
+            );
+            assert!(window.try_find("extension-row-subsplease").is_none());
+        });
+
+        type_in_field(&shell, cx, "extensions-installed-search", "zzz");
+        shell.act(cx, |window, _| {
+            assert!(window.try_find("extensions-installed-no-match").is_some());
+            assert!(
+                window.try_find("extensions-updates-toolbar").is_some(),
+                "the update toolbar stays available while rows are filtered out"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.text() == "No installed extensions match “zzz”"),
+                "the no-match message names the search"
+            );
+            assert!(
+                window
+                    .try_find("extensions-installed-clear-search")
+                    .is_some(),
+                "the clear action is available"
+            );
+        });
+
+        shell.click(cx, "extensions-installed-clear-search");
+        shell.act(cx, |window, _| {
+            assert!(window.try_find("extensions-installed-no-match").is_none());
+            assert!(window.try_find("extension-row-subsplease").is_some());
+            assert!(window.try_find("extension-row-nyaa").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
     fn installed_can_enable_and_confirm_remove_from_the_row_menu(cx: &mut TestAppContext) {
         use domain::ExtensionId;
         use ui_state::test_support::{ExtensionCommand, ExtensionServices};

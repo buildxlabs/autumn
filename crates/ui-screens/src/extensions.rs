@@ -30,7 +30,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, WindowExt,
         button::{Button, ButtonVariants},
         dialog::Dialog,
-        input::{InputEvent, InputState},
+        input::{Input, InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
         notification::Notification,
@@ -46,9 +46,12 @@ use crate::AppShell;
 pub(crate) struct ExtensionsUi {
     /// Search input on the Marketplace tab.
     pub(crate) marketplace_search: Entity<InputState>,
+    /// Search input on the Installed tab.
+    pub(crate) installed_search: Entity<InputState>,
     /// Selected repository filter URL, or `None` for all shown repositories.
     pub(crate) marketplace_repo_filter: Option<String>,
     _search_events: Subscription,
+    _installed_search_events: Subscription,
 }
 
 impl std::fmt::Debug for ExtensionsUi {
@@ -64,15 +67,24 @@ impl ExtensionsUi {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let marketplace_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search extensions…"));
+        let installed_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search installed extensions…"));
         let search_events = cx.subscribe(&marketplace_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let installed_search_events = cx.subscribe(&installed_search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
         Self {
             marketplace_search,
+            installed_search,
             marketplace_repo_filter: None,
             _search_events: search_events,
+            _installed_search_events: installed_search_events,
         }
     }
 
@@ -114,7 +126,9 @@ pub(crate) fn render(
     let colors = cx.theme().colors;
 
     let body = match tab {
-        ExtensionsTab::Installed => render_installed(store, expanded, shell, cx).into_any_element(),
+        ExtensionsTab::Installed => {
+            render_installed(store, ui, expanded, shell, cx).into_any_element()
+        }
         ExtensionsTab::Marketplace => marketplace::render(store, ui, shell, cx).into_any_element(),
         ExtensionsTab::Repositories => repositories::render(store, cx).into_any_element(),
         ExtensionsTab::Playground => playground::render(playground, window, cx).into_any_element(),
@@ -285,6 +299,7 @@ fn tab_key(tab: ExtensionsTab) -> &'static str {
 /// empty state.
 fn render_installed(
     store: &Entity<ExtensionsStore>,
+    ui: &Entity<ExtensionsUi>,
     expanded: &HashSet<ExtensionId>,
     shell: &WeakEntity<AppShell>,
     cx: &mut Context<'_, AppShell>,
@@ -309,32 +324,73 @@ fn render_installed(
         return empty_state(store, shell, cx).into_any_element();
     }
 
-    // Snapshot the sorted ids, then render; reading `cx` again per row.
+    let installed_search = ui.read(cx).installed_search.clone();
+    let query = installed_search.read(cx).value().trim().to_lowercase();
+
+    // Snapshot the sorted, filtered ids, then render; reading `cx` again per row.
+    // The tab's count pill keeps the total, so filtering never changes it.
     let ordered: Vec<ExtensionId> = {
         let data = store.read(cx);
         data.sorted_installed()
             .iter()
+            .filter(|summary| {
+                query.is_empty()
+                    || summary.name.to_lowercase().contains(&query)
+                    || summary.id.as_str().to_lowercase().contains(&query)
+            })
             .map(|summary| summary.id.clone())
             .collect()
     };
+
+    let search = div().child(
+        Input::new(&installed_search)
+            .id("extensions-installed-search")
+            .aria_label("Search installed extensions"),
+    );
 
     let mut list = div()
         .flex()
         .flex_col()
         .gap_2()
+        .child(search)
         .child(render_updates_toolbar(store, last_check, checking, &colors));
 
     if !offers.is_empty() {
         list = list.child(render_updates_banner(store, offers, &colors));
     }
 
-    for id in ordered {
-        let summary = {
-            let data = store.read(cx);
-            data.extension(&id).cloned()
-        };
-        if let Some(summary) = summary {
-            list = list.child(render_row(store, &summary, expanded, shell, cx));
+    if ordered.is_empty() {
+        let clear_search = installed_search;
+        let ui_for_clear = ui.clone();
+        list = list.child(
+            div()
+                .id("extensions-installed-no-match")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    Label::new(format!("No installed extensions match “{query}”"))
+                        .text_color(colors.muted_foreground),
+                )
+                .child(
+                    Button::new("extensions-installed-clear-search")
+                        .label("Clear search")
+                        .on_click(move |_, window, cx| {
+                            clear_search.update(cx, |input, cx| input.set_value("", window, cx));
+                            ui_for_clear.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+                .test_support(),
+        );
+    } else {
+        for id in ordered {
+            let summary = {
+                let data = store.read(cx);
+                data.extension(&id).cloned()
+            };
+            if let Some(summary) = summary {
+                list = list.child(render_row(store, &summary, expanded, shell, cx));
+            }
         }
     }
     list.into_any_element()
