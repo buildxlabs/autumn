@@ -1,8 +1,9 @@
 # Seanime UI/UX learning pass — prioritized improvements for Autumn
 
-Seanime is AGPL-3.0. Everything below is **behavior and ideas only**: no code,
-CSS, strings or assets from Seanime were copied into Autumn. Autumn stays
-GPL-3.0-only.
+Seanime is AGPL-3.0. Autumn adopts **behavior and ideas only**: no Seanime
+code, CSS or asset was copied into Autumn's implementation. Where the audit
+quotes an observed UI label, it is evidence, not a string to port. Autumn
+stays GPL-3.0-only.
 
 ## How this was inspected
 
@@ -18,40 +19,12 @@ GPL-3.0-only.
   `docs/research/seanime-complete-master-feature-list-backend-ui-ux.md`.
 - A second pass on 2026-12-19 **did** render the live app through this thread's
   preview browser. Screenshots were captured to the session's browser-artifact
-  directory (not into the repo, and not copied into Autumn). That pass is
-  recorded as **[visual] = VISUALLY CONFIRMED** below. Seanime is AGPL-3.0:
-  only behavior, layout and interaction ideas were observed; no code, CSS,
-  strings or assets were copied.
+  directory, not into the repo. Rendered observations carry
+  **[visual] = VISUALLY CONFIRMED**; Autumn's implementation was read from the
+  checkout and is not claimed as visually confirmed.
 - Evidence legend: **[visual]** = rendered screenshot/snapshot of the live app;
   **[asset]** (ASSET-DERIVED) = string/class/token in the shipped JS/CSS;
-  **[research]** (RESEARCH-ONLY) = in the repo's spec but not re-verified;
-  **[inferred]** = reasoned from those, not confirmed visually.
-
-### Visually confirmed screen pass (2026-12-19)
-
-The preview browser rendered these screens at 1280×800. Every row is
-**[visual] = VISUALLY CONFIRMED**; the Autumn column was read from
-`crates/ui-screens`, `ui-components`, `ui-state` and `ui-theme` in this
-checkout. Nothing here is a claim about a screen that was not rendered.
-
-| Screen                  | What Seanime actually renders **[visual]**                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Autumn today                                                                                                                                                                           | Concrete gap                                                                                                                                                      |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Home / Discover         | Full-bleed animated banner with slide ticks; 320×500 poster + title/genres/score/12-episode count/long synopsis/Preview; floating bottom-right **Scan** pill plus an icon-only settings button; "Your home screen is empty" with a single "Scan your anime library" CTA; "Trending Right Now" genre pills and a hidden-scrollbar poster rail. On card hover the poster expands into a popup with `0/12`, studio subtitle, season/format and a full-width **Watch** button, plus `+` and heart-score pills. | `home.rs` has a toolbar with Scan and Scan Summaries, widgets and a carousel; `media_card.rs` has a hover popup with title/detail and "Open details", and a progress pill on the card. | The popup is informational, not actionable: no **Watch**/`x of y` progress in the hover popup. No single obvious "customize this dashboard" control next to Scan. |
-| Schedule                | "Release schedule" + "Based on your anime list"; a month calendar with Mon–Sun header, prev/next arrows, a gear, and today circled in white.                                                                                                                                                                                                                                                                                                                                                               | `schedule.rs` compact airing timeline (#383), no month grid.                                                                                                                           | Explicit empty-day copy and a local-time label are still missing; keep the timeline layout (#383).                                                                |
-| Advanced Search         | "Discover series", "Highest rated shows"; pill filters: Anime, Highest score, All genres/tags/formats/seasons, Timeless, All statuses/scores, Adult.                                                                                                                                                                                                                                                                                                                                                       | `search.rs` + `search_catalog.rs` with filters and shared EmptyState (#387)                                                                                                            | Filter row is present; no new work.                                                                                                                               |
-| My Lists                | Anime/Manga switch, "All lists", genres/tags/sort/format/status/season/Timeless/Adult filters.                                                                                                                                                                                                                                                                                                                                                                                                             | `lists.rs`, `lists_source.rs` with status tabs and quick editor.                                                                                                                       | Status tabs exist; no evidence of a distinct styled empty state for an empty list.                                                                                |
-| Entry / detail          | Banner + poster, `0/12` progress, score, studio, broadcast season, synopsis, Trailer and "Download batch / 12 episodes"; sections "Local library", "Torrent streaming", "Auto-select", twelve episode rows with titles and descriptions, then Characters / Relations / Recommendations.                                                                                                                                                                                                                    | `entry.rs` with tabs and redesigned detail (#356); `entry_library.rs`, `entry_torrent.rs`.                                                                                             | Add a batch-download affordance next to the stream actions; ensure source tabs expose the same vocabulary.                                                        |
-| Torrent list / client   | "Active torrents" + "See torrents currently being downloaded or seeded" and a "qBittorrent Web UI" button; no per-row controls in this empty session.                                                                                                                                                                                                                                                                                                                                                      | `torrents.rs` rows with pause/resume, copy magnet, remove, match & play; ad-hoc "No downloads" label.                                                                                  | The empty state is plain text, not the shared `EmptyState` with a title, why, and next action.                                                                    |
-| Debrid                  | Centered illustration + "Debrid not enabled" + "Debrid service is not enabled or configured" — a full-screen instructive state.                                                                                                                                                                                                                                                                                                                                                                            | Phase 5 screen not yet built; `entry.rs` hides stream actions until a source exists (#372).                                                                                            | When built, replace inert controls with the instructive state.                                                                                                    |
-| Auto Downloader         | "Rules / Profiles / Queue / Settings" tabs; amber warning banner "The auto downloader is currently disabled. Enable it here."; "+ New Rule", "Check RSS feed", "No rules".                                                                                                                                                                                                                                                                                                                                 | Phase 6 screen not yet built.                                                                                                                                                          | Queue must distinguish automatic vs "manual action required" (#P1-15).                                                                                            |
-| Scan Summaries          | "Scan summaries" + "View the logs of your latest scans" + "No scan summaries available".                                                                                                                                                                                                                                                                                                                                                                                                                   | `scan_summaries.rs` master/detail with a bare "No scan has run yet" label.                                                                                                             | Same shared-empty-state gap as Downloads.                                                                                                                         |
-| Extensions              | Installed / Marketplace tabs, "Check for updates" and "Add extensions", grouped sections "Anime torrents", "Manga", "Online streaming" with per-extension description, version, author and language tags; rail badge shows red `1`.                                                                                                                                                                                                                                                                        | `extensions.rs` tabs and search (#389/#393), per-extension detail and update review; semantic rail badge tones (#388).                                                                 | Installed list has no category grouping or installed-level bulk actions beyond update check.                                                                      |
-| Settings                | Vertical tab rail (App, User Interface, Library, Playback, … Logs & Cache) and a persistent **Save** button; "General app settings", grouped sections, version line and "Open Data directory", "Record an issue".                                                                                                                                                                                                                                                                                          | `shell/settings.rs` with an icon sidebar (#362) and per-tab save callbacks.                                                                                                            | No unsaved-changes signal that survives tab switches; sticky Save affordance differs.                                                                             |
-| Sync / Offline          | "Not authenticated — This feature is only available for authenticated users."                                                                                                                                                                                                                                                                                                                                                                                                                              | Phase 8; rail item exists.                                                                                                                                                             | When built, use an explicit prerequisite state instead of a dead screen.                                                                                          |
-| Custom Sources          | "Select a source", Anime, "Search titles…", "Select a source to view its content".                                                                                                                                                                                                                                                                                                                                                                                                                         | Phase 8.                                                                                                                                                                               | When built, show the same empty-prompt state.                                                                                                                     |
-| Command palette         | Centered dialog, input "Type a command or input...", `Navigation` section containing **Go back** and **Go forward**, dimmed background.                                                                                                                                                                                                                                                                                                                                                                    | `palette.rs` with slash modes, routes, search; placeholder "Go to a page, or type / for search modes"; no back/forward entries (grep: no "Go back").                                   | Add a grouped Navigation section with router back/forward entries and a clearer input hint; use our own wording, not Seanime's.                                   |
-| Sidebar / rail          | 80px icon rail; hover shows a tooltip label ("Schedule"); icons highlight; extensions badge is a red `1`; bottom group has extensions, offline, settings, avatar.                                                                                                                                                                                                                                                                                                                                          | `rail.rs` with hover-expand, semantic badge tones (#388), More overflow.                                                                                                               | No new work for the rail itself; keep the semantic tones.                                                                                                         |
-| Badges, colors, spacing | `#070707` canvas, `#0B0B0B` paper, hairline borders, `#6152DF` accent, 8px radii, white progress/score pills, purple streaming badges; generous 24–32px page padding.                                                                                                                                                                                                                                                                                                                                      | Same tokens (ARCHITECTURE §5, purple accent #384).                                                                                                                                     | No palette work; the gap is interaction layers, not color.                                                                                                        |
+  **[research]** (RESEARCH-ONLY) = in the repo's spec but not re-verified.
 
 ### Screen → chunk map (for reviewers)
 
@@ -91,10 +64,11 @@ reflect that.
 
 ## Visually confirmed screen pass (2026-12-19)
 
-The preview browser rendered `http://localhost:43211/` at 1280×800. Every row
-below is **[visual]** — a rendered screenshot or accessibility snapshot, not an
-asset guess. Screenshots live in the session's browser-artifacts directory;
-none were copied into the repo. Screen-by-screen observations:
+The preview browser rendered `http://localhost:43211/` at 1280×800. Every
+Seanime column below is **[visual]** — a rendered screenshot or accessibility
+snapshot, not an asset guess. The Autumn column was read from the checkout at
+`ab52fef` and is not a visual claim. Screenshots live in the session's
+browser-artifacts directory; none were copied into the repo.
 
 | Screen                   | What is actually on screen                                                                                                                                                                                                                                                                                                                                      | Concrete Autumn gap                                                                                                                                                 |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -104,26 +78,48 @@ none were copied into the repo. Screen-by-screen observations:
 | My Lists                 | Anime/Manga toggle and 8 pill filters above the grid. **[visual]**                                                                                                                                                                                                                                                                                              | Autumn's Lists has status tabs and quick edit; the filter-pill vocabulary is thinner.                                                                               |
 | Schedule                 | Month calendar titled **December 2026**, Mon–Sun columns, "Based on your anime list", month arrows and a settings gear; the current day is a filled white circle; empty days are truly empty. **[visual]**                                                                                                                                                      | #383 shipped a compact timeline; it should add explicit empty-day copy and a local-time/week-start label.                                                           |
 | Entry / detail           | Banner with cover, title, studio, score, total episodes, synopsis, **Trailer** and **Download batch / 12 episodes**; sections **Local library**, **Torrent streaming**, **Auto-select**, 12 episode rows, then Characters / Relations / Recommendations. **[visual]**                                                                                           | Autumn's detail redesign (#356) has the header and tabs; the one-click batch action and per-source section headings are weaker.                                     |
-| Library / Scan Summaries | "Scan summaries", "View the logs of your latest scans", **"No scan summaries available"**. **[visual]**                                                                                                                                                                                                                                                         | Autumn's Scan Summaries uses a bare "No scan has run yet" label, not the shared `EmptyState` with a next action.                                                    |
-| Torrent list / client    | "Active torrents", "See torrents currently being downloaded or seeded", **qBittorrent Web UI** button; when empty, no rows. **[visual]**                                                                                                                                                                                                                        | Autumn's Downloads renders ad-hoc "No downloads" text instead of the shared `EmptyState`.                                                                           |
+| Library / Scan Summaries | "Scan summaries", "View the logs of your latest scans", **"No scan summaries available"**. **[visual]**                                                                                                                                                                                                                                                         | At `ab52fef`, Scan Summaries used a bare "No scan has run yet" label; #398 now uses the shared `EmptyState`.                                                        |
+| Torrent list / client    | "Active torrents", "See torrents currently being downloaded or seeded", **qBittorrent Web UI** button; when empty, no rows. **[visual]**                                                                                                                                                                                                                        | At `ab52fef`, Downloads used ad-hoc "No downloads" text; #398 now uses the shared `EmptyState`.                                                                     |
 | Debrid                   | Centered illustration, **"Debrid not enabled"** and "Debrid service is not enabled or configured" — a teaching empty state, not inert controls. **[visual]**                                                                                                                                                                                                    | #372 already hides stream actions; the Debrid dashboard's empty state should use the same two-line pattern.                                                         |
 | Auto-downloader          | Rules / Profiles / Queue / Settings tabs, an amber **"The auto downloader is currently disabled. Enable it here."** banner, **New Rule**, **Check RSS feed** and **"No rules"**. **[visual]**                                                                                                                                                                   | Autumn's Phase 6 screen should carry the disabled banner with a direct link and an explicit queue "manual action required" state.                                   |
 | Extensions               | Installed / Marketplace tabs; **Check for updates** and **Add extensions**; installed providers grouped under **Anime torrents**, **Manga**, **Online streaming** with name, description, version and author; a red **1** badge on the rail item. **[visual]**                                                                                                  | Autumn has the tabs and #393's installed search; it does not yet group installed providers by category or show bulk-update affordances in the header.               |
 | Settings                 | A vertical 17-item tab rail, version/platform line, and a persistent **Save** button at the bottom of the page. **[visual]**                                                                                                                                                                                                                                    | Autumn has the icon sidebar (#362) but no unsaved-changes signal or sticky save affordance.                                                                         |
 | Offline / Sync           | **"Not authenticated"** / "This feature is only available for authenticated users." **[visual]**                                                                                                                                                                                                                                                                | Autumn's Sync screen should use the same "why + what to do" empty-state shape for account-free users.                                                               |
 | Custom sources           | Source dropdown, Anime filter, title search, **"Select a source to view its content"**. **[visual]**                                                                                                                                                                                                                                                            | Autumn's Phase 8 Custom Sources screen should mirror the select-then-search flow.                                                                                   |
-| Command palette          | Centered dialog, input **"Type a command or input..."**, **Navigation** group with **Go back** / **Go forward**. **[visual]**                                                                                                                                                                                                                                   | Autumn's palette has a flat ungrouped list and no Back/Forward commands.                                                                                            |
+| Command palette          | Centered dialog, input **"Type a command or input..."**, **Navigation** group with **Go back** / **Go forward**. **[visual]**                                                                                                                                                                                                                                   | At `ab52fef`, Autumn's palette was a flat list without Back/Forward; PR #399 adds the group.                                                                        |
 | Rail / badges            | 80px icon rail; hovering an icon shows a dark tooltip ("Schedule"); extensions carries a red count badge; the bottom system group is pin-separated. **[visual]**                                                                                                                                                                                                | #391 added semantic tones; the tooltip and badge placement are the current target.                                                                                  |
 
-Nothing above was copied verbatim into Autumn: strings, layout ideas and
-interaction patterns were observed only. The "no browser attached" note in the
-first pass remains true for `browser.tabs.list`; the visual pass used the
-thread's preview browser instead.
+Nothing in Autumn's implementation was copied verbatim from Seanime: strings,
+layout ideas and interaction patterns were observed only. The "no browser
+attached" note in the first pass remains true for `browser.tabs.list`; the
+visual pass used the thread's preview browser instead.
 
 ## Prioritized improvements
 
 Priority: **P0** = high value / low risk, adopt soon; **P1** = meaningful, plan
 into the relevant phase; **P2** = polish, opportunistic.
+
+### P0-21 — Shared, actionable empty states on Downloads and Scan Summaries
+
+- **Seanime behavior:** "No active torrents" and "No scan summaries available"
+  are full, centered states with a clear reason and the control that fixes
+  them. **[visual]**
+- **Autumn state at `ab52fef`:** `torrents.rs` rendered a bare "No downloads"
+  label; `scan_summaries.rs` rendered a bare "No scan has run yet" label. The
+  shared `EmptyState` existed but only Search used it (code observation).
+- **Status:** shipped in PR #398 / issue #394.
+- **Autumn screens:** `crates/ui-screens/src/torrents.rs`,
+  `crates/ui-screens/src/scan_summaries.rs`, `crates/ui-components/src/empty_state.rs`.
+
+### P1-22 — Command palette: grouped Navigation actions and clearer hint
+
+- **Seanime behavior:** the palette opens as a centered dialog with a single
+  input and a `Navigation` group offering Go back and Go forward. **[visual]**
+- **Autumn state at `ab52fef`:** `palette.rs` listed routes and slash modes but
+  had no Back/Forward entries (code observation).
+- **Status:** proposed in PR #399 / issue #395.
+- **Autumn screens:** `crates/ui-screens/src/palette.rs`,
+  `crates/ui-state/src/router.rs`, `crates/ui-screens/src/shell.rs`.
 
 ---
 
@@ -382,41 +378,13 @@ into the relevant phase; **P2** = polish, opportunistic.
   white bar, Settings sidebar, Account page, local-files popup, purple accent,
   card pills/hover), plus open #320 and #278.
 
-## New items derived from the visual pass
-
-These refine the list above; both are bounded UI-only changes.
-
-### P0-21 — Shared, actionable empty states on Downloads and Scan Summaries
-
-- **Seanime behavior:** "No active torrents" and "No scan summaries available"
-  are full, centered states with a clear reason and the control that fixes
-  them. **[visual]**
-- **Autumn today:** `torrents.rs` renders a bare "No downloads" label;
-  `scan_summaries.rs` renders a bare "No scan has run yet" label in the detail
-  pane. The shared `ui_components::EmptyState` already exists and is used by
-  Search. **[visual]**
-- **Why:** account-free first-run users meet these screens first; a blank
-  region reads as a broken app.
-- **Autumn screens:** `crates/ui-screens/src/torrents.rs`,
-  `crates/ui-screens/src/scan_summaries.rs`, `crates/ui-components/src/empty_state.rs`.
-
-### P1-22 — Command palette: grouped Navigation actions and clearer hint
-
-- **Seanime behavior:** the palette opens as a centered dialog with a single
-  input and a `Navigation` group offering Go back and Go forward. **[visual]**
-- **Autumn today:** `palette.rs` lists routes and slash modes but has no
-  back/forward entries, and its placeholder only mentions `/`. **[visual]**
-- **Why:** the keybindings exist (`cmd-[`/`cmd-]`), but the palette — the
-  discoverable entry point — does not expose them.
-- **Autumn screens:** `crates/ui-screens/src/palette.rs`,
-  `crates/ui-state/src/router.rs`, `crates/ui-screens/src/shell.rs`.
-
 ## Note on what could not be confirmed
 
 The first pass could not verify hover animations, exact spacing, z-order and
 rendered badge colors because the browser was not attached. The second pass
-did visually confirm the screens in the table above, including the hover card,
-the red rail badge, the empty states and the palette dialog. It did **not**
-verify toast animations, exact transition timings, or any screen that needs an
-authenticated account (Sync, Debrid transfers, online streams). Those stay
-**[asset]/[research]** and are labelled as such.
+did visually confirm the Seanime column of every screen in the table above,
+including the hover card, the red rail badge, the empty states and the palette
+dialog. It did **not** verify toast animations, exact transition timings, the
+authenticated Sync state, Debrid transfers or online streams. The
+unauthenticated Sync page ("Not authenticated") _was_ rendered; only its
+signed-in flows remain **[asset]/[research]**.
