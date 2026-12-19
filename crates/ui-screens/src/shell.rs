@@ -4666,10 +4666,10 @@ mod tests {
         assert_eq!(shell.route(cx), Route::Torrents, "the rail still opens it");
         shell.act(cx, |window, _| {
             assert!(
-                has_text(window, "No downloads"),
-                "the empty state uses the new label"
+                has_text(window, "No active torrents"),
+                "the empty state uses the shared widget's title"
             );
-            assert!(!has_text(window, "No torrents"), "the old label is gone");
+            assert!(!has_text(window, "No downloads"), "the old label is gone");
         });
     }
 
