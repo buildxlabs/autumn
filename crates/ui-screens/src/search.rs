@@ -17,7 +17,7 @@ use gpui_kit::{
     div,
 };
 use metadata::AniList;
-use ui_components::{MediaCardView, MediaFormat, PosterGrid};
+use ui_components::{EmptyState, MediaCardView, MediaFormat, PosterGrid};
 use ui_state::{
     RestoredPage, SearchFilters, SearchFormat, SearchSeason, SearchSession, SearchSort,
     SearchStatus, bridge,
@@ -391,6 +391,15 @@ impl SearchScreen {
         }));
     }
 
+    /// Whether a committed search returned no results and no request or error
+    /// currently owns the screen.
+    fn shows_no_results(&self) -> bool {
+        self.session.page() > 0
+            && self.session.results().is_empty()
+            && !self.in_flight
+            && self.error.is_none()
+    }
+
     /// Test seam: the result grid, so a test can fire a card's Open action.
     #[cfg(test)]
     pub(crate) fn grid_entity(&self) -> Entity<PosterGrid> {
@@ -755,17 +764,36 @@ impl Render for SearchScreen {
                     .child(error.clone())
                     .test_support()
             }))
-            .child(div().flex_1().min_h_0().child(self.grid.clone()))
+            .child(if self.shows_no_results() {
+                EmptyState::new("search-empty", "No results")
+                    .description("Try a different search or change your filters.")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.grid.clone())
+                    .into_any_element()
+            })
             .test_support()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use domain::MediaKind;
-    use ui_state::{SearchFilters, SearchFormat};
+    use std::time::Duration;
 
-    use super::{anime_only, next_format};
+    use axum::{Json, Router, routing::post};
+    use domain::MediaKind;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
+        point, px, size, test::TestWindowExt,
+    };
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use ui_state::{SearchFilters, SearchFormat, bridge};
+
+    use super::{SearchScreen, anime_only, next_format};
 
     #[test]
     fn a_restored_manga_filter_set_becomes_anime_only() {
@@ -807,6 +835,184 @@ mod tests {
                 SearchFormat::Ona,
                 SearchFormat::Music,
             ]
+        );
+    }
+
+    /// A Search screen talking to a loopback AniList that answers every
+    /// request immediately: `frieren` returns one card, anything else none.
+    struct SearchHarness {
+        window: AnyWindowHandle,
+        screen: Entity<SearchScreen>,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl SearchHarness {
+        fn open(cx: &mut TestAppContext) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .build()
+                .expect("test runtime");
+            let fixture: Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "{}/../metadata/tests/fixtures/search_frieren.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .expect("fixture"),
+            )
+            .expect("valid JSON");
+            let first = fixture
+                .pointer("/data/Page/media/0")
+                .cloned()
+                .expect("fixture has a result");
+            let app = Router::new().route(
+                "/",
+                post(move |Json(request): Json<Value>| {
+                    let first = first.clone();
+                    async move {
+                        let search = request
+                            .pointer("/variables/search")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let media = if search == "frieren" {
+                            vec![first]
+                        } else {
+                            Vec::new()
+                        };
+                        Json(json!({
+                            "data": {"Page": {
+                                "pageInfo": {"hasNextPage": false},
+                                "media": media,
+                            }}
+                        }))
+                    }
+                }),
+            );
+            let listener = runtime
+                .block_on(TcpListener::bind("127.0.0.1:0"))
+                .expect("bind");
+            let address = listener.local_addr().expect("address");
+            runtime.spawn(async move { axum::serve(listener, app).await.expect("serve") });
+
+            let http = net::Client::builder()
+                .max_retries(0)
+                .build()
+                .expect("client");
+            let anilist = metadata::AniList::with_endpoint(http, format!("http://{address}/"));
+            cx.executor().allow_parking();
+            let (window, screen) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                ui_theme::init(cx);
+                bridge::init(cx, runtime.handle().clone());
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(1280.), px(800.)),
+                    })),
+                    ..WindowOptions::default()
+                };
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    SearchScreen::new(SearchFilters::EMPTY, anilist, window, cx)
+                })
+                .expect("open window")
+            });
+            Self {
+                window,
+                screen,
+                _runtime: runtime,
+            }
+        }
+
+        fn with_window<R>(
+            &self,
+            cx: &mut TestAppContext,
+            f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> R,
+        ) -> R {
+            cx.update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx)
+            })
+            .expect("search window")
+        }
+
+        fn shows_no_results(&self, cx: &mut TestAppContext) -> bool {
+            self.with_window(cx, |window, _| {
+                window
+                    .try_find("search-empty")
+                    .is_some_and(|element| element.visible())
+            })
+        }
+
+        fn texts(&self, cx: &mut TestAppContext) -> Vec<String> {
+            self.with_window(cx, |window, _| {
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .filter(|entry| entry.visible())
+                    .map(|entry| entry.text().to_string())
+                    .collect()
+            })
+        }
+
+        fn settle(&self, cx: &mut TestAppContext) {
+            cx.executor().allow_parking();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(20));
+                cx.run_until_parked();
+                self.with_window(cx, |_, _| {});
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn committed_empty_results_show_no_results_only_when_idle(cx: &mut TestAppContext) {
+        let harness = SearchHarness::open(cx);
+
+        harness.screen.update(cx, |screen, cx| {
+            screen.set_filters(SearchFilters::EMPTY, cx);
+        });
+        assert!(
+            !harness.shows_no_results(cx),
+            "the initial load suppresses the empty state"
+        );
+        harness.settle(cx);
+        assert!(
+            harness.shows_no_results(cx),
+            "an empty committed search shows its empty state"
+        );
+        let texts = harness.texts(cx);
+        assert!(
+            texts.iter().any(|text| text == "No results"),
+            "the title is exact: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("filters")),
+            "the description suggests changing filters: {texts:?}"
+        );
+
+        harness.screen.update(cx, |screen, cx| {
+            screen.set_filters(
+                SearchFilters {
+                    query: Some("frieren".to_owned()),
+                    ..SearchFilters::EMPTY
+                },
+                cx,
+            );
+        });
+        assert!(
+            !harness.shows_no_results(cx),
+            "a fetch in flight suppresses the empty state"
+        );
+        harness.settle(cx);
+        assert!(
+            !harness.shows_no_results(cx),
+            "results appearing remove the empty state"
+        );
+        assert_eq!(
+            harness
+                .screen
+                .read_with(cx, |screen, _| screen.session.results().len()),
+            1,
+            "the second search returned one card"
         );
     }
 }
