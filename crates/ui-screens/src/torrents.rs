@@ -11,6 +11,7 @@ use gpui_kit::{
     component::{ActiveTheme, WindowExt, button::Button, label::Label},
     div, px,
 };
+use ui_components::EmptyState;
 use ui_state::{EntryTab, PlaybackStore, Route, TorrentStore};
 
 use crate::shell::AppShell;
@@ -34,20 +35,7 @@ pub(crate) fn render(
         .p_6()
         .bg(colors.background);
     if rows.is_empty() {
-        view = view.child(
-            div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(Label::new("No downloads").text_color(colors.foreground))
-                .child(
-                    Label::new("Downloads you stream or preload appear here while Autumn runs.")
-                        .text_color(colors.muted_foreground),
-                ),
-        );
+        view = view.child(downloads_empty());
     } else {
         view = view.children(
             rows.iter()
@@ -63,6 +51,12 @@ pub(crate) fn render(
         );
     }
     view
+}
+
+/// The empty Downloads view: a title, why it is empty, and no false action.
+fn downloads_empty() -> EmptyState {
+    EmptyState::new("torrents-empty", "No active torrents")
+        .description("Downloads you stream or preload appear here while Autumn runs.")
 }
 
 /// One infohash's row: info, live state and stats, then its actions.
@@ -330,7 +324,43 @@ fn speed(bytes_per_sec: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::speed;
+    use gpui_kit::{
+        Context, IntoElement, Render, TestAppContext, Window, base::test_support::texts,
+    };
+
+    use super::{downloads_empty, speed};
+
+    struct EmptyDownloads;
+
+    impl Render for EmptyDownloads {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            downloads_empty()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn empty_downloads_shows_a_title_and_why_it_is_empty(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_root, cx) = cx.add_window_view(|_, _| EmptyDownloads);
+        cx.update(|window, app| window.draw(app).clear(app));
+
+        let visible: Vec<String> = cx.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .map(|entry| entry.text().to_owned())
+                .collect()
+        });
+        assert!(
+            visible.iter().any(|text| text == "No active torrents"),
+            "the empty state names the screen: {visible:?}"
+        );
+        assert!(
+            visible
+                .iter()
+                .any(|text| text.contains("stream or preload")),
+            "the empty state explains how a row appears: {visible:?}"
+        );
+    }
 
     #[test]
     fn progress_is_a_whole_percentage_and_never_panics_on_empty_selection() {

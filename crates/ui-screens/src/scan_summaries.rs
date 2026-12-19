@@ -22,7 +22,8 @@ use gpui_kit::{
     div, px,
 };
 use metadata::{AniList, MediaSummary, PageRequest, SearchFilters};
-use ui_state::{LibraryMediaInfo, PendingEdit, ScanSummariesStore, bridge};
+use ui_components::EmptyState;
+use ui_state::{LibraryMediaInfo, PendingEdit, ScanSummariesStore, actions::ScanLibrary, bridge};
 
 use crate::palette_search::display_label;
 
@@ -283,11 +284,7 @@ impl Render for ScanSummariesScreen {
             .track_scroll(&self.scroll)
             .overflow_y_scrollbar()
             .child(selected.map_or_else(
-                || {
-                    Label::new("No scan has run yet")
-                        .text_color(colors.muted_foreground)
-                        .into_any_element()
-                },
+                || empty_state().into_any_element(),
                 |summary| {
                     let (media, pending) = self.store.read_with(cx, |store, _| {
                         (store.media().to_vec(), store.pending().clone())
@@ -319,6 +316,15 @@ impl Render for ScanSummariesScreen {
             )
             .child(detail)
     }
+}
+
+/// The empty Scan Summaries state, with a direct way to create one.
+fn empty_state() -> EmptyState {
+    EmptyState::new("scan-summaries-empty", "No scan summaries yet")
+        .description("Scan your library to see matched and unmatched files here.")
+        .action("Scan library", |_, window, cx| {
+            window.dispatch_action(Box::new(ScanLibrary), cx);
+        })
 }
 
 #[expect(
@@ -491,5 +497,51 @@ fn reason(reason: &UnmatchedReason) -> String {
         UnmatchedReason::Ignored => "ignored".to_owned(),
         UnmatchedReason::Shelved => "on a disconnected drive".to_owned(),
         _ => "unknown reason".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        Context, IntoElement, Render, TestAppContext, Window, base::test_support::texts,
+        test::TestWindowExt,
+    };
+
+    use super::empty_state;
+
+    struct EmptySummaries;
+
+    impl Render for EmptySummaries {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            empty_state()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn empty_summaries_explains_the_state_and_offers_a_scan(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_root, cx) = cx.add_window_view(|_, _| EmptySummaries);
+        cx.update(|window, app| window.draw(app).clear(app));
+
+        let visible: Vec<String> = cx.update(|window, _| {
+            texts(window)
+                .into_iter()
+                .map(|entry| entry.text().to_owned())
+                .collect()
+        });
+        assert!(
+            visible.iter().any(|text| text == "No scan summaries yet"),
+            "the empty state names the screen: {visible:?}"
+        );
+        assert!(
+            visible
+                .iter()
+                .any(|text| text.contains("Scan your library")),
+            "the empty state explains how to fill it: {visible:?}"
+        );
+        assert!(
+            cx.update(|window, _| window.try_find("scan-summaries-empty-action").is_some()),
+            "the empty state offers a scan action"
+        );
     }
 }
