@@ -1,7 +1,8 @@
 //! The command palette: route navigation and slash modes. See ARCHITECTURE §5.
 //!
 //! Search modes show Local platform list entries first, then AniList results.
-//! Rows are one ungrouped list, so a confirmed `IndexPath` is a row number.
+//! Navigate mode opens with a Navigation group for Back and Forward; its
+//! items are indexed by section and row.
 
 use db::Db;
 use domain::{ExtensionId, ListStatus, MediaKind};
@@ -11,7 +12,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme,
-        command::{Command, CommandItem, CommandState},
+        command::{Command, CommandGroup, CommandItem, CommandState},
         dialog::Cancel,
     },
     div,
@@ -166,6 +167,10 @@ impl Mode {
 /// One row of the palette.
 #[derive(Debug, Clone)]
 enum Entry {
+    /// Returns to the previous route, as the Back keybinding does.
+    GoBack,
+    /// Redoes the route undone by Back, as the Forward keybinding does.
+    GoForward,
     /// Navigates to the route.
     Route(Route),
     /// Switches to the mode.
@@ -202,6 +207,14 @@ enum Entry {
 impl Entry {
     fn item(self) -> CommandItem {
         match self {
+            Self::GoBack => CommandItem::new()
+                .label("Go back")
+                .icon(IconName::ChevronLeft)
+                .keywords(["back", "previous"]),
+            Self::GoForward => CommandItem::new()
+                .label("Go forward")
+                .icon(IconName::ChevronRight)
+                .keywords(["forward", "redo", "next"]),
             Self::Route(route) => CommandItem::new().label(title(&route)).icon(icon(&route)),
             Self::Mode(mode) => CommandItem::new()
                 .label(mode.command())
@@ -322,9 +335,36 @@ fn entries_for(
     (mode, rows)
 }
 
+/// Which history directions the router can restore. The shell supplies it
+/// when it opens the palette.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NavigationHistory {
+    /// Whether `GoBack` has a route to restore.
+    pub(crate) can_back: bool,
+    /// Whether `GoForward` has a route to redo.
+    pub(crate) can_forward: bool,
+}
+
+/// The Back and Forward actions, when the router has history in that
+/// direction. Only shown in Navigate mode with no slash command.
+fn navigation(history: NavigationHistory) -> Vec<Entry> {
+    let mut rows = Vec::new();
+    if history.can_back {
+        rows.push(Entry::GoBack);
+    }
+    if history.can_forward {
+        rows.push(Entry::GoForward);
+    }
+    rows
+}
+
 /// What the palette asks its host to do.
 #[derive(Debug, Clone)]
 pub(crate) enum PaletteEvent {
+    /// The user picked Back; the host restores the previous route.
+    GoBack,
+    /// The user picked Forward; the host redoes that route.
+    GoForward,
     /// The user picked a route; the host navigates and closes the palette.
     Navigate(Route),
     /// The user picked `/library scan`; the host starts one scan.
@@ -365,6 +405,9 @@ pub(crate) struct CommandPalette {
     local_load: Option<Task<()>>,
     /// Recent searches, most recent first, for the empty-query mode.
     history: Vec<String>,
+    /// Router history available when the palette opened, so stale entries
+    /// are never shown.
+    nav_history: NavigationHistory,
 }
 
 impl EventEmitter<PaletteEvent> for CommandPalette {}
@@ -382,6 +425,18 @@ impl CommandPalette {
             search: None,
             local_load: None,
             history: Vec::new(),
+            nav_history: NavigationHistory::default(),
+        }
+    }
+
+    /// Updates the route history the Navigation group may offer. Called by
+    /// the shell when it opens the palette, so the entries match that moment.
+    pub(crate) fn set_history(&mut self, history: NavigationHistory, cx: &mut Context<'_, Self>) {
+        if self.nav_history.can_back != history.can_back
+            || self.nav_history.can_forward != history.can_forward
+        {
+            self.nav_history = history;
+            cx.notify();
         }
     }
 
@@ -519,6 +574,8 @@ impl CommandPalette {
 
     fn confirm(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<'_, Self>) {
         match entry {
+            Entry::GoBack => cx.emit(PaletteEvent::GoBack),
+            Entry::GoForward => cx.emit(PaletteEvent::GoForward),
             Entry::Route(route) => cx.emit(PaletteEvent::Navigate(route)),
             Entry::Mode(mode) => self.open(mode, window, cx),
             // set_query fires the CommandState's on_query callback, which
@@ -583,20 +640,34 @@ impl Render for CommandPalette {
             &self.history,
             &extensions,
         );
+        let nav = if mode == Mode::Navigate && !query.starts_with('/') {
+            navigation(self.nav_history)
+        } else {
+            Vec::new()
+        };
         let on_query = cx.entity().downgrade();
         let on_confirm = cx.entity().downgrade();
         // The rows on screen, so a pick never lands in a newer query's list.
-        let picked = rows.clone();
+        // Ungrouped rows occupy section 0; the Navigation group is section 1.
+        let picked_rows = rows.clone();
+        let picked_nav = nav.clone();
+        let mut command = Command::new(&self.state).bordered(false);
+        if !nav.is_empty() {
+            command = command.group(
+                CommandGroup::new()
+                    .label("Navigation")
+                    .items(nav.into_iter().map(Entry::item)),
+            );
+        }
         div()
             .key_context(COMMAND_PALETTE)
             .capture_action(cx.listener(Self::cancel))
             .child(
-                Command::new(&self.state)
-                    .bordered(false)
+                command
                     .items(rows.into_iter().map(Entry::item))
                     // Search modes get their rows already matched (#63).
                     .filterable(mode == Mode::Navigate)
-                    .placeholder("Go to a page, or type / for search modes")
+                    .placeholder("Go to a page or action, or type / for search modes")
                     .empty(move |_, _, cx| empty_state(mode, cx))
                     .on_query(move |_, _, cx| {
                         if let Some(palette) = on_query.upgrade() {
@@ -604,7 +675,12 @@ impl Render for CommandPalette {
                         }
                     })
                     .on_confirm(move |index, window, cx| {
-                        let entry = picked.get(index.row).cloned();
+                        let entry = if index.section == 0 {
+                            picked_rows.get(index.row)
+                        } else {
+                            picked_nav.get(index.row)
+                        }
+                        .cloned();
                         if let (Some(entry), Some(palette)) = (entry, on_confirm.upgrade()) {
                             palette.update(cx, |palette, cx| palette.confirm(entry, window, cx));
                         }
@@ -646,7 +722,7 @@ mod tests {
     };
 
     use axum::{Json, Router, extract::State, routing::post};
-    use gpui_kit::{TestAppContext, WindowOptions};
+    use gpui_kit::{TestAppContext, WindowOptions, test::TestWindowExt};
     use serde_json::{Value, json};
     use tokio::{net::TcpListener, runtime::Builder};
     use ui_state::bridge;
@@ -657,6 +733,101 @@ mod tests {
     struct MockState {
         count: Arc<AtomicUsize>,
         searches: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[gpui_kit::test]
+    fn navigate_mode_shows_a_navigation_group_for_available_history(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, palette) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CommandPalette::new(window, cx))
+            })
+            .unwrap()
+        });
+        palette.update(cx, |palette, cx| {
+            palette.set_history(
+                NavigationHistory {
+                    can_back: true,
+                    ..NavigationHistory::default()
+                },
+                cx,
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let labels: Vec<String> = gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|snap| snap.label().map(ToString::to_string))
+                .collect();
+            assert!(
+                labels.iter().any(|label| label == "Go back"),
+                "Back is offered when history exists: {labels:?}"
+            );
+            assert!(
+                !labels.iter().any(|label| label == "Go forward"),
+                "Forward is hidden without redo history: {labels:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn confirming_navigation_emits_back_and_forward(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = std::rc::Rc::clone(&events);
+        let (window, palette) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CommandPalette::new(window, cx))
+            })
+            .unwrap()
+        });
+        cx.update(|cx| {
+            cx.subscribe(&palette, move |_, event: &PaletteEvent, _| {
+                recorded.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        cx.update_window(window, |_, window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.confirm(Entry::GoBack, window, cx);
+                palette.confirm(Entry::GoForward, window, cx);
+            });
+        })
+        .unwrap();
+
+        let events = events.borrow();
+        assert!(matches!(
+            events.as_slice(),
+            [PaletteEvent::GoBack, PaletteEvent::GoForward]
+        ));
+    }
+
+    #[test]
+    fn navigation_actions_follow_the_available_history() {
+        let none = NavigationHistory::default();
+        let back = NavigationHistory {
+            can_back: true,
+            ..none
+        };
+        let forward = NavigationHistory {
+            can_forward: true,
+            ..none
+        };
+        let both = NavigationHistory {
+            can_back: true,
+            can_forward: true,
+        };
+        assert!(navigation(none).is_empty());
+        assert!(matches!(navigation(back).as_slice(), [Entry::GoBack]));
+        assert!(matches!(
+            navigation(forward).as_slice(),
+            [Entry::GoForward]
+        ));
+        assert!(matches!(
+            navigation(both).as_slice(),
+            [Entry::GoBack, Entry::GoForward]
+        ));
     }
 
     #[test]
