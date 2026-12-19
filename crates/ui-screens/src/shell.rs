@@ -71,7 +71,7 @@ use crate::{
     home::{HomeCarousels, observe as observe_home, render as render_home},
     library_explorer::LibraryExplorerScreen,
     lists::{ListsEvent, ListsScreen},
-    palette::{CommandPalette, Mode, PaletteEvent},
+    palette::{CommandPalette, Mode, NavigationHistory, PaletteEvent},
     placeholder::{mock_media_views, placeholder},
     scan_summaries::{MediaSearchDialog, MediaSearchEvent, ScanSummariesScreen},
     schedule::{ScheduleUi, render as render_schedule},
@@ -436,6 +436,14 @@ impl AppShell {
             &palette,
             window,
             |shell, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::GoBack => {
+                    window.close_dialog(cx);
+                    window.dispatch_action(Box::new(GoBack), cx);
+                }
+                PaletteEvent::GoForward => {
+                    window.close_dialog(cx);
+                    window.dispatch_action(Box::new(GoForward), cx);
+                }
                 PaletteEvent::Navigate(route) => {
                     window.close_dialog(cx);
                     shell.navigate(route.clone(), cx);
@@ -1409,6 +1417,16 @@ impl AppShell {
             }
             return;
         }
+        let (can_back, can_forward) = (self.router.can_go_back(), self.router.can_go_forward());
+        self.palette.update(cx, |palette, cx| {
+            palette.set_history(
+                NavigationHistory {
+                    can_back,
+                    can_forward,
+                },
+                cx,
+            );
+        });
         let palette = self.palette.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
@@ -5053,6 +5071,30 @@ mod tests {
         shell.click(cx, "search-pill");
         assert!(shell.palette_open(cx), "the pill opens it");
         assert_eq!(shell.query(cx), "", "reopens with an empty query");
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_navigation_group_restores_back_and_forward(cx: &mut TestAppContext) {
+        let shell = Shell::open(cx);
+        shell.click(cx, "rail-discover");
+        assert_eq!(shell.route(cx), Route::Discover);
+
+        shell.click(cx, "search-pill");
+        assert!(shell.palette_open(cx));
+        shell.press(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(shell.route(cx), Route::Home, "Go back restores Home");
+        assert!(!shell.palette_open(cx), "the palette closed");
+
+        shell.click(cx, "search-pill");
+        shell.press(cx, "enter");
+        cx.run_until_parked();
+        assert_eq!(
+            shell.route(cx),
+            Route::Discover,
+            "Go forward redoes Discover"
+        );
+        assert!(!shell.palette_open(cx));
     }
 
     #[gpui_kit::test]
