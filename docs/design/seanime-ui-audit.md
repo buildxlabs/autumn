@@ -22,23 +22,23 @@ GPL-3.0-only.
 
 ### Screen → chunk map (for reviewers)
 
-| Screen | Evidence |
-| --- | --- |
-| Home / Discover | `6786` — home widget descriptions, "Home Settings", "Local Anime Library", carousel sorts; Discover carousels in `5904`, `9004` **[asset]** |
-| Advanced Search / command palette | `7322` — "Advanced Search", `/anime [title]`, `/library [title]`, `/magnet`, "Type a command or input...", "Go back/forward" **[asset]** |
-| My Lists / cards | `6786`, `9195` — status filters, `group-hover/media-entry-card:opacity-100`, `group-hover/episode-card` **[asset]** |
-| Entry / detail | `9195`, `9741` — banner classes, entry actions, episode cards, hover popup **[asset]** |
-| Schedule | `1643` — "No episodes scheduled for today", "Week starts on", date picker **[asset]** |
-| Library Explorer / Scan Summaries | `9741`, `7705`, `8405` — "Super update", "Resolve unknown media", match/unmatch/ignore/lock, "Scan progress/Scan status" **[asset]** |
-| Torrent list/client | `6555` — "No active torrents", "Nothing to see", speed/ETA/status, "Drop torrent"; settings `8405` **[asset]** |
-| Debrid dashboard | `6555` — "Debrid not enabled", transfer list **[asset]** |
-| Auto-downloader | `8863` — rules/profiles, "Most likely"/"Exact match", "min. delay", "Manual action required", "Recent releases" **[asset]** |
-| Playlists | `9195`, `9741` — "Add to Playlist", "Playlist created/updated/deleted" **[asset]** |
-| Extensions | `4109`, `2785`, `3759` — Installed/Marketplace/Repositories/Playground, "Install all", "Update all", "Permissions required", error details **[asset]** |
-| Settings | `8405` — "General app settings", "Desktop client settings", Playback, Library, Debrid, Auto Downloader, Home Screen, Theme, Schedule, Network, Storage, Logs, Updates, Advanced **[asset]** |
-| Offline / Sync | `9195` — "Added media for offline syncing", "Offline mode enabled/disabled", "Syncing local data..." **[asset]** |
-| Custom Sources | `3067`, `4109` — "Custom Source" provider type **[asset]** |
-| Sidebar / rail | `9741` — "Open main menu", "Anime Library", badges; `7322` command palette **[asset]** |
+| Screen                            | Evidence                                                                                                                                                                                    |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Home / Discover                   | `6786` — home widget descriptions, "Home Settings", "Local Anime Library", carousel sorts; Discover carousels in `5904`, `9004` **[asset]**                                                 |
+| Advanced Search / command palette | `7322` — "Advanced Search", `/anime [title]`, `/library [title]`, `/magnet`, "Type a command or input...", "Go back/forward" **[asset]**                                                    |
+| My Lists / cards                  | `6786`, `9195` — status filters, `group-hover/media-entry-card:opacity-100`, `group-hover/episode-card` **[asset]**                                                                         |
+| Entry / detail                    | `9195`, `9741` — banner classes, entry actions, episode cards, hover popup **[asset]**                                                                                                      |
+| Schedule                          | `1643` — "No episodes scheduled for today", "Week starts on", date picker **[asset]**                                                                                                       |
+| Library Explorer / Scan Summaries | `9741`, `7705`, `8405` — "Super update", "Resolve unknown media", match/unmatch/ignore/lock, "Scan progress/Scan status" **[asset]**                                                        |
+| Torrent list/client               | `6555` — "No active torrents", "Nothing to see", speed/ETA/status, "Drop torrent"; settings `8405` **[asset]**                                                                              |
+| Debrid dashboard                  | `6555` — "Debrid not enabled", transfer list **[asset]**                                                                                                                                    |
+| Auto-downloader                   | `8863` — rules/profiles, "Most likely"/"Exact match", "min. delay", "Manual action required", "Recent releases" **[asset]**                                                                 |
+| Playlists                         | `9195`, `9741` — "Add to Playlist", "Playlist created/updated/deleted" **[asset]**                                                                                                          |
+| Extensions                        | `4109`, `2785`, `3759` — Installed/Marketplace/Repositories/Playground, "Install all", "Update all", "Permissions required", error details **[asset]**                                      |
+| Settings                          | `8405` — "General app settings", "Desktop client settings", Playback, Library, Debrid, Auto Downloader, Home Screen, Theme, Schedule, Network, Storage, Logs, Updates, Advanced **[asset]** |
+| Offline / Sync                    | `9195` — "Added media for offline syncing", "Offline mode enabled/disabled", "Syncing local data..." **[asset]**                                                                            |
+| Custom Sources                    | `3067`, `4109` — "Custom Source" provider type **[asset]**                                                                                                                                  |
+| Sidebar / rail                    | `9741` — "Open main menu", "Anime Library", badges; `7322` command palette **[asset]**                                                                                                      |
 
 ### Design-token cross-check (live CSS)
 
@@ -64,6 +64,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 ---
 
 ### P0-1 — "Add to Playlist" on the media card hover/context menu
+
 - **Seanime behavior:** card hover popup and right-click menu include "Add to
   Playlist" alongside open-entry / open-folder / refresh metadata; "Playlist
   created/updated/deleted" toasts exist. **[asset]** `9195`, `9741`; **[research]**
@@ -75,6 +76,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   Playlists sheet. `ui-components` hover popup/context menu.
 
 ### P0-2 — A true "nothing here yet" empty state on every list screen
+
 - **Seanime behavior:** distinct, styled empty copy — "No active torrents" /
   "Nothing to see" (`6555`), "No episodes scheduled for today" / "No episodes
   are scheduled for this day" (`1643`), "No results", "No items", "No providers
@@ -83,12 +85,13 @@ into the relevant phase; **P2** = polish, opportunistic.
   **[asset]**
 - **Why:** Autumn's screens (Downloads, Schedule, Search, Extensions, Lists)
   currently fall back to blank regions when there is no data. Seanime's empty
-  states tell the user *why* and *what to do next* — especially important for
+  states tell the user _why_ and _what to do next_ — especially important for
   account-free users on first run.
 - **Autumn screen:** all `ui-screens` list views; a shared `EmptyState` widget in
   `ui-components`.
 
 ### P0-3 — Live, per-item semantic status colors on the sidebar badges
+
 - **Seanime behavior:** badges are color-coded by meaning, not just counts:
   red for missing episodes / auto-downloader queue / extension issues, green for
   active+seeding torrents, blue for offline sync, pulsing red for extension
@@ -103,6 +106,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   badge counts in torrent/search/extensions/sync).
 
 ### P0-4 — Toast feedback for every mutating action
+
 - **Seanime behavior:** a small toast fires for nearly every mutation —
   "Rule created/updated/deleted", "Profile created", "Playlist created",
   "Files locked/unlocked", "Metadata saved", "Config saved successfully",
@@ -116,6 +120,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   extensions.
 
 ### P0-5 — Hide secondary chrome until a source/config exists
+
 - **Seanime behavior:** stream actions are hidden until a provider exists;
   "Add missing extensions — No torrent providers installed." sits inline where
   the results would be; "Debrid not enabled — Debrid service is not enabled or
@@ -130,6 +135,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 ---
 
 ### P1-6 — Home toolbar with library actions + per-widget customization
+
 - **Seanime behavior:** a floating Home toolbar exposes Scan Library (with live
   progress + unmatched indicator), Library Explorer, Playlists, bulk/missing
   episodes and "Customize Home"; the Home Settings modal drag-reorders, adds,
@@ -144,6 +150,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   Explorer/Scan Summaries entry points. ROADMAP Phase 8 (modular Home).
 
 ### P1-7 — Carousel interaction polish: drag, arrows, Alt+wheel, hidden scrollbars
+
 - **Seanime behavior:** horizontal carousels support click-and-drag, left/right
   arrows, Alt+Mouse-Wheel, and hide their scrollbar; the sidebar Back button
   reveals Forward on hover. **[asset]** `flex flex-1 cursor-grab
@@ -155,6 +162,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 - **Autumn screen:** `ui-components` carousel; `ui-state` router back/forward.
 
 ### P1-8 — Global top indefinite loader during background work
+
 - **Seanime behavior:** an ultra-thin progress line pinned to the top edge
   appears during background fetches/scans, with a rate-limit cooldown indicator.
   **[research]** §2; **[asset]** `index.js` top-loader strings.
@@ -166,6 +174,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   by `ui-state` events.
 
 ### P1-9 — Quick editor on cards and list rows (no navigation)
+
 - **Seanime behavior:** My Lists and cards expose an inline quick-edit modal for
   status/score/progress; cards reveal List/Score/Progress editors on hover.
   **[asset]** `6786` ("No options found" editor, status sorts); **[research]** §5,
@@ -177,18 +186,20 @@ into the relevant phase; **P2** = polish, opportunistic.
   `ui-state` tracker commands.
 
 ### P1-10 — Episode cards: watched checkmark, continuity bar, filler badge
+
 - **Seanime behavior:** modern episode cards show a bottom-edge watched
   checkmark/continuity progress bar, a filler badge, episode-number pill, and
   optional local filename badge; spoiler protection can independently blur the
   thumbnail, mask the title and hide the description while exempting the next
   episode. **[asset]** `9195` (`group-hover/episode-card`); **[research]** §5.
-- **Why:** these signals are how a user decides *which* episode to play next.
+- **Why:** these signals are how a user decides _which_ episode to play next.
   Autumn's Entry Library tab has episode cards; the continuity bar and filler
   badge should be visible at a glance, and spoiler toggles are a Phase 8 item.
 - **Autumn screen:** Entry Library tab (`ui-screens`), `ui-components` episode
   card, Settings → Appearance/Spoilers.
 
 ### P1-11 — Settings: sticky Save bar + unsaved-changes signal
+
 - **Seanime behavior:** settings use a sticky save button and apply changes live
   without restart. **[research]** §9; **[asset]** `8405` ("Settings saved",
   "UI settings saved", "Playback settings updated").
@@ -198,6 +209,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 - **Autumn screen:** Settings shell (`ui-screens`), `ui-theme` live reload.
 
 ### P1-12 — Extensions: search, bulk install/update, permission & error summaries
+
 - **Seanime behavior:** Installed tab has "Search installed extensions...",
   "Check for updates", "Update all", "Install all"; detail view shows
   "Permissions required", "Incompatible with this version of Seanime", and a
@@ -210,18 +222,20 @@ into the relevant phase; **P2** = polish, opportunistic.
 - **Autumn screen:** Extensions tabs and detail sheet (`ui-screens`).
 
 ### P1-13 — Library Explorer: inline match/unmatch/ignore/lock + metadata edit
+
 - **Seanime behavior:** the file tree offers Match, Unmatch, Ignore, Un-ignore,
   Lock/Unlock (all), Delete, "Open in explorer", "Preview anime", "Resolve
   unknown media", "Super update", and a structured metadata edit rule builder
   (episode/AniDB conditions, numbering patterns like "Pad with zeros").
   **[asset]** `9741`, `6786`, `7705`.
 - **Why:** Autumn's Library Explorer is a tree with lock/unlock/re-match/rename/
-  delete; Seanime co-locates the *fix* actions with the offending file and
+  delete; Seanime co-locates the _fix_ actions with the offending file and
   offers bulk variants, which shortens the scan→fix loop.
 - **Autumn screen:** Library Explorer, Scan Summaries (`ui-screens`), bulk actions
   in `ui-state`.
 
 ### P1-14 — Torrent list: status-aware rows and empty state
+
 - **Seanime behavior:** a real-time table of active torrents with progress bars,
   download/upload speed, ETA, ratio, peers/seeds, size, and one-click Pause/
   Resume/Delete/Open Folder; empty state "No active torrents". **[asset]** `6555`
@@ -233,6 +247,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   torrent store.
 
 ### P1-15 — Auto-downloader: queue with explicit "manual action required"
+
 - **Seanime behavior:** rules/profiles plus a Queue & History tab where delayed
   torrents await Approve/Reject, with a distinct "Manual action required" state;
   comparison modes "Most likely"/"Exact match", min delay and "Download
@@ -245,6 +260,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 ---
 
 ### P2-16 — Airing Schedule: local-time clarity with empty days
+
 - **Seanime behavior:** weekly/monthly calendar in the user's local time, with
   "No episodes scheduled for today" and "No scheduled episodes for this day",
   week-start setting, and a missing-episodes panel with one-click actions.
@@ -254,6 +270,7 @@ into the relevant phase; **P2** = polish, opportunistic.
 - **Autumn screen:** Schedule (`ui-screens`).
 
 ### P2-17 — Custom Sources management screen
+
 - **Seanime behavior:** create non-AniList entries with custom title, cover,
   episode count and local file bindings. **[research]** §8; **[asset]** `3067`.
   Autumn schedules this for Phase 8.
@@ -261,6 +278,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   adapter (`extensions`).
 
 ### P2-18 — Offline/Sync: explicit snapshot selection and status
+
 - **Seanime behavior:** select entries to snapshot for offline use, toggle
   Offline Mode, inspect local storage usage; sidebar badge while syncing.
   **[asset]** `9195` ("Added media for offline syncing", "Removed offline data",
@@ -269,6 +287,7 @@ into the relevant phase; **P2** = polish, opportunistic.
   offline sync. ROADMAP Phase 8.
 
 ### P2-19 — Debrid dashboard: cached/active transfers and file browser
+
 - **Seanime behavior:** active/cached downloads, one-click download-to-library,
   a file browser for multi-file torrents and cleanup controls; a clear
   "Debrid not enabled" state. **[asset]** `6555`; **[research]** §8. Autumn's
@@ -276,13 +295,14 @@ into the relevant phase; **P2** = polish, opportunistic.
 - **Autumn screen:** Debrid dashboard (`ui-screens`), `debrid` engine module.
 
 ### P2-20 — Error explainer for cryptic failures
+
 - **Seanime behavior:** an Error Explainer modal turns raw network/player/torrent
   errors into actionable steps, alongside an anonymized issue recorder.
   **[research]** §8 Diagnostics; **[asset]** `7322` ("Add a description of
   what you're experiencing", rrweb recording strings).
 - **Why:** Autumn's Phase 8 diagnostics include an error explainer and issue
-  bundle; the idea worth adopting is pairing the raw error with *one concrete
-  next step*. (No telemetry: Autumn's bundle stays local and anonymized.)
+  bundle; the idea worth adopting is pairing the raw error with _one concrete
+  next step_. (No telemetry: Autumn's bundle stays local and anonymized.)
 - **Autumn screen:** diagnostics/error modal (`ui-screens`).
 
 ---
