@@ -509,6 +509,17 @@ impl AppShell {
             if shell.home_grid.is_none() && status.read(cx).section(HOME_POSTERS).is_some() {
                 shell.home_grid = Some(PosterGrid::new(mock_media_views(), cx));
             }
+            let offline = status.read(cx).offline();
+            shell.badges.update(cx, |badges, cx| {
+                // Offline / Sync shows an Info pill while any section is
+                // offline, so the blue tone has a live producer (#388).
+                let current = badges.badge(&Route::Sync);
+                let wanted = offline.then_some((1, BadgeTone::Info));
+                if current != wanted {
+                    badges.set_toned(Route::Sync, u32::from(offline), BadgeTone::Info);
+                    cx.notify();
+                }
+            });
             cx.notify();
         })
         .detach();
@@ -1025,13 +1036,13 @@ impl AppShell {
         // badge from it instead of waiting for the next 4 Hz change.
         let count = store.read(cx).active_count();
         self.badges.update(cx, |badges, cx| {
-            badges.set(Route::Torrents, count);
+            badges.set_toned(Route::Torrents, count, BadgeTone::Success);
             cx.notify();
         });
         cx.observe(&store, |shell, store, cx| {
             let count = store.read(cx).active_count();
             shell.badges.update(cx, |badges, cx| {
-                badges.set(Route::Torrents, count);
+                badges.set_toned(Route::Torrents, count, BadgeTone::Success);
                 cx.notify();
             });
             cx.notify();
@@ -2677,6 +2688,8 @@ fn rail_id(route: &Route) -> String {
 /// The rail's colour for a badge tone.
 fn rail_tone(tone: BadgeTone) -> RailTone {
     match tone {
+        BadgeTone::Info => RailTone::Info,
+        BadgeTone::Success => RailTone::Success,
         BadgeTone::Accent => RailTone::Accent,
         BadgeTone::Danger => RailTone::Danger,
     }
@@ -4521,6 +4534,91 @@ mod tests {
             !shell.shows(cx, "rail-extensions-badge"),
             "the count goes when its cause does"
         );
+    }
+
+    #[gpui_kit::test]
+    fn offline_sync_and_active_torrents_badges_use_semantic_tones(cx: &mut TestAppContext) {
+        use domain::{
+            AppEvent, InfoHash, SectionFetch, TorrentFileRow, TorrentLink, TorrentListRow,
+            TorrentOrigin, TorrentState,
+        };
+        use ui_state::{BadgeTone, TorrentStore};
+
+        let shell = Shell::open(cx);
+        let sender = shell.events(cx);
+        let badge = |cx: &mut TestAppContext, route: &Route| {
+            let route = route.clone();
+            shell
+                .view
+                .read_with(cx, |shell, cx| shell.badges.read(cx).badge(&route))
+        };
+
+        assert_eq!(badge(cx, &Route::Sync), None, "no badge while online");
+        sender
+            .send(AppEvent::SectionFetch {
+                section: HOME_POSTERS,
+                state: SectionFetch::Offline { last_updated: None },
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            badge(cx, &Route::Sync),
+            Some((1, BadgeTone::Info)),
+            "offline sync shows an Info badge on Offline / Sync"
+        );
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("rail-sync-badge").is_some(),
+                "the Offline / Sync rail item shows its pill"
+            );
+        });
+        sender
+            .send(AppEvent::SectionFetch {
+                section: HOME_POSTERS,
+                state: SectionFetch::Ready,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(badge(cx, &Route::Sync), None, "back online clears the pill");
+
+        let torrents = cx.new(|_| TorrentStore::inert());
+        shell.view.update(cx, |shell, cx| {
+            shell.set_torrent_store(torrents.clone(), cx);
+        });
+        cx.update(|cx| {
+            torrents.update(cx, |store, cx| {
+                store.apply(
+                    AppEvent::TorrentList(vec![TorrentListRow {
+                        info_hash: InfoHash::from_bytes([7; 20]),
+                        name: "ep.mkv".to_owned(),
+                        origin: TorrentOrigin::Stream,
+                        state: TorrentState::Downloading,
+                        selected_done_bytes: 50,
+                        selected_bytes: 100,
+                        download_bps: 0,
+                        upload_bps: 0,
+                        peers: 0,
+                        ratio_permille: 0,
+                        link: Some(TorrentLink::new(domain::MediaId::new(1), 1, Some(7))),
+                        files: vec![TorrentFileRow::new(0, "ep.mkv", 100, false)],
+                        magnet: String::new(),
+                    }]),
+                    cx,
+                );
+            });
+        });
+        shell.act(cx, |_, _| {});
+        assert_eq!(
+            badge(cx, &Route::Torrents),
+            Some((1, BadgeTone::Success)),
+            "active torrents show a Success badge on Downloads"
+        );
+        shell.act(cx, |window, _| {
+            assert!(
+                window.try_find("rail-torrents-badge").is_some(),
+                "the Downloads rail item shows its pill"
+            );
+        });
     }
 
     #[gpui_kit::test]
