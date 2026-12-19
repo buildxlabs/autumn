@@ -12,6 +12,10 @@ use crate::Route;
     reason = "the rail draws every tone; a new one must not compile until it does"
 )]
 pub enum BadgeTone {
+    /// Offline sync is active: informational, not a problem.
+    Info,
+    /// Active torrents are running: healthy activity.
+    Success,
     /// Something waits for the user, such as an update to review.
     Accent,
     /// Something is wrong, such as a failing extension. Today's default.
@@ -77,6 +81,33 @@ mod tests {
         badges.set(Route::Schedule, 0);
         assert_eq!(badges.count(&Route::Schedule), None);
         assert_eq!(badges.count(&Route::Home), None, "never set");
+    }
+
+    #[test]
+    fn set_toned_keeps_the_semantic_tones() {
+        let mut badges = RailBadges::default();
+        badges.set_toned(Route::Sync, 1, BadgeTone::Info);
+        badges.set_toned(Route::Torrents, 2, BadgeTone::Success);
+        assert_eq!(badges.badge(&Route::Sync), Some((1, BadgeTone::Info)));
+        assert_eq!(
+            badges.badge(&Route::Torrents),
+            Some((2, BadgeTone::Success))
+        );
+        badges.set_toned(Route::Sync, 0, BadgeTone::Info);
+        assert_eq!(badges.badge(&Route::Sync), None, "0 hides Info too");
+    }
+
+    #[test]
+    fn info_and_success_sit_below_accent_while_danger_is_strongest() {
+        assert!(
+            BadgeTone::Info < BadgeTone::Success,
+            "success outranks info"
+        );
+        assert!(
+            BadgeTone::Success < BadgeTone::Accent,
+            "accent outranks success"
+        );
+        assert!(BadgeTone::Accent < BadgeTone::Danger, "danger is strongest");
     }
 
     #[test]

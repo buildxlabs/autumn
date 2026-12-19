@@ -42,6 +42,10 @@ const MORE_ID: &str = "rail-more";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum RailTone {
+    /// The theme's info colour: offline sync is active.
+    Info,
+    /// The theme's success colour: active torrents are running.
+    Success,
     /// The theme's primary colour: something waits for the user.
     Accent,
     /// The theme's danger colour: something is wrong. The default.
@@ -285,6 +289,10 @@ struct Palette {
     hover: Hsla,
     danger: Hsla,
     danger_text: Hsla,
+    info: Hsla,
+    info_text: Hsla,
+    success: Hsla,
+    success_text: Hsla,
     accent: Hsla,
     accent_text: Hsla,
     avatar: Hsla,
@@ -301,6 +309,10 @@ impl Palette {
             hover: theme.list_hover,
             danger: theme.danger,
             danger_text: theme.danger_foreground,
+            info: theme.info,
+            info_text: theme.info_foreground,
+            success: theme.success,
+            success_text: theme.success_foreground,
             accent: theme.primary,
             accent_text: theme.primary_foreground,
             avatar: theme.primary,
@@ -707,6 +719,8 @@ fn badge_pill(
     palette: Palette,
 ) -> impl IntoElement {
     let (bg, text) = match tone {
+        RailTone::Info => (palette.info, palette.info_text),
+        RailTone::Success => (palette.success, palette.success_text),
         RailTone::Accent => (palette.accent, palette.accent_text),
         RailTone::Danger => (palette.danger, palette.danger_text),
     };
@@ -821,16 +835,35 @@ mod tests {
 
     #[test]
     fn more_sums_its_badges_in_the_strongest_tone() {
-        let accent = (2, RailTone::Accent);
-        let danger = (1, RailTone::Danger);
+        let info = (1, RailTone::Info);
+        let success = (2, RailTone::Success);
+        let accent = (4, RailTone::Accent);
+        let danger = (8, RailTone::Danger);
         assert_eq!(summed_badge([accent].into_iter()), Some(accent));
+        assert_eq!(summed_badge([info].into_iter()), Some(info));
         assert_eq!(
-            summed_badge([accent, danger].into_iter()),
-            Some((3, RailTone::Danger)),
+            summed_badge([info, success].into_iter()),
+            Some((3, RailTone::Success)),
+            "success outranks info"
+        );
+        assert_eq!(
+            summed_badge([info, success, accent].into_iter()),
+            Some((7, RailTone::Accent)),
+            "accent outranks the weaker tones"
+        );
+        assert_eq!(
+            summed_badge([info, success, accent, danger].into_iter()),
+            Some((15, RailTone::Danger)),
             "one red badge turns More red"
+        );
+        assert_eq!(
+            summed_badge([danger, info, success, accent].into_iter()),
+            Some((15, RailTone::Danger)),
+            "the order the badges arrive in does not matter"
         );
         assert_eq!(summed_badge(std::iter::empty()), None);
         assert_eq!(summed_badge([(0, RailTone::Danger)].into_iter()), None);
+        assert_eq!(summed_badge([(0, RailTone::Info)].into_iter()), None);
     }
 
     /// Rows are 44px with 4px gaps, so n rows need 48n - 4 px.

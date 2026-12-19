@@ -82,6 +82,17 @@ impl FetchStatus {
         self.sections.get(section)
     }
 
+    /// Whether any section is showing offline data or has none cached.
+    #[must_use]
+    pub fn offline(&self) -> bool {
+        self.sections.values().any(|status| {
+            matches!(
+                status,
+                SectionStatus::OfflineCached(_) | SectionStatus::OfflineEmpty
+            )
+        })
+    }
+
     /// Forward a command to the owner of the request.
     pub fn request(command: FetchCommand, cx: &mut Context<'_, Self>) {
         cx.emit(command);
